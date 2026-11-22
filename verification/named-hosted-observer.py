@@ -39,7 +39,7 @@ def status_once(client):
 def main():
     run = os.environ["HOST_RUN"]
     mode = os.environ["MODE"]
-    if not re.fullmatch(r"[0-9]+", run) or mode not in {"expiry", "cancellation"}:
+    if not re.fullmatch(r"[0-9]+", run) or mode not in {"expiry", "cancellation", "recovery"}:
         raise ValueError("Invalid observer inputs")
     metadata = json.loads(subprocess.check_output([
         "gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}"
@@ -92,17 +92,28 @@ def main():
             "missing_access_http": missing_edge, "invalid_access_http": invalid_edge, "wrong_session_http": 409,
             "journey": observe(cfg, bearer, remote_controls(client), output, access_file),
         }
-        if mode == "expiry":
+        if mode in ("expiry", "recovery"):
             report["samples"] = samples = []
             deadline = time.monotonic() + initial["seconds_remaining"] + 45
             while time.monotonic() < deadline:
                 samples.append(probe(client))
-                if len(samples) >= 2 and all(item["http"] in (410, 502, 503, 530) for item in samples[-2:]):
+                expected_end = samples[-1]["http"] in (410, 530) if mode == "expiry" else (
+                    time.monotonic() >= deadline - 47
+                )
+                if expected_end and len(samples) >= 2 and all(
+                    item["http"] in (410, 502, 503, 530) for item in samples[-2:]
+                ):
                     break
                 time.sleep(1.5 if samples[-1].get("remaining", 0) < 15 else 6)
             live = [item for item in samples if item["http"] == 200]
-            passed = (len(live) >= 3 and live[-1]["remaining"] <= 15
-                      and all(item["http"] == 200 for item in samples[:-2])
+            observed_at_end = len(live) >= 3 and live[-1]["remaining"] <= 15
+            stable = all(item["http"] == 200 for item in samples[:-2])
+            if mode == "recovery":
+                # Transient upstream failure is expected. The same session must be usable late.
+                client_behavior = len(live) >= 4
+            else:
+                client_behavior = stable
+            passed = (observed_at_end and client_behavior
                       and all(item["http"] in (410, 502, 503, 530) for item in samples[-2:]))
         else:
             report["cancel_requested_at"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")

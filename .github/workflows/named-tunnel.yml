@@ -14,6 +14,10 @@ on:
         description: Verify an Access Service Auth policy with the configured test credential pair
         type: boolean
         default: true
+      terminate_connector:
+        description: Stop only the test job's connector after publication
+        type: boolean
+        default: false
       duration:
         type: string
         description: Minutes after the app is ready
@@ -55,6 +59,10 @@ jobs:
             python3-tk fonts-noto-core xvfb xauth xdotool xclip openbox wmctrl \
             python3-pyatspi at-spi2-core dbus-x11
           mkdir -m 700 "$RUNNER_TEMP/named-transport-proof"
+      - name: Schedule a controlled connector exit
+        if: inputs.terminate_connector
+        shell: bash
+        run: bash verification/terminate-named-connector.sh &
       - uses: ui-test-actions/ui-test-actions@0c818c5d72e8c30c59bd1287c330a40392bf8e89
         with:
           target: linux
@@ -80,3 +88,17 @@ jobs:
           assert json.loads(path.read_text()) == [TEST_TEXT]
           print("The app submitted the exact Unicode test text once.")
           PY
+
+      - name: Check that the Action restarted its Named Tunnel connector
+        if: ${{ always() && inputs.terminate_connector }}
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/named-transport-proof/fault.txt"
+          grep -hFx 'Restarting the named Cloudflare connector' "$RUNNER_TEMP"/ui-session-*/session.log |
+            tee -a "$RUNNER_TEMP/named-transport-proof/fault.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ always() && inputs.terminate_connector }}
+        with:
+          name: named-connector-fault
+          path: ${{ runner.temp }}/named-transport-proof/fault.txt
+          if-no-files-found: error

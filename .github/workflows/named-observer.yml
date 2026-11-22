@@ -10,7 +10,7 @@ on:
         description: Natural expiry or externally requested cancellation
         required: true
         type: choice
-        options: [expiry, cancellation]
+        options: [expiry, cancellation, recovery]
 permissions:
   contents: read
   actions: write
