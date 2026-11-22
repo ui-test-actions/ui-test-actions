@@ -55,7 +55,7 @@ jobs:
             python3-tk fonts-noto-core xvfb xauth xdotool xclip openbox wmctrl \
             python3-pyatspi at-spi2-core dbus-x11
           mkdir -m 700 "$RUNNER_TEMP/named-transport-proof"
-      - uses: ui-test-actions/ui-test-actions@aa993a101396b7cfa1aab0891ad37a46a94153af
+      - uses: ui-test-actions/ui-test-actions@0c818c5d72e8c30c59bd1287c330a40392bf8e89
         with:
           target: linux
           token-sha256: ${{ inputs.token_sha256 }}
