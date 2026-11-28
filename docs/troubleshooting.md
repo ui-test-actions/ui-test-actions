@@ -42,6 +42,14 @@ All `/v2/*` endpoints return machine-readable JSON errors (`{"ok": false, "error
 - **Symptom:** Simulator returned to SpringBoard Home Screen, yet `app.background` returned `backgrounded: false, state: foreground`.
 - **Status in `v4.2.0`:** Fixed. `app.background` / `app.suspend` now polls up to `6.0s`, cross-checks stale persistent `axe_serve` handles against one-shot `axe describe-ui` (resetting `_serve_proc` on mismatch), and explicitly reports `transition_pending: true, verified: false` if the Home transition cannot be confirmed settled.
 
+### Click with `return_diff: true` returned `HTTP 404 target_not_found` after navigating (Issue #16)
+- **Symptom:** A click navigated to the destination screen, yet returned `HTTP 404 (target_not_found)` when an unlabeled node was added in `v4.2.0`.
+- **Status in `v4.2.1`:** Fixed. `diff_snapshots()` handles sparse/omitted `label` fields safely, `automation.py` no longer misclassifies internal `KeyError`/`IndexError` as `404 target_not_found`, and post-action `settle`/`return_diff`/`return_snapshot` errors after an already-applied mutation preserve `HTTP 200` + `mutation_applied: true` + `post_action_errors`.
+
+### macOS `windows.focus` reported `window_focus_failed` for an app already in front (Issue #17)
+- **Symptom:** On macOS 26 in a background HTTP server thread, `NSWorkspace.sharedWorkspace().frontmostApplication()` remained cached on an earlier process without an `NSRunLoop`, causing both `tree.snapshot` and `windows.focus` to see a stale PID.
+- **Status in `v4.2.1`:** Fixed. `MacAccessibility` queries live Mach IPC (`AXUIElementCreateSystemWide` → `AXFocusedApplication` and `CGWindowListCopyWindowInfo` top normal window) first, merges live window PIDs into `windows.list`, and includes all multi-probe readings (`ax_focused_pid`, `cg_top_window_pid`, `nsworkspace_pid`, `frontmost_source`, `conflicting_probes`) in both focus success and `HTTP 409 window_focus_failed` diagnostics.
+
 ---
 
 ## 3. Client & Transport Diagnostics

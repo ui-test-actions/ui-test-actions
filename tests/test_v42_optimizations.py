@@ -419,5 +419,284 @@ class TestIssue14IosBackgroundTransition(unittest.TestCase):
         self.assertFalse(res["verified"])
 
 
+class TestIssue16ReturnDiffAndPostActionIsolation(unittest.TestCase):
+    def test_diff_snapshots_handles_unlabeled_added_and_removed_nodes(self):
+        # Exact minimal reproducer from Issue #16
+        root = {"id": "1", "role": "window", "label": "Home"}
+        history = SnapshotHistory()
+        history.record({"snapshot_id": "before", "nodes": [root]}, {"generation": 1})
+        after = {
+            "snapshot_id": "after",
+            "nodes": [
+                root,
+                {"id": "2", "parent_id": "1", "role": "view", "label": ""},
+            ],
+        }
+        diff = diff_snapshots(history.latest(), after, curr_generation=2)
+        self.assertEqual(diff["mode"], "diff")
+        self.assertEqual(diff["counts"]["added"], 1)
+        self.assertNotIn("label", diff["added"][0])
+        self.assertIn('+ view ""', diff["text"])
+
+        # Removing the unlabeled node in the next generation also succeeds cleanly
+        history.record(after, {"generation": 2})
+        after_rm = {"snapshot_id": "after-rm", "nodes": [root]}
+        diff_rm = diff_snapshots(history.latest(), after_rm, curr_generation=3)
+        self.assertEqual(diff_rm["mode"], "diff")
+        self.assertEqual(diff_rm["counts"]["removed"], 1)
+        self.assertIn('- view ""', diff_rm["text"])
+
+    def test_click_with_return_diff_on_unlabeled_added_view_returns_200_and_succeeded_ledger(self):
+        from automation import Automation
+
+        class _MockDriver:
+            def __init__(self):
+                self.clicks = 0
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click"}
+
+            def execute(self, command, params):
+                if command == "pointer.click":
+                    self.clicks += 1
+                    return {"clicked": True}
+                if command == "tree.snapshot":
+                    nodes = [
+                        {"id": "1", "parent_id": None, "role": "window", "label": "Party Room", "visible": True, "enabled": True},
+                        {
+                            "id": "2", "parent_id": "1", "role": "button", "label": "Invite players",
+                            "visible": True, "enabled": True,
+                            "bounds": {"x": 10, "y": 20, "width": 120, "height": 44},
+                        },
+                    ]
+                    if self.clicks > 0:
+                        nodes.append({"id": "3", "parent_id": "1", "role": "view", "label": "", "visible": True, "enabled": True})
+                    return {"nodes": nodes, "truncated": False}
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _MockDriver()
+        session = MagicMock()
+        session.target = "android"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1080, 2400)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st1, r1 = auto.execute({"request_id": "obs-1", "command": "tree.snapshot", "params": {"format": "compact"}})
+        self.assertEqual(st1, 200)
+        btn_ref = next(n["ref"] for n in r1["result"]["nodes"] if n.get("label") == "Invite players")
+
+        st2, r2 = auto.execute({
+            "request_id": "click-1",
+            "command": "element.click",
+            "params": {"ref": btn_ref, "settle": "fast", "return_diff": True},
+        })
+        self.assertEqual(st2, 200)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(drv.clicks, 1)
+        self.assertEqual(r2["result"]["diff"]["mode"], "diff")
+        self.assertEqual(auto.action_status("click-1")["state"], "succeeded")
+
+    def test_post_action_diff_failure_preserves_succeeded_mutation_in_response_and_ledger(self):
+        from automation import Automation
+
+        class _MockDriver:
+            def __init__(self):
+                self.clicks = 0
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click"}
+
+            def execute(self, command, params):
+                if command == "pointer.click":
+                    self.clicks += 1
+                    return {"clicked": True}
+                if command == "tree.snapshot":
+                    return {
+                        "nodes": [
+                            {"id": "1", "parent_id": None, "role": "window", "label": "Home", "visible": True, "enabled": True},
+                            {
+                                "id": "2", "parent_id": "1", "role": "button", "label": "Continue",
+                                "visible": True, "enabled": True,
+                                "bounds": {"x": 10, "y": 20, "width": 100, "height": 40},
+                            },
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _MockDriver()
+        session = MagicMock()
+        session.target = "android"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1080, 2400)
+        session.startup = {}
+        auto = Automation(session, drv)
+        auto.execute({"request_id": "obs-1", "command": "tree.snapshot", "params": {"format": "compact"}})
+
+        with patch.object(auto, "_compute_diff", side_effect=RuntimeError("synthetic diff failure")):
+            st, rep = auto.execute({
+                "request_id": "click-preserve-1",
+                "command": "element.click",
+                "params": {"selector": {"label": "Continue"}, "return_diff": True},
+            })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(drv.clicks, 1)
+        self.assertTrue(rep["result"]["mutation_applied"])
+        self.assertIn("diff", rep["result"]["post_action_errors"])
+        self.assertEqual(auto.action_status("click-preserve-1")["state"], "succeeded")
+
+    def test_internal_keyerror_is_not_misclassified_as_404_target_not_found(self):
+        from automation import Automation
+
+        class _BrokenDriver:
+            def capabilities(self):
+                return {"tree.snapshot"}
+
+            def execute(self, command, params):
+                raise KeyError("missing_internal_key")
+
+        drv = _BrokenDriver()
+        session = MagicMock()
+        session.target = "android"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1080, 2400)
+        session.startup = {}
+        auto = Automation(session, drv)
+        st, rep = auto.execute({"request_id": "bad-1", "command": "tree.snapshot", "params": {}})
+        self.assertEqual(st, 500)
+        self.assertEqual(rep["error"]["code"], "internal_error")
+
+
+class TestIssue17MacOSLiveForegroundProbes(unittest.TestCase):
+    def test_tree_and_focus_use_live_ax_and_cg_probes_when_nsworkspace_is_stale(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from desktop_driver import MacAccessibility
+
+        class _El:
+            def __init__(self, attrs, *, bounds=None):
+                self.attrs = dict(attrs)
+                self._bounds = bounds
+
+        target_win = _El({"AXRole": "AXWindow", "AXTitle": "Mobile Release Kit"}, bounds={"x": 0, "y": 0, "width": 800, "height": 600})
+        target_app_el = _El({"AXRole": "AXApplication", "AXTitle": "Mobile Release Kit", "AXFocusedWindow": target_win})
+        stale_app_el = _El({"AXRole": "AXApplication", "AXTitle": "StaleProcess"})
+        sys_wide = _El({"AXFocusedApplication": target_app_el})
+
+        ax = MacAccessibility.__new__(MacAccessibility)
+        ax.known_windows = {"mac:555:1": (555, target_win)}
+        ax.cf = None
+        ax.objc = SimpleNamespace(autorelease_pool=nullcontext)
+
+        # NSWorkspace is frozen on stale PID 999 (simulating non-RunLoop server thread!)
+        stale_front = SimpleNamespace(processIdentifier=lambda: 999, localizedName=lambda: "Finder")
+        ws = SimpleNamespace(frontmostApplication=lambda: stale_front, runningApplications=lambda: [])
+        running_target = SimpleNamespace(activateWithOptions_=lambda opts: True, unhide=lambda: None, bundleURL=lambda: None)
+        ax.appkit = SimpleNamespace(
+            NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: ws),
+            NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: running_target if pid == 555 else None),
+            NSApplicationActivateIgnoringOtherApps=1 << 1,
+            NSApplicationActivateAllWindows=1 << 0,
+        )
+        # Live AXFocusedApplication & CGWindowList both see signed app PID 555 in front!
+        ax.ax = SimpleNamespace(
+            AXUIElementCreateSystemWide=lambda: sys_wide,
+            AXUIElementGetPid=lambda el, _: (0, 555) if el is target_app_el else (0, 999),
+            AXUIElementPerformAction=lambda el, act: 0,
+            AXUIElementSetAttributeValue=lambda el, attr, val: 0,
+        )
+        ax.quartz = SimpleNamespace(
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGWindowListExcludeDesktopElements=16,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda opts, wid: [
+                {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 555,
+                 "kCGWindowOwnerName": "Mobile Release Kit", "kCGWindowBounds": {"Width": 800, "Height": 600}},
+            ],
+        )
+        ax.app = lambda pid: target_app_el if pid == 555 else stale_app_el
+        ax.value = lambda el, name: el.attrs.get(name) if isinstance(el, _El) else None
+        ax.bounds = lambda el: el._bounds if isinstance(el, _El) else None
+
+        # 1. tree() must walk PID 555 (Mobile Release Kit), NOT frozen NSWorkspace PID 999!
+        snap = ax.tree(limit=20)
+        self.assertTrue(snap["nodes"])
+        self.assertTrue(snap["nodes"][0]["id"].startswith("mac:555:"))
+        self.assertEqual(snap["nodes"][0]["name"], "Mobile Release Kit")
+
+        # 2. windows.focus must verify PID 555 using live probes despite stale NSWorkspace PID 999!
+        res = ax.window_action("windows.focus", {"id": "mac:555:1"})
+        self.assertTrue(res["focused"])
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["frontmost_pid"], 555)
+        self.assertEqual(res["frontmost_source"], "ax_focused_app")
+        self.assertEqual(res["ax_focused_pid"], 555)
+        self.assertEqual(res["cg_top_window_pid"], 555)
+        self.assertEqual(res["nsworkspace_pid"], 999)
+
+    def test_focus_failure_includes_multi_probe_diagnostics(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from contract import CommandError
+        from desktop_driver import MacAccessibility
+
+        class _El:
+            def __init__(self, attrs):
+                self.attrs = dict(attrs)
+
+        target_win = _El({"AXRole": "AXWindow", "AXTitle": "Mobile Release Kit"})
+        other_app_el = _El({"AXRole": "AXApplication", "AXTitle": "OtherApp"})
+        target_app_el = _El({"AXRole": "AXApplication", "AXTitle": "Mobile Release Kit", "AXFrontmost": False})
+        sys_wide = _El({"AXFocusedApplication": other_app_el})
+
+        ax = MacAccessibility.__new__(MacAccessibility)
+        ax.known_windows = {"mac:555:1": (555, target_win)}
+        ax.cf = None
+        ax.objc = SimpleNamespace(autorelease_pool=nullcontext)
+        ws = SimpleNamespace(
+            frontmostApplication=lambda: SimpleNamespace(processIdentifier=lambda: 888, localizedName=lambda: "StaleWS"),
+        )
+        running_target = SimpleNamespace(activateWithOptions_=lambda opts: False, unhide=lambda: None, bundleURL=lambda: None)
+        ax.appkit = SimpleNamespace(
+            NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: ws),
+            NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: running_target if pid == 555 else None),
+            NSApplicationActivateIgnoringOtherApps=1 << 1,
+            NSApplicationActivateAllWindows=1 << 0,
+        )
+        ax.ax = SimpleNamespace(
+            AXUIElementCreateSystemWide=lambda: sys_wide,
+            AXUIElementGetPid=lambda el, _: (0, 777),
+            AXUIElementPerformAction=lambda el, act: 0,
+            AXUIElementSetAttributeValue=lambda el, attr, val: 0,
+        )
+        ax.quartz = SimpleNamespace(
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGWindowListExcludeDesktopElements=16,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda opts, wid: [
+                {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 777,
+                 "kCGWindowOwnerName": "OtherApp", "kCGWindowBounds": {"Width": 800, "Height": 600}},
+            ],
+        )
+        ax.app = lambda pid: target_app_el if pid == 555 else other_app_el
+        ax.value = lambda el, name: el.attrs.get(name) if isinstance(el, _El) else None
+
+        with patch("desktop_driver.subprocess.run", side_effect=OSError("no osascript")):
+            with self.assertRaises(CommandError) as ctx:
+                ax.window_action("windows.focus", {"id": "mac:555:1"})
+        d = ctx.exception.details
+        self.assertEqual(ctx.exception.code, "window_focus_failed")
+        self.assertEqual(d["frontmost_source"], "ax_focused_app")
+        self.assertEqual(d["ax_focused_pid"], 777)
+        self.assertEqual(d["cg_top_window_pid"], 777)
+        self.assertEqual(d["nsworkspace_pid"], 888)
+        self.assertTrue(d["conflicting_probes"])
+
+
 if __name__ == "__main__":
     unittest.main()
