@@ -22,7 +22,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -332,7 +334,34 @@ public final class DaemonInstrumentation extends Instrumentation {
 
         for (WindowEntry win : windows) {
             if (win.root != null && counter[0] < MAX_NODES) {
-                traverseNode(win.root, null, win.id, 0, maxDepth, includeHidden, nodes, counter);
+                int startIdx = nodes.size();
+                traverseNode(win.root, null, win.id, 0, maxDepth, includeHidden, win.active || win.focused, nodes, counter);
+                // On Android API 35/36, Compose AlertDialog / ModalBottomSheet windows can report
+                // isVisibleToUser()==false on every node in the active dialog window despite valid
+                // positive screen bounds. If an active/focused window has nodes with valid bounds
+                // inside the window and ZERO nodes reported visibleToUser, recover their visibility.
+                if (win.active || win.focused) {
+                    boolean anyVisToUser = false;
+                    for (int k = startIdx; k < nodes.size(); k++) {
+                        if (nodes.get(k).visibleToUser && nodes.get(k).width > 0 && nodes.get(k).height > 0) {
+                            anyVisToUser = true;
+                            break;
+                        }
+                    }
+                    if (!anyVisToUser && nodes.size() > startIdx) {
+                        boolean hasWinBounds = win.bounds != null && win.bounds.width() > 0 && win.bounds.height() > 0;
+                        for (int k = startIdx; k < nodes.size(); k++) {
+                            CapturedNode cn = nodes.get(k);
+                            if (cn.width > 0 && cn.height > 0) {
+                                if (!hasWinBounds || Rect.intersects(
+                                        new Rect(cn.left, cn.top, cn.left + cn.width, cn.top + cn.height),
+                                        win.bounds)) {
+                                    cn.visible = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         long tTraverse = SystemClock.uptimeMillis();
@@ -445,12 +474,19 @@ public final class DaemonInstrumentation extends Instrumentation {
         } catch (Throwable ignored) {
         }
         boolean hasActiveRoot = false;
+        Set<Integer> seenWindowIdsWithRoot = new HashSet<Integer>();
         if (rawWindows != null && !rawWindows.isEmpty()) {
             for (AccessibilityWindowInfo w : rawWindows) {
                 if (w == null) continue;
                 AccessibilityNodeInfo root = null;
                 try {
                     root = w.getRoot();
+                    if (root != null) {
+                        try {
+                            root.refresh();
+                        } catch (Throwable ignored) {
+                        }
+                    }
                 } catch (Throwable ignored) {
                 }
                 Rect b = new Rect();
@@ -469,6 +505,9 @@ public final class DaemonInstrumentation extends Instrumentation {
                 String wtype = classifyWindowType(w.getType(), pkg);
                 boolean active = w.isActive();
                 boolean focused = w.isFocused();
+                if (root != null) {
+                    seenWindowIdsWithRoot.add(w.getId());
+                }
                 if (active && root != null) {
                     hasActiveRoot = true;
                 }
@@ -486,19 +525,34 @@ public final class DaemonInstrumentation extends Instrumentation {
                         root));
             }
         }
-        if (!hasActiveRoot) {
-            AccessibilityNodeInfo activeRoot = null;
-            try {
-                activeRoot = automation.getRootInActiveWindow();
-            } catch (Throwable ignored) {
-            }
+        // Always check getRootInActiveWindow() so newly presented Compose Dialog / AlertDialog windows
+        // not yet populated with a non-null root in getWindows() are never missed.
+        AccessibilityNodeInfo activeRoot = null;
+        try {
+            activeRoot = automation.getRootInActiveWindow();
             if (activeRoot != null) {
+                try {
+                    activeRoot.refresh();
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (activeRoot != null) {
+            int activeWinId = activeRoot.getWindowId();
+            if (!hasActiveRoot || !seenWindowIdsWithRoot.contains(activeWinId)) {
                 Rect b = new Rect();
                 activeRoot.getBoundsInScreen(b);
                 String pkg = activeRoot.getPackageName() != null ? activeRoot.getPackageName().toString() : "";
+                String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
                 result.add(new WindowEntry(
-                        "android:win:active", pkg, pkg, classifyWindowType(AccessibilityWindowInfo.TYPE_APPLICATION, pkg),
+                        winKey, pkg, pkg, classifyWindowType(AccessibilityWindowInfo.TYPE_APPLICATION, pkg),
                         b, result.size() + 1, true, true, false, activeRoot));
+            } else if (Build.VERSION.SDK_INT < 33) {
+                try {
+                    activeRoot.recycle();
+                } catch (Throwable ignored) {
+                }
             }
         }
         return result;
@@ -524,6 +578,7 @@ public final class DaemonInstrumentation extends Instrumentation {
             int depth,
             int maxDepth,
             boolean includeHidden,
+            boolean activeWindow,
             List<CapturedNode> out,
             int[] counter) {
         if (node == null || depth > maxDepth || counter[0] >= MAX_NODES) {
@@ -537,54 +592,70 @@ public final class DaemonInstrumentation extends Instrumentation {
         } catch (Throwable ignored) {
         }
         boolean visible = visToUser && r.width() > 0 && r.height() > 0;
-        if (!includeHidden && !visible) {
-            return;
-        }
+        boolean emit = includeHidden || visible;
         boolean password = node.isPassword();
-        String id = String.valueOf(++counter[0]);
-        CapturedNode cn = new CapturedNode();
-        cn.id = id;
-        cn.parentId = parentId;
-        cn.windowId = windowId;
-        cn.className = safeStr(node.getClassName(), 256);
-        cn.packageName = safeStr(node.getPackageName(), 256);
-        cn.resourceId = safeStr(node.getViewIdResourceName(), 512);
-        cn.text = password ? "" : safeStr(node.getText(), 4096);
-        cn.contentDesc = password ? "" : safeStr(node.getContentDescription(), 1024);
-        if (!password && Build.VERSION.SDK_INT >= 26) {
-            cn.hint = safeStr(node.getHintText(), 512);
-        } else {
-            cn.hint = "";
-        }
-        cn.visible = visible;
-        cn.enabled = node.isEnabled();
-        cn.clickable = node.isClickable();
-        cn.longClickable = node.isLongClickable();
-        cn.scrollable = node.isScrollable();
-        cn.focusable = node.isFocusable();
-        cn.focused = node.isFocused();
-        cn.checkable = node.isCheckable();
-        cn.checked = node.isChecked();
-        cn.selected = node.isSelected();
-        cn.editable = node.isEditable();
-        cn.password = password;
-        cn.left = r.left;
-        cn.top = r.top;
-        cn.width = Math.max(0, r.width());
-        cn.height = Math.max(0, r.height());
+        String effectiveParentId = parentId;
+        String className = safeStr(node.getClassName(), 256);
 
-        if (!password) {
-            AccessibilityNodeInfo.RangeInfo range = node.getRangeInfo();
-            if (range != null) {
-                cn.hasRange = true;
-                cn.rangeMin = range.getMin();
-                cn.rangeMax = range.getMax();
-                cn.rangeCur = range.getCurrent();
+        if (emit) {
+            String id = String.valueOf(++counter[0]);
+            effectiveParentId = id;
+            CapturedNode cn = new CapturedNode();
+            cn.id = id;
+            cn.parentId = parentId;
+            cn.windowId = windowId;
+            cn.className = className;
+            cn.packageName = safeStr(node.getPackageName(), 256);
+            cn.resourceId = safeStr(node.getViewIdResourceName(), 512);
+            cn.text = password ? "" : safeStr(node.getText(), 4096);
+            cn.contentDesc = password ? "" : safeStr(node.getContentDescription(), 1024);
+            if (!password && Build.VERSION.SDK_INT >= 26) {
+                cn.hint = safeStr(node.getHintText(), 512);
+            } else {
+                cn.hint = "";
+            }
+            cn.visibleToUser = visToUser;
+            cn.visible = visible;
+            cn.enabled = node.isEnabled();
+            cn.clickable = node.isClickable();
+            cn.longClickable = node.isLongClickable();
+            cn.scrollable = node.isScrollable();
+            cn.focusable = node.isFocusable();
+            cn.focused = node.isFocused();
+            cn.checkable = node.isCheckable();
+            cn.checked = node.isChecked();
+            cn.selected = node.isSelected();
+            cn.editable = node.isEditable();
+            cn.password = password;
+            cn.left = r.left;
+            cn.top = r.top;
+            cn.width = Math.max(0, r.width());
+            cn.height = Math.max(0, r.height());
+
+            if (!password) {
+                AccessibilityNodeInfo.RangeInfo range = node.getRangeInfo();
+                if (range != null) {
+                    cn.hasRange = true;
+                    cn.rangeMin = range.getMin();
+                    cn.rangeMax = range.getMax();
+                    cn.rangeCur = range.getCurrent();
+                }
+            }
+            out.add(cn);
+        }
+
+        // Always traverse children even when an ancestor container reports !visible (e.g. Compose
+        // AlertDialog / DialogLayout / AndroidComposeView wrappers whose descendants are visible).
+        int childCount = node.getChildCount();
+        if (childCount <= 0 && activeWindow && depth <= 6
+                && (className.contains("Compose") || className.contains("Dialog") || className.endsWith("FrameLayout"))) {
+            try {
+                if (node.refresh()) {
+                    childCount = node.getChildCount();
+                }
+            } catch (Throwable ignored) {
             }
         }
-        out.add(cn);
-
-        int childCount = node.getChildCount();
         if (childCount <= 0 || depth >= maxDepth || counter[0] >= MAX_NODES) {
             return;
         }
@@ -593,7 +664,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         for (AccessibilityNodeInfo child : children) {
             if (child == null) continue;
             if (counter[0] < MAX_NODES) {
-                traverseNode(child, id, windowId, depth + 1, maxDepth, includeHidden, out, counter);
+                traverseNode(child, effectiveParentId, windowId, depth + 1, maxDepth, includeHidden, activeWindow, out, counter);
             }
             if (Build.VERSION.SDK_INT < 33) {
                 try {
@@ -712,6 +783,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         String text;
         String contentDesc;
         String hint;
+        boolean visibleToUser;
         boolean visible;
         boolean enabled;
         boolean clickable;

@@ -13,7 +13,10 @@ import time
 from agent import Client, ClientError
 from contract import FILE_NAME, SELECTOR, validate
 from explore import UI, validate_selector
+from semantics import unified_label
 from workflow import NAME, bind, compile_workflow, read_mapping, replay
+
+CAPTURE_ELEMENT_FIELDS = frozenset({"text", "label", "name", "value"})
 
 
 def load_devices(path, *, minimum=2):
@@ -40,9 +43,11 @@ def validate_capture(capture):
         return "clipboard.get"
     if kind == "file_sha256" and set(capture) == {"kind", "name"}:
         return "files.read"
-    if kind == "element_text" and set(capture) == {"kind", "selector"}:
-        return "element.find"
-    raise ValueError("Use a clipboard, file digest, or semantic text capture.")
+    if kind in ("element_text", "element_label"):
+        keys = set(capture)
+        if keys == {"kind", "selector"} or (keys == {"kind", "selector", "field"} and capture.get("field") in CAPTURE_ELEMENT_FIELDS):
+            return "element.find"
+    raise ValueError("Use a clipboard, file digest, element_label, or element_text capture.")
 
 
 def validate_scenario(scenario, clients, initial):
@@ -95,18 +100,20 @@ def validate_scenario(scenario, clients, initial):
 def prepare_capture(spec, context):
     command = validate_capture(spec)
     if command == "clipboard.get":
-        return command, {}
+        return command, {}, "text"
     if command == "files.read":
         name = bind(spec["name"], context)
         validate(name, FILE_NAME, "file name")
-        return command, {"name": name}
+        return command, {"name": name}, "sha256"
     selector = bind(spec["selector"], context)
     validate(selector, SELECTOR, "selector")
     validate_selector(selector)
-    return command, {"selector": {**selector, "visible": True}}
+    default_field = "label" if spec.get("kind") == "element_label" else "text"
+    field = spec.get("field") or default_field
+    return command, {"selector": {**selector, "visible": True}}, field
 
 
-def capture_value(ui, command, params):
+def capture_value(ui, command, params, field="text"):
     result = ui.call(command, params)
     if command == "clipboard.get":
         return result["text"]
@@ -116,8 +123,18 @@ def capture_value(ui, command, params):
             raise ValueError("The exchange file length did not match the response.")
         return sha256(data).hexdigest()
     if result["matched"] != 1:
-        raise ValueError("A semantic text capture must resolve to one visible element.")
-    return result["nodes"][0]["text"]
+        raise ValueError("A semantic element capture must resolve to one visible element.")
+    node = result["nodes"][0]
+    if field == "label":
+        lbl = node.get("label")
+        if isinstance(lbl, str) and lbl:
+            return lbl
+        return unified_label(node.get("name"), node.get("text"))
+    if field == "value":
+        val = node.get("value")
+        return "" if val is None else str(val)
+    val = node.get(field)
+    return "" if val is None else str(val)
 
 
 def stage_parallel(lanes, clients, context, capabilities, directory):
@@ -130,7 +147,7 @@ def stage_parallel(lanes, clients, context, capabilities, directory):
             compile_workflow(workflow, supplied, capabilities[name])
             inputs[name] = supplied
         captures[name] = {key: prepare_capture(spec, context) for key, spec in lane.get("capture", {}).items()}
-        for command, _ in captures[name].values():
+        for command, _, _ in captures[name].values():
             if command not in capabilities[name]["commands"]:
                 raise ValueError(f"Device {name} does not provide the requested observation.")
 
@@ -146,8 +163,8 @@ def stage_parallel(lanes, clients, context, capabilities, directory):
                 result.update(status=report["status"], report=f"{directory.name}/{name}/report.json")
             if result["status"] == "passed":
                 ui = UI(clients[name])
-                bindings = {key: capture_value(ui, command, params)
-                            for key, (command, params) in captures[name].items()}
+                bindings = {key: capture_value(ui, command, params, field)
+                            for key, (command, params, field) in captures[name].items()}
         except (ClientError, OSError, ValueError, KeyError) as error:
             result.update(status="failed", error=str(error))
         result["elapsed_ms"] = round((time.monotonic() - started) * 1000)

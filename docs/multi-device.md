@@ -18,7 +18,7 @@ python3 coordinate.py scenario.json --devices devices.json \
 
 A scenario has `version: 1`, an optional list of declared `inputs`, and ordered `stages`. Each stage maps device names to versioned workflows, read-only captures, or both. The coordinator validates every device's operations for the stage before sending a mutation. Devices in a stage run in parallel. A later stage starts after all devices in the previous stage pass.
 
-Captures bind values for later stages. Use `clipboard_text`, `element_text` with a unique visible selector, or `file_sha256` with a plain filename in a runner's configured exchange directory. An `equal` pair compares two available values. Reports list binding names and comparison outcomes. Capture variables can feed workflow inputs using `{"input":"name"}`.
+Captures bind values for later stages. Use `clipboard_text`, `element_label` (portable normalized caption across Android, iOS, and desktop), `element_text` (raw node `text` by default, or pass `"field": "label" | "text" | "name" | "value"`) with a unique visible selector, or `file_sha256` with a plain filename in a runner's configured exchange directory. An `equal` pair compares two available values. Reports list binding names and comparison outcomes. Capture variables can feed workflow inputs using `{"input":"name"}`.
 
 ```json
 {
