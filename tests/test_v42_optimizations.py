@@ -144,6 +144,16 @@ class TestHTTP11KeepAliveAndGzip(unittest.TestCase):
         with self.assertRaises(ClientError):
             _decompress_bounded(compressed, 1024)
 
+    def test_error_responses_are_not_gzipped_and_preserve_structured_code(self):
+        client = Client(self.conn, self.token_file, timeout=15, retries=0)
+        try:
+            with self.assertRaises(ClientError) as ctx:
+                client.command("element.click", {"selector": {"label": "DoesNotExistAtAll999"}})
+            self.assertEqual(ctx.exception.status, 404)
+            self.assertEqual(ctx.exception.code, "element_not_found")
+        finally:
+            client.close()
+
 
 class TestDesktopPersistentWorkers(unittest.TestCase):
     def test_windows_tree_server_script_emits_ready_and_parent_id(self):

@@ -328,7 +328,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         encoded_gzip = False
         if (
-            len(payload) >= 512
+            200 <= code < 300
+            and len(payload) >= 512
             and content_type.startswith(("application/json", "text/"))
             and self._wants_gzip()
         ):

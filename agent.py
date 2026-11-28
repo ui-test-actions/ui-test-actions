@@ -335,7 +335,10 @@ class Client:
                 try:
                     with error:
                         raw = error.read(512 * 1024)
-                except (OSError, HTTPException):
+                        err_hdrs = getattr(error, "headers", None)
+                        if err_hdrs is not None and (err_hdrs.get("Content-Encoding") or "").lower() == "gzip":
+                            raw = _decompress_bounded(raw, 512 * 1024)
+                except (OSError, HTTPException, ClientError):
                     raw = b""
                 try:
                     error_payload = json.loads(raw)

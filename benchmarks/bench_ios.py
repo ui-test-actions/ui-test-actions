@@ -41,10 +41,13 @@ def _cmd_out(cmd: list[str], timeout: int = 15) -> str | None:
 
 
 def reset_showcase(udid: str) -> None:
-    subprocess.run(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False, timeout=15,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(["xcrun", "simctl", "terminate", udid, BUNDLE_ID], check=False, timeout=30,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        pass
     time.sleep(0.4)
-    subprocess.run(["xcrun", "simctl", "launch", udid, BUNDLE_ID], check=True, timeout=30,
+    subprocess.run(["xcrun", "simctl", "launch", udid, BUNDLE_ID], check=True, timeout=45,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.5)
 
@@ -204,8 +207,8 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(s1, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.scroll_into_view({"label_contains": "Adaptive Alert Dialog", "visible": True}, max_scrolls=10)
-            r2 = ui.click({"label_contains": "Adaptive Alert Dialog", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
+            ui.scroll_into_view({"label_contains": "Alert Dialog", "visible": True}, max_scrolls=10)
+            r2 = ui.click({"label_contains": "Alert Dialog", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r2.get("diff") or r2, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
@@ -213,7 +216,7 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r3.get("diff") or r3, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.assert_element({"label": "Ok", "visible": True}, exists=True)
+            ui.action("element.assert", {"selector": {"label": "Ok", "visible": True}, "state": "visible"})
             r4 = ui.click({"label": "Ok", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r4.get("diff") or r4, ensure_ascii=False))

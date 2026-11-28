@@ -481,7 +481,14 @@ class AxeSimulator:
 
         with TemporaryDirectory(prefix="ios-ui-capture-") as directory:
             capture = Path(directory) / "screen.png"
-            _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=25)
+            for attempt in range(2):
+                try:
+                    _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=45)
+                    break
+                except subprocess.TimeoutExpired:
+                    if attempt == 1:
+                        raise
+                    time.sleep(1.0)
             with Image.open(capture) as image:
                 if image.size != self.capture_size or self.viewport is None:
                     root_size = frame(self.observe()[0])

@@ -238,8 +238,8 @@ def bench_uita(serial: str, apk_path: str, n_snap: int, n_act: int, n_wf: int) -
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(s1, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.scroll_into_view({"label_contains": "Adaptive Alert Dialog", "visible": True}, max_scrolls=10)
-            r2 = ui.click({"label_contains": "Adaptive Alert Dialog", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
+            ui.scroll_into_view({"label_contains": "Alert Dialog", "visible": True}, max_scrolls=10)
+            r2 = ui.click({"label_contains": "Alert Dialog", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r2.get("diff") or r2, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
@@ -247,7 +247,7 @@ def bench_uita(serial: str, apk_path: str, n_snap: int, n_act: int, n_wf: int) -
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r3.get("diff") or r3, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.assert_element({"label": "Ok", "visible": True}, exists=True)
+            ui.action("element.assert", {"selector": {"label": "Ok", "visible": True}, "state": "visible"})
             r4 = ui.click({"label": "Ok", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r4.get("diff") or r4, ensure_ascii=False))
@@ -274,11 +274,11 @@ def bench_uita(serial: str, apk_path: str, n_snap: int, n_act: int, n_wf: int) -
         # Server-side batch execution of the same Alert Dialog open+assert+dismiss sequence
         def run_batch(_i: int):
             reset_showcase(serial)
-            ui.scroll_into_view({"label_contains": "Adaptive Alert Dialog", "visible": True}, max_scrolls=10)
+            ui.scroll_into_view({"label_contains": "Alert Dialog", "visible": True}, max_scrolls=10)
             return ui.client.batch([
-                {"command": "element.click", "params": {"selector": {"label_contains": "Adaptive Alert Dialog", "visible": True}, "index": 0, "settle": "fast"}},
+                {"command": "element.click", "params": {"selector": {"label_contains": "Alert Dialog", "visible": True}, "index": 0, "settle": "fast"}},
                 {"command": "element.click", "params": {"selector": {"label_contains": "Show", "visible": True}, "index": 0, "settle": "fast"}},
-                {"command": "element.assert", "params": {"selector": {"label": "Ok", "visible": True}, "exists": True}},
+                {"command": "element.assert", "params": {"selector": {"label": "Ok", "visible": True}, "state": "visible"}},
                 {"command": "element.click", "params": {"selector": {"label": "Ok", "visible": True}, "index": 0, "settle": "fast"}},
                 {"command": "keyboard.press", "params": {"keys": ["back"], "settle": "fast"}},
             ], timeout_ms=25000)
