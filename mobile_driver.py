@@ -530,6 +530,12 @@ class AndroidAccessibilityDaemon:
             _run("keytool", "-genkeypair", "-noprompt", "-keystore", str(key), "-storepass", "android",
                  "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
                  "-validity", "2", "-dname", "CN=Temporary UI Test Accessibility Daemon", timeout=40)
+            zipalign = tools / "zipalign"
+            if zipalign.is_file():
+                import shutil
+                aligned = build / "aligned.apk"
+                _run(str(zipalign), "-f", "4", str(output_apk), str(aligned), timeout=20)
+                shutil.move(str(aligned), str(output_apk))
             _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(output_apk),
                  timeout=30)
 
@@ -537,7 +543,13 @@ class AndroidAccessibilityDaemon:
         with tempfile.TemporaryDirectory(prefix="uitest-a11y-apk-") as td:
             apk = Path(td) / "a11y-daemon.apk"
             self.build_apk(apk)
-            self.driver.adb("install", "-r", str(apk), timeout=60)
+            inst = subprocess.run(
+                [*self.driver.legacy.adb, "install", "-r", "-t", str(apk)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if inst.returncode != 0:
+                detail = ((inst.stderr or "") + " " + (inst.stdout or "")).strip()[:300]
+                raise RuntimeError(f"adb install a11y-daemon failed (rc={inst.returncode}): {detail}")
             self.installed = True
         try:
             self.driver.shell("dumpsys", "deviceidle", "whitelist", f"+{_A11Y_DAEMON_PACKAGE}", timeout=5)

@@ -336,10 +336,30 @@ class AxeSimulator:
             if not reply:
                 self._serve_proc = None
                 return None
+            # AXe serve returns `axe.output.command-result` JSON envelopes:
+            # {"schema": "...", "didError": false, "data": {"result": ...}}
+            try:
+                envelope = json.loads(reply)
+            except ValueError:
+                return reply.encode("utf-8")
+            if isinstance(envelope, dict) and ("didError" in envelope or "schema" in envelope):
+                if envelope.get("didError"):
+                    return None
+                data = envelope.get("data")
+                if isinstance(data, dict) and "result" in data:
+                    result = data["result"]
+                    if isinstance(result, str):
+                        return result.encode("utf-8")
+                    return json.dumps(result).encode("utf-8")
+                return b"{}"
             return reply.encode("utf-8")
         except (OSError, BrokenPipeError):
             self._serve_proc = None
             return None
+
+    def _axe_oneshot(self, *args, timeout=20, stdin=None):
+        self._last_engine = "axe_oneshot"
+        return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
 
     def axe(self, *args, timeout=20, stdin=None):
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
@@ -347,8 +367,7 @@ class AxeSimulator:
             if served is not None:
                 self._last_engine = "axe_serve"
                 return served
-        self._last_engine = "axe_oneshot"
-        return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
+        return self._axe_oneshot(*args, timeout=timeout, stdin=stdin)
 
     def _pid_map(self):
         now = time.monotonic()
@@ -370,20 +389,43 @@ class AxeSimulator:
         self._pid_cache = (now, result)
         return result
 
+    def _parse_roots(self, source):
+        if len(source) > 4_000_000:
+            raise RuntimeError("The AXe observation exceeded the size limit.")
+        decoded = json.loads(source)
+        if isinstance(decoded, dict):
+            # Unwrap envelope variants (e.g. {"elements": [...]} / {"roots": [...]} / {"hierarchy": [...]})
+            for key in ("elements", "roots", "hierarchy", "nodes", "result"):
+                val = decoded.get(key)
+                if isinstance(val, list) and val and isinstance(val[0], dict):
+                    return val
+            if "frame" in decoded or "children" in decoded:
+                return [decoded]
+        if isinstance(decoded, list) and decoded and isinstance(decoded[0], dict):
+            return decoded
+        return None
+
     def observe(self):
         try:
             source = self.axe("describe-ui")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
                                retryable=True, retry_after_ms=500) from None
-        if len(source) > 4_000_000:
-            raise RuntimeError("The AXe observation exceeded the size limit.")
+        roots = None
         try:
-            roots = json.loads(source)
+            roots = self._parse_roots(source)
         except ValueError:
-            raise CommandError("driver_not_ready", "AXe returned an incomplete accessibility observation.", 503,
-                               retryable=True, retry_after_ms=300) from None
-        if not isinstance(roots, list) or not roots or not isinstance(roots[0], dict):
+            roots = None
+        # If axe serve returned an unrecognized schema/empty payload, fall back cleanly to one-shot describe-ui!
+        if roots is None and self._last_engine == "axe_serve":
+            self._use_serve = False
+            try:
+                source = self._axe_oneshot("describe-ui")
+                roots = self._parse_roots(source)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
+                                   retryable=True, retry_after_ms=500) from None
+        if roots is None:
             raise CommandError("app_not_ready", "AXe did not return an active application hierarchy.", 503,
                                retryable=True, retry_after_ms=300)
         return roots

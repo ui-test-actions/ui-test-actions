@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import UIKit
 import XCTest
 
 /// Clean-room persistent XCTest HTTP runner for ui-test-actions.
@@ -257,11 +258,14 @@ final class UitaXCTestRunner: XCTestCase {
                 let name = (jsonBody["name"] as? String ?? "home").lowercased()
                 if name == "home" {
                     XCUIDevice.shared.press(.home)
-                } else if name == "volume_up" {
+                }
+                #if !targetEnvironment(simulator)
+                if name == "volume_up" {
                     XCUIDevice.shared.press(.volumeUp)
                 } else if name == "volume_down" {
                     XCUIDevice.shared.press(.volumeDown)
                 }
+                #endif
                 self.sendJSON(conn, status: 200, object: ["ok": true, "name": name])
 
             case ("POST", "/orientation"):
@@ -368,7 +372,6 @@ final class UitaXCTestRunner: XCTestCase {
             "owner_app": ownerBundle,
             "enabled": snap.isEnabled,
             "selected": snap.isSelected,
-            "focused": snap.hasFocus,
             "is_remote": isRemote,
             "frame": [
                 "x": f.origin.x.isFinite ? f.origin.x : 0.0,
