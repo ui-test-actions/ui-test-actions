@@ -10,10 +10,12 @@ from pathlib import Path
 import platform
 import secrets
 import subprocess
+import threading
 import time
 import uuid
 
 if os.name == "nt":
+    import ctypes
     import msvcrt
 else:
     import fcntl
@@ -76,6 +78,24 @@ def _is_process_alive(pid: int, expected_start_time: str = "", expected_boot_id:
         return False
     if expected_boot_id and expected_boot_id != _host_boot_id():
         return False
+    if os.name == "nt":
+        # On Windows, os.kill(pid, 0) sends CTRL_C_EVENT to the console group!
+        # Use OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess instead.
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = ctypes.get_last_error()
+            # ERROR_ACCESS_DENIED (5) means the process exists under another user
+            return err == 5
+        try:
+            code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
     # Check zombie on Linux /proc
     status_path = Path(f"/proc/{pid}/status")
     if status_path.is_file():
@@ -114,6 +134,9 @@ def canonical_device_key(target: str, device_id: str) -> str:
 class DeviceLockStore:
     """Zero-daemon decentralized device reservation store using short-lived kernel file locks."""
 
+    _THREAD_LOCKS_GUARD = threading.Lock()
+    _THREAD_LOCKS: dict[str, threading.Lock] = {}
+
     def __init__(self, state_dir: Path | str | None = None):
         self.root = Path(state_dir).resolve() if state_dir is not None else _default_state_dir()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -128,27 +151,46 @@ class DeviceLockStore:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    @classmethod
+    def _thread_lock_for(cls, lock_key: str) -> threading.Lock:
+        with cls._THREAD_LOCKS_GUARD:
+            lk = cls._THREAD_LOCKS.get(lock_key)
+            if lk is None:
+                lk = threading.Lock()
+                cls._THREAD_LOCKS[lock_key] = lk
+            return lk
+
     @contextmanager
     def _mutex(self, device_key: str):
         d = self._device_dir(device_key)
         lock_file = d / "mutex.lock"
-        fh = open(lock_file, "a+b")
-        try:
-            if os.name == "nt":
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            yield d / "state.json"
-        finally:
+        tlock = self._thread_lock_for(str(lock_file))
+        with tlock:
+            fh = open(lock_file, "a+b")
             try:
                 if os.name == "nt":
                     fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    deadline = time.monotonic() + 15.0
+                    while True:
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
                 else:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                yield d / "state.json"
             finally:
-                fh.close()
+                try:
+                    if os.name == "nt":
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    fh.close()
 
     @staticmethod
     def _load_state(state_path: Path, device_key: str) -> dict:
