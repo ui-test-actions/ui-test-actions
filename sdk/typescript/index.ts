@@ -159,8 +159,23 @@ export class UiTestClient {
     return (await this.tool("ui_action", { device, command, params, request_id: requestId })).structuredContent as Result
   }
 
-  async batch(device: string, steps: UiAction[], requestId?: string): Promise<Params> {
-    return (await this.tool("ui_batch", { device, steps, request_id: requestId })).structuredContent
+  async batch(device: string, steps: UiAction[], requestId?: string, policy?: "stop_on_error" | "continue_on_error", timeoutMs?: number): Promise<Params> {
+    const args: Record<string, unknown> = { device, steps, request_id: requestId }
+    if (policy !== undefined) args.policy = policy
+    if (timeoutMs !== undefined) args.timeout_ms = timeoutMs
+    return (await this.tool("ui_batch", args)).structuredContent
+  }
+
+  async actionStatus(device: string, requestId: string): Promise<Params> {
+    return (await this.tool("ui_action_status", { device, request_id: requestId })).structuredContent
+  }
+
+  async health(device: string): Promise<Params> {
+    return (await this.tool("ui_health", { device })).structuredContent
+  }
+
+  async extend(device: string, minutes: number): Promise<Params> {
+    return (await this.tool("ui_extend", { device, minutes })).structuredContent
   }
 
   async assert(device: string, expect: Params): Promise<void> {

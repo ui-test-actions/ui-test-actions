@@ -40,7 +40,7 @@ print(android.inspect(limit=100))
 Path("screen.png").write_bytes(android.screenshot())
 ```
 
-`LiveUI.open` also accepts individual connection, token-file, and optional Access-file paths. Use `action`, `batch`, `expect`, and `run` on a live device or `coordinate` on the group. These methods share the same HTTPS client and workflow engine as the existing command-line tools. Runner rejections expose the HTTP status and structured response.
+`LiveUI.open` also accepts individual connection, token-file, and optional Access-file paths (`Path` or `str`), plus configurable `timeout` and `retries`. In addition to `action`, `batch` (up to 64 steps with `policy` and `step_id` resume), `expect`, and `run`, `LiveUI` exposes first-class helpers: `health`, `heartbeat`, `extend`, `close_session`, `action_status`, `recover_action`, `device_info`, `windows`, `target`, `alert_present`, `alert_accept`, `alert_deny`, `alert_dismiss`, `find`, `wait`, `assert_element`, `click`, `toggle`, `adjust`, `scroll_into_view`, `rotate`, `set_orientation`, `wait_ready`, and `screenshot(wait_stable_ms=..., bind_snapshot=True)`. Runner rejections expose `error.status`, `error.code`, `error.details`, `error.retryable`, and `error.retry_after_ms` so callers branch without parsing human-readable strings.
 
 ## MCP for an existing agent
 

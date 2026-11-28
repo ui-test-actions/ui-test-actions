@@ -28,8 +28,14 @@ TOOLS = {
     "ui_inspect": ("Observe the device's native accessibility tree.", obj(("device",), device=DEVICE, limit=integer(1, 1200))),
     "ui_screenshot": ("Capture the current UI as a PNG image.", obj(("device",), device=DEVICE)),
     "ui_action": ("Execute a typed action from ui_capabilities.", obj(("device", "command"), device=DEVICE, **ACTION_FIELDS)),
-    "ui_batch": ("Execute up to twelve typed actions in order on one device.",
+    "ui_batch": ("Execute up to 64 typed actions in order on one device with per-step tracking.",
                  obj(("device", "steps"), device=DEVICE, **BATCH_FIELDS)),
+    "ui_action_status": ("Query the execution status and result of a prior action or batch request_id.",
+                         obj(("device", "request_id"), device=DEVICE, request_id=ACTION_FIELDS["request_id"])),
+    "ui_health": ("Read session health, remaining time, and active action state.",
+                  obj(("device",), device=DEVICE)),
+    "ui_extend": ("Extend a live session within its authorized maximum duration.",
+                  obj(("device", "minutes"), device=DEVICE, minutes=integer(1, 60))),
     "ui_assert": ("Wait for one explicit element or pixel condition.",
                   obj(("device", "expect"), device=DEVICE, expect=ASSERTION)),
     "ui_workflow": ("Replay a tested workflow and retain local evidence.",
@@ -87,8 +93,15 @@ class MCP:
                 result = device.inspect(params.get("limit", 200))
             elif name == "ui_action":
                 result = device.action(params["command"], params.get("params"), request_id=params.get("request_id"))
+            elif name == "ui_action_status":
+                result = device.action_status(params["request_id"])
+            elif name == "ui_health":
+                result = device.health()
+            elif name == "ui_extend":
+                result = device.extend(params["minutes"])
             else:
-                result = device.batch(params["steps"], request_id=params.get("request_id"))
+                result = device.batch(params["steps"], request_id=params.get("request_id"),
+                                      policy=params.get("policy"), timeout_ms=params.get("timeout_ms"))
             return tool_result(result, error=result.get("ok") is False)
         except ClientError as error:
             data = error.payload.get("error", {}) if isinstance(error.payload, dict) else {}
