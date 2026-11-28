@@ -9,8 +9,56 @@ import os
 import platform
 import statistics
 import subprocess
+import sys
+import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
+
+
+def start_local_session(root: Path, control_dir: Path, env: dict[str, str], timeout_s: float = 180.0):
+    """Launch session.py with transport=local, renewing HoldLease heartbeat until stopped."""
+    control_dir.mkdir(parents=True, exist_ok=True)
+    stop_event = threading.Event()
+    marker = control_dir / "hold-heartbeat"
+    marker.write_text("0\n", encoding="utf-8")
+
+    def renew_loop():
+        tick = 1
+        while not stop_event.is_set():
+            try:
+                marker.write_text(f"{tick}\n", encoding="utf-8")
+                tick += 1
+            except OSError:
+                pass
+            stop_event.wait(2.0)
+
+    renewer = threading.Thread(target=renew_loop, daemon=True)
+    renewer.start()
+
+    run_env = dict(env)
+    run_env.setdefault("GITHUB_STEP_SUMMARY", str(control_dir / "summary.md"))
+    log_path = control_dir / "session.log"
+    proc = subprocess.Popen(
+        [sys.executable, str(root / "session.py"), str(control_dir)],
+        env=run_env,
+        stdout=open(log_path, "w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+    )
+    conn_file = control_dir / "connection.json"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline and not conn_file.exists():
+        if proc.poll() is not None:
+            stop_event.set()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:]
+            raise RuntimeError(f"session.py exited early (rc={proc.returncode}): {tail}")
+        time.sleep(0.15)
+    if not conn_file.exists():
+        stop_event.set()
+        proc.terminate()
+        tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:]
+        raise TimeoutError(f"session.py did not write connection.json: {tail}")
+    return proc, conn_file, stop_event
 
 
 def percentiles(values: list[float]) -> dict[str, Any]:

@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from stats_util import count_tokens, host_metadata, percentiles, sample_process_usage, timed_loop
+from stats_util import count_tokens, host_metadata, percentiles, sample_process_usage, start_local_session, timed_loop
 
 BUNDLE_ID = "io.github.apdelrahman1911.nativecmpkit.sample"
 
@@ -77,12 +77,13 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
         "driver": "ios_axe (AXe serve + UitaXCTestRunner)",
     }
     proc = None
+    stop_lease = None
     try:
         tok = secrets.token_hex(32)
         tok_file = tmp / "tok"
         tok_file.write_text(tok + "\n", encoding="utf-8")
         digest = hashlib.sha256(tok.encode()).hexdigest()
-        conn_file = tmp / "connection.json"
+        control_dir = tmp / "control"
         env = os.environ.copy()
         env.update({
             "UI_TEST_TARGET": "ios",
@@ -94,7 +95,6 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
             "UI_TEST_IOS_AXE_PATH": axe_path,
             "UI_TEST_APP_IDS": BUNDLE_ID,
             "UI_TEST_APP_INSTALLS": json.dumps({BUNDLE_ID: app_path}),
-            "UI_TEST_CONNECTION_FILE": str(conn_file),
             "UI_TEST_READY": f"xcrun simctl spawn {udid} launchctl list | grep -Fq UIKitApplication:{BUNDLE_ID}",
             "PYTHONUNBUFFERED": "1",
         })
@@ -102,17 +102,7 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
             env["UI_TEST_IOS_XCTEST_RUN"] = xctest_run
 
         t_cold = time.perf_counter()
-        proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "session.py")],
-            env=env, stdout=open(tmp / "session.log", "w"), stderr=subprocess.STDOUT,
-        )
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and not conn_file.exists():
-            if proc.poll() is not None:
-                raise RuntimeError(f"session.py exited early: {(tmp / 'session.log').read_text()[-500:]}")
-            time.sleep(0.15)
-        if not conn_file.exists():
-            raise TimeoutError("session.py did not write connection.json")
+        proc, conn_file, stop_lease = start_local_session(ROOT, control_dir, env, timeout_s=150.0)
 
         ui = LiveUI.open(str(conn_file), str(tok_file), timeout=45, retries=1)
         net_stats = {"requests": 0, "tx_bytes": 0, "rx_bytes": 0}
@@ -257,6 +247,8 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
     except Exception as exc:
         res["fatal_error"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if stop_lease is not None:
+            stop_lease.set()
         if proc and proc.poll() is None:
             proc.terminate()
             try:
@@ -291,7 +283,10 @@ def bench_agent_device(udid: str, n_snap: int, n_act: int, n_wf: int) -> dict[st
         return p.stdout
 
     try:
-        subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=15)
+        try:
+            subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=10)
+        except Exception:
+            pass
         t_cold = time.perf_counter()
         run_ad(["open", BUNDLE_ID], timeout=90)
         run_ad(["snapshot", "-i"], timeout=60)
@@ -327,7 +322,7 @@ def bench_agent_device(udid: str, n_snap: int, n_act: int, n_wf: int) -> dict[st
             return out
 
         res["diff_ms"] = timed_loop(ad_diff, n_snap)["stats"]
-        res["lookup_ms"] = timed_loop(lambda _i: run_ad(["find", "text", "Alert Dialog"], timeout=25), n_snap)["stats"]
+        res["lookup_ms"] = timed_loop(lambda _i: run_ad(["find", "text", "Adaptive Alert Dialog"], timeout=25), n_snap)["stats"]
         res["click_ms"] = timed_loop(lambda _i: run_ad(["press", "200", "110"], timeout=25), n_act)["stats"]
         res["scroll_ms"] = timed_loop(
             lambda i: run_ad(["scroll", "down" if i % 2 == 0 else "up"], timeout=25),
@@ -359,11 +354,11 @@ def bench_agent_device(udid: str, n_snap: int, n_act: int, n_wf: int) -> dict[st
             if idx == 0:
                 wf_obs.append(s1)
             for _ in range(6):
-                if "Alert Dialog" in s1:
+                if "Adaptive Alert Dialog" in s1:
                     break
                 run_ad(["scroll", "down"], timeout=20)
                 s1 = run_ad(["snapshot", "-i"], timeout=30)
-            run_ad(["find", "text", "Alert Dialog", "click"], timeout=25)
+            run_ad(["find", "text", "Adaptive Alert Dialog", "click"], timeout=25)
             s2 = run_ad(["snapshot", "-i"], timeout=30)
             if idx == 0:
                 wf_obs.append(s2)
@@ -390,7 +385,10 @@ def bench_agent_device(udid: str, n_snap: int, n_act: int, n_wf: int) -> dict[st
     except Exception as exc:
         res["fatal_error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=15)
+        try:
+            subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=10)
+        except Exception:
+            pass
     return res
 
 

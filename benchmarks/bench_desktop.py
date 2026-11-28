@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from stats_util import count_tokens, host_metadata, percentiles, sample_process_usage, timed_loop
+from stats_util import count_tokens, host_metadata, percentiles, sample_process_usage, start_local_session, timed_loop
 
 
 def _cmd_out(cmd: list[str], timeout: int = 15) -> str | None:
@@ -48,12 +48,13 @@ def bench_uita_desktop(target: str, launch_cmd: str, ready_cmd: str, n_snap: int
         "commit": _cmd_out(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
     }
     proc = None
+    stop_lease = None
     try:
         tok = secrets.token_hex(32)
         tok_file = tmp / "tok"
         tok_file.write_text(tok + "\n", encoding="utf-8")
         digest = hashlib.sha256(tok.encode()).hexdigest()
-        conn_file = tmp / "connection.json"
+        control_dir = tmp / "control"
         env = os.environ.copy()
         env.update({
             "UI_TEST_TARGET": target,
@@ -61,23 +62,12 @@ def bench_uita_desktop(target: str, launch_cmd: str, ready_cmd: str, n_snap: int
             "UI_TEST_TOKEN_SHA256": digest,
             "UI_TEST_DURATION_MINUTES": "15",
             "UI_TEST_STARTUP_TIMEOUT_SECONDS": "180",
-            "UI_TEST_CONNECTION_FILE": str(conn_file),
             "UI_TEST_LAUNCH": launch_cmd,
             "UI_TEST_READY": ready_cmd,
             "PYTHONUNBUFFERED": "1",
         })
         t_cold = time.perf_counter()
-        proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "session.py")],
-            env=env, stdout=open(tmp / "session.log", "w"), stderr=subprocess.STDOUT,
-        )
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline and not conn_file.exists():
-            if proc.poll() is not None:
-                raise RuntimeError(f"session.py exited early: {(tmp / 'session.log').read_text()[-600:]}")
-            time.sleep(0.15)
-        if not conn_file.exists():
-            raise TimeoutError("session.py did not write connection.json")
+        proc, conn_file, stop_lease = start_local_session(ROOT, control_dir, env, timeout_s=180.0)
 
         ui = LiveUI.open(str(conn_file), str(tok_file), timeout=45, retries=1)
         net_stats = {"requests": 0, "tx_bytes": 0, "rx_bytes": 0}
@@ -180,6 +170,8 @@ def bench_uita_desktop(target: str, launch_cmd: str, ready_cmd: str, n_snap: int
     except Exception as exc:
         res["fatal_error"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if stop_lease is not None:
+            stop_lease.set()
         if proc and proc.poll() is None:
             proc.terminate()
             try:
@@ -226,7 +218,10 @@ def bench_agent_device_desktop(target: str, n_snap: int) -> dict[str, Any]:
     except Exception as exc:
         res["fatal_error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=15)
+        try:
+            subprocess.run(["agent-device", "close", "--session", sess], capture_output=True, timeout=10)
+        except Exception:
+            pass
     return res
 
 
