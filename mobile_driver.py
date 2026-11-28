@@ -482,6 +482,7 @@ class MobileDriver:
         self.touch = None
         self.previous_rotation = None
         self.target_scope = {"scope": "active"}
+        self._windows_cache = (0.0, None)
         if target == "android":
             if os.environ.get("UI_TEST_ANDROID_IME", "1") != "0":
                 ime = AndroidIme(self)
@@ -727,10 +728,17 @@ class MobileDriver:
         self.shell("input", "keyevent" if len(keys) == 1 else "keycombination", *keys)
         return {}
 
-    def _android_windows(self):
+    def _android_windows(self, *, use_cache=False):
+        now = time.monotonic()
+        if use_cache:
+            cached_at, cached = self._windows_cache
+            if cached is not None and now - cached_at < 2.0:
+                return cached
         try:
             raw = self.shell("dumpsys", "window", "windows", timeout=8).decode("utf-8", errors="replace")
-            return parse_android_windows(raw)
+            parsed = parse_android_windows(raw)
+            self._windows_cache = (now, parsed)
+            return parsed
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return []
 
@@ -778,24 +786,29 @@ class MobileDriver:
 
     def _snapshot(self, params=None):
         params = params or {}
-        path = f"/data/local/tmp/uitest-tree-{uuid.uuid4().hex}.xml"
-        windows = self._android_windows() if self.target == "android" else None
+        windows = self._android_windows(use_cache=True) if self.target == "android" else None
         scope = params.get("scope") or self.target_scope.get("scope", "active")
         window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
         include_hidden = params.get("include_hidden", True)
-        try:
-            script = (
-                f"uiautomator dump {quote(path)} >/dev/null 2>&1 && cat {quote(path)}; "
-                f"s=$?; rm -f {quote(path)}; exit $s"
-            )
-            data = self.adb("exec-out", "sh", "-c", script, timeout=16)
-            return parse_android_tree(
-                data, windows=windows,
-                window_filter=None if scope == "all" else window_filter,
-                include_hidden=include_hidden,
-            )
-        except RuntimeError as error:
-            raise CommandError("driver_not_ready", str(error), 503, retryable=True, retry_after_ms=400) from None
+        last_error = None
+        for attempt in range(2):
+            path = f"/data/local/tmp/uitest-tree-{uuid.uuid4().hex}.xml"
+            try:
+                script = (
+                    f"uiautomator dump {quote(path)} >/dev/null 2>&1 && cat {quote(path)}; "
+                    f"s=$?; rm -f {quote(path)}; exit $s"
+                )
+                data = self.adb("exec-out", "sh", "-c", script, timeout=16)
+                return parse_android_tree(
+                    data, windows=windows,
+                    window_filter=None if scope == "all" else window_filter,
+                    include_hidden=include_hidden,
+                )
+            except RuntimeError as error:
+                last_error = error
+                if attempt == 0:
+                    time.sleep(0.35)
+        raise CommandError("driver_not_ready", str(last_error), 503, retryable=True, retry_after_ms=400) from None
 
     def _android_current_rotation(self):
         try:

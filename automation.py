@@ -1129,6 +1129,17 @@ class Automation:
                            if n.get("role") in ("alert", "popover", "sheet", "dialog")
                            or n.get("properties", {}).get("modal") is True), None)
         modal_win = next((w for w in reversed(windows) if w.get("modal")), None)
+        inferred_dialog = False
+        w, h = self.session.size
+        if not modal_node and not modal_win and nodes and w > 0 and h > 0:
+            root_b = nodes[0].get("bounds")
+            if (
+                root_b and root_b["x"] >= 20 and root_b["y"] >= 40
+                and root_b["width"] <= int(w * 0.92) and root_b["height"] <= int(h * 0.85)
+                and any(n.get("role") == "button" or n.get("properties", {}).get("clickable") for n in nodes)
+            ):
+                modal_node = nodes[0]
+                inferred_dialog = True
         if not modal_node and not modal_win:
             return {"present": False, "snapshot_id": snapshot["snapshot_id"]}
 
@@ -1148,20 +1159,52 @@ class Automation:
         else:
             scope_nodes = [n for n in nodes if not n.get("occluded")]
 
-        buttons = [
-            {"id": n["id"], "label": unified_label(n.get("label"), n.get("name"), n.get("text")),
-             "enabled": n.get("enabled", True), "bounds": n.get("bounds")}
-            for n in scope_nodes
-            if (n.get("role") in ("button", "menuitem") or n.get("properties", {}).get("clickable"))
-            and n.get("visible") and unified_label(n.get("label"), n.get("name"), n.get("text"))
-        ]
+        def _button_label(node):
+            lbl = unified_label(node.get("label"), node.get("name"), node.get("text"))
+            if lbl:
+                return lbl
+            # Derive label from descendant text nodes (e.g. Jetpack Compose Material3 Button { Text("Ok") })
+            parts = []
+            q = list(children_by_id.get(node["id"], ()))
+            visited = set()
+            while q:
+                c = q.pop(0)
+                if c["id"] in visited:
+                    continue
+                visited.add(c["id"])
+                cl = unified_label(c.get("label"), c.get("name"), c.get("text"))
+                if cl:
+                    parts.append(cl)
+                q.extend(children_by_id.get(c["id"], ()))
+            return " ".join(parts).strip()
+
+        buttons = []
+        seen_btn_labels = set()
+        for n in scope_nodes:
+            if not (n.get("role") in ("button", "menuitem") or n.get("properties", {}).get("clickable")):
+                continue
+            if not n.get("visible"):
+                continue
+            lbl = _button_label(n)
+            if not lbl:
+                continue
+            key = (lbl, (n.get("bounds") or {}).get("x"), (n.get("bounds") or {}).get("y"))
+            if key in seen_btn_labels:
+                continue
+            seen_btn_labels.add(key)
+            buttons.append({
+                "id": n["id"], "label": lbl,
+                "enabled": n.get("enabled", True), "bounds": n.get("bounds"),
+            })
+        btn_label_set = {b["label"] for b in buttons}
         texts = [
             unified_label(n.get("label"), n.get("name"), n.get("text"))
             for n in scope_nodes
             if n.get("role") in ("text", "heading") and n.get("visible")
             and unified_label(n.get("label"), n.get("name"), n.get("text"))
+            and unified_label(n.get("label"), n.get("name"), n.get("text")) not in btn_label_set
         ]
-        kind = (modal_node.get("role") if modal_node else None) or (modal_win.get("type") if modal_win else "alert")
+        kind = ("dialog" if inferred_dialog else (modal_node.get("role") if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
         has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close") for b in buttons)
         bounds = (modal_node.get("bounds") if modal_node else None) or (modal_win.get("bounds") if modal_win else None)
         outside = None

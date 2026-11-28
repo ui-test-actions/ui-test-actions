@@ -660,6 +660,37 @@ class LiveSessionV4Tests(unittest.TestCase):
         self.ui.identify(force=True)
         self.assertEqual(len(session_calls), 2)
 
+    def test_android_material3_compose_centered_dialog_alert_detection(self):
+        # Material3 Compose AlertDialog exposes centered inset FrameLayout + unlabeled Button wrapping TextView
+        self.driver._nodes = lambda: [
+            {"id": "1", "parent_id": None, "role": "framelayout", "native_role": "android.widget.FrameLayout",
+             "name": "", "label": "", "text": "", "visible": True, "enabled": True,
+             "bounds": {"x": 50, "y": 300, "width": 300, "height": 220}, "window_id": "win:dlg", "properties": {}, "actions": []},
+            {"id": "2", "parent_id": "1", "role": "text", "native_role": "android.widget.TextView",
+             "name": "", "label": "Alert Dialog", "text": "Alert Dialog", "visible": True, "enabled": True,
+             "bounds": {"x": 70, "y": 320, "width": 200, "height": 30}, "window_id": "win:dlg", "properties": {}, "actions": []},
+            {"id": "3", "parent_id": "1", "role": "button", "native_role": "android.widget.Button",
+             "name": "", "label": "", "text": "", "visible": True, "enabled": True,
+             "bounds": {"x": 100, "y": 440, "width": 80, "height": 44}, "window_id": "win:dlg",
+             "properties": {"clickable": True}, "actions": ["click"]},
+            {"id": "4", "parent_id": "3", "role": "text", "native_role": "android.widget.TextView",
+             "name": "", "label": "Cancel", "text": "Cancel", "visible": True, "enabled": True,
+             "bounds": {"x": 110, "y": 450, "width": 60, "height": 24}, "window_id": "win:dlg", "properties": {}, "actions": []},
+            {"id": "5", "parent_id": "1", "role": "button", "native_role": "android.widget.Button",
+             "name": "", "label": "", "text": "", "visible": True, "enabled": True,
+             "bounds": {"x": 200, "y": 440, "width": 80, "height": 44}, "window_id": "win:dlg",
+             "properties": {"clickable": True}, "actions": ["click"]},
+            {"id": "6", "parent_id": "5", "role": "text", "native_role": "android.widget.TextView",
+             "name": "", "label": "Ok", "text": "Ok", "visible": True, "enabled": True,
+             "bounds": {"x": 220, "y": 450, "width": 40, "height": 24}, "window_id": "win:dlg", "properties": {}, "actions": []},
+        ]
+        info = self.ui.alert_present()["result"]
+        self.assertTrue(info["present"])
+        self.assertEqual(info["type"], "dialog")
+        self.assertEqual(info["title"], "Alert Dialog")
+        self.assertTrue(info["has_cancel"])
+        self.assertEqual([b["label"] for b in info["buttons"]], ["Cancel", "Ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
