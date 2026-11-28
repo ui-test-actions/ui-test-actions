@@ -323,9 +323,11 @@ final class UitaXCTestRunner: XCTestCase {
             seenBundles.insert(bid)
             let app = XCUIApplication(bundleIdentifier: bid)
             // IMPORTANT: NEVER call app.activate() here — calling activate() cancels presented sheets/pickers!
+            // Skip `.notRunning` (1) and `.runningBackgroundSuspended` (2): snapshotting suspended services
+            // stalls XCTest for ~10s and starves live foreground remote sheets (e.g. DocumentManagerUICore.Service).
             let state = app.state
-            if isRemote && state == .notRunning {
-                diagnostics[bid] = ["state": state.rawValue, "skipped": "not_running"]
+            if isRemote && state != .runningForeground && state != .runningBackground {
+                diagnostics[bid] = ["state": state.rawValue, "skipped": "inactive_state"]
                 return
             }
             if let snap = try? app.snapshot() {
@@ -348,17 +350,18 @@ final class UitaXCTestRunner: XCTestCase {
             snapshotBundle(bundleId, isRemote: false)
         }
         if includeRemote {
-            // Probe live dynamic UI host bundles first (from launchctl), plus high-priority system hosts.
+            // Probe known high-priority foreground sheet hosts FIRST (e.g. DocumentManagerUICore.Service),
+            // then any additional live UI hosts discovered via launchctl.
             let priorityHosts = [
-                "com.apple.DocumentsApp",
                 "com.apple.DocumentManagerUICore.Service",
+                "com.apple.DocumentsApp",
                 "com.apple.DocumentManagerUICore",
                 "com.apple.FileProviderUI",
                 "com.apple.SafariViewService",
                 "com.apple.PassbookUIService",
                 "com.apple.springboard",
             ]
-            let rawCandidates = extraBundles.isEmpty ? Self.remoteSystemBundles : (extraBundles + priorityHosts)
+            let rawCandidates = priorityHosts + extraBundles + Self.remoteSystemBundles
             var ordered: [String] = []
             var seenCand = Set<String>()
             for c in rawCandidates {
