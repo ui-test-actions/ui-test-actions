@@ -1,0 +1,224 @@
+{
+  "benchmark": "ios_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:05:02Z",
+  "host": {
+    "os": "Darwin",
+    "os_release": "25.6.0",
+    "os_version": "Darwin Kernel Version 25.6.0: Mon Oct 12 00:39:04 PDT 2026; root:xnu-12377.161.15.701.48~2/RELEASE_ARM64_VMAPPLE",
+    "machine": "arm64",
+    "python": "3.12.10",
+    "cpu_count": 3,
+    "node": "v22.23.5",
+    "ram_gb": 7.0
+  },
+  "device": {
+    "udid": "7F81FA48-EEA2-44A5-AC62-55FB6DDF82EA",
+    "xcode": "Xcode 26.6\nBuild version 17F113",
+    "bundle_id": "io.github.apdelrahman1911.nativecmpkit.sample"
+  },
+  "repetitions": {
+    "snapshots": 15,
+    "actions": 10,
+    "workflows": 3
+  },
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1",
+      "commit": "371119186671e0a714e77f295b170df9cb5f51c3",
+      "driver": "ios_axe (AXe serve + UitaXCTestRunner)",
+      "fatal_error": "RuntimeError: session.py exited early (rc=1): Traceback (most recent call last):\n  File \"/Users/runner/work/_temp/uita/session.py\", line 857, in <module>\n    main(control)\n  File \"/Users/runner/work/_temp/uita/session.py\", line 667, in main\n    duration = duration_setting(\"UI_TEST_DURATION\", 1, 180)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/Users/runner/work/_temp/uita/session.py\", line 36, in duration_setting\n    value = int(os.environ[name])\n                ~~~~~~~~~~^^^^^^\n  File \"<frozen os>\", line 714, in __getitem__\nKeyError: 'UI_TEST_DURATION'\n"
+    },
+    "agent-device": {
+      "tool": "agent-device",
+      "mode": "local CLI + persistent daemon + SnapshotBridge",
+      "version": "0.21.44",
+      "fatal_error": "TimeoutExpired: Command '['agent-device', '--session', 'bench-ad-ios', '--platform', 'ios', '--udid', '7F81FA48-EEA2-44A5-AC62-55FB6DDF82EA', 'open', 'io.github.apdelrahman1911.nativecmpkit.sample']' timed out after 90 seconds"
+    },
+    "appium": {
+      "tool": "Appium + xcuitest (WDA)",
+      "mode": "local Appium HTTP server (127.0.0.1:4723)",
+      "version": "4.0.2",
+      "drivers": "{\n    \"xcuitest\": {\n        \"pkgName\": \"appium-xcuitest-driver\",\n        \"version\": \"13.8.4\",\n        \"installType\": \"npm\",\n        \"installSpec\": \"xcuitest\",\n        \"installPath\": \"/Users/runner/.appium/node_modules/appium-xcuitest-driver\",\n        \"appiumVersion\": \"^4.0.0\",\n        \"automationName\": \"XCUITest\",\n        \"platformNames\": [\n            \"iOS\",\n            \"tvOS\",\n            \"watchOS\"\n        ],\n        \"mainClass\": \"XCUITestDriver\",\n        \"scripts\": {\n            \"build-wda\": \"./scripts/build-wda.mjs\",\n            \"open-wda\": \"./scripts/open-wda.mjs\",\n            \"tunnel-creation\": \"./scripts/tunnel-creation.mjs\",\n            \"download-wda\": \"./scripts/download-wda.mjs\",\n            \"download-wda-sim\": \"./scripts/download-wda-sim.mjs\",\n            \"sign-wda\": \"./scripts/sign-wda.mjs\",\n            \"image-mounter\": \"./scripts/image-mounter.mjs\",\n            \"list-real-devices\": \"./scripts/list-real-devices.mjs\",\n            \"cleanup-videos\": \"./scripts/cleanup-videos.mjs\",\n            \"pair-appletv\": \"./scripts/pair-appletv.mjs\"\n        },\n        \"schema\": {\n            \"$schema\": \"http://json-schema.org/draft-07/schema\",\n            \"type\": \"object\",\n            \"properties\": {\n                \"webdriveragent-port\": {\n                    \"appiumCliDest\": \"wdaLocalPort\",\n                    \"default\": 8100,\n                    \"description\": \"Local port used for communication with WebDriverAgent\",\n                    \"maximum\": 65535,\n                    \"minimum\": 1,\n                    \"type\": \"integer\"\n                }\n            },\n            \"additionalProperties\": false,\n            \"title\": \"XCUITest Driver Configuration\",\n            \"description\": \"Appium configuration schema for the XCUITest driver.\"\n        },\n        \"doctor\": {\n            \"checks\": [\n                \"./build/lib/doctor/required-checks.js\",\n                \"./build/lib/doctor/optional-checks.js\"\n            ]\n        },\n        \"installed\": true,\n        \"repositoryUrl\": \"https://github.com/appium/appium-xcuitest-driver\"\n    }\n}",
+      "cold_startup_ms": 140941.9,
+      "warm_startup_ms": 641.61,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 368.49,
+        "p50": 465.09,
+        "p95": 813.8,
+        "p99": 821.55,
+        "max": 823.48,
+        "mean": 533.83,
+        "stddev": 137.54,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 0,
+        "note": "Appium has no built-in compact/diff mode; returns full XML /source"
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 43.94,
+        "p50": 59.04,
+        "p95": 285.21,
+        "p99": 638.28,
+        "max": 726.54,
+        "mean": 106.13,
+        "stddev": 172.41,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 363.19,
+        "p50": 397.73,
+        "p95": 624.86,
+        "p99": 745.26,
+        "max": 775.37,
+        "mean": 432.39,
+        "stddev": 122.75,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 133.22,
+        "p50": 173.44,
+        "p95": 4184.49,
+        "p99": 4986.49,
+        "max": 5186.99,
+        "mean": 1160.64,
+        "stddev": 2250.89,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 719.81,
+        "p50": 847.44,
+        "p95": 4716.47,
+        "p99": 5487.84,
+        "max": 5680.68,
+        "mean": 1775.39,
+        "stddev": 2183.88,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "workflow_6step_ms": {
+        "n": 2,
+        "min": 15947.95,
+        "p50": 18329.02,
+        "p95": 20471.99,
+        "p99": 20662.48,
+        "max": 20710.1,
+        "mean": 18329.02,
+        "stddev": 3367.35,
+        "attempts": 3,
+        "failures": 1,
+        "retries": 0,
+        "failure_rate": 0.3333,
+        "retry_rate": 0.0,
+        "last_error": "TimeoutExpired: Command '['xcrun', 'simctl', 'terminate', '7F81FA48-EEA2-44A5-AC62-55FB6DDF82EA', 'io.github.apdelrahman1911.nativecmpkit.sample']' timed out after 14.999379542000042 seconds"
+      },
+      "workflow_network": {
+        "requests_total": 20,
+        "requests_per_run": 6.7,
+        "tx_bytes_total": 588,
+        "rx_bytes_total": 123264
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 14562,
+          "chars": 14562,
+          "cl100k_base": 3572,
+          "o200k_base": 3717
+        },
+        "workflow_6step_obs": null
+      },
+      "resources": {
+        "pids": [
+          10741
+        ],
+        "rss_mb": 117.41,
+        "cpu_pct": 9.0
+      },
+      "network_total": {
+        "requests": 79,
+        "tx_bytes": 6613,
+        "rx_bytes": 2439584
+      }
+    },
+    "maestro": {
+      "tool": "Maestro",
+      "mode": "local CLI (maestro hierarchy / maestro test)",
+      "version": "2.13.0",
+      "cold_startup_ms": 47855.3,
+      "full_snapshot_ms": {
+        "n": 8,
+        "min": 19499.24,
+        "p50": 30437.62,
+        "p95": 55516.19,
+        "p99": 57981.12,
+        "max": 58597.35,
+        "mean": 35140.93,
+        "stddev": 13128.69,
+        "attempts": 8,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 0,
+        "note": "Maestro has no compact/diff agent snapshot mode"
+      },
+      "workflow_6step_ms": {
+        "n": 3,
+        "min": 66485.97,
+        "p50": 73214.93,
+        "p95": 106102.35,
+        "p99": 109025.68,
+        "max": 109756.51,
+        "mean": 83152.47,
+        "stddev": 23284.14,
+        "attempts": 3,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 48562,
+          "chars": 48560,
+          "cl100k_base": 8786,
+          "o200k_base": 8786
+        },
+        "workflow_6step_obs_equivalent_4x_hierarchy": {
+          "bytes": 194251,
+          "chars": 194243,
+          "cl100k_base": 35144,
+          "o200k_base": 35144
+        }
+      }
+    }
+  }
+}

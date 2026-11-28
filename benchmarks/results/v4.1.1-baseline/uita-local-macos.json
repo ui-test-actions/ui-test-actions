@@ -1,0 +1,215 @@
+{
+  "benchmark": "desktop_macos_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:22:13Z",
+  "host": {
+    "os": "Darwin",
+    "os_release": "24.6.0",
+    "os_version": "Darwin Kernel Version 24.6.0: Sun Oct 11 23:44:11 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_VMAPPLE",
+    "machine": "arm64",
+    "python": "3.12.10",
+    "cpu_count": 3,
+    "node": "v22.23.5",
+    "ram_gb": 7.0
+  },
+  "target": "macos",
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "target": "macos",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1",
+      "commit": "371119186671e0a714e77f295b170df9cb5f51c3",
+      "cold_startup_ms": 39521.12,
+      "warm_startup_ms": 38.12,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 5.65,
+        "p50": 7.49,
+        "p95": 18.11,
+        "p99": 22.39,
+        "max": 23.46,
+        "mean": 9.33,
+        "stddev": 4.64,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "native_extract_ms": {
+        "n": 15,
+        "min": 4.83,
+        "p50": 6.39,
+        "p95": 16.39,
+        "p99": 20.27,
+        "max": 21.24,
+        "mean": 8.08,
+        "stddev": 4.32
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 5.65,
+        "p50": 6.78,
+        "p95": 7.73,
+        "p99": 7.82,
+        "max": 7.84,
+        "mean": 6.74,
+        "stddev": 0.72,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_warm_ms": {
+        "n": 15,
+        "min": 5.59,
+        "p50": 6.08,
+        "p95": 8.87,
+        "p99": 9.47,
+        "max": 9.61,
+        "mean": 6.62,
+        "stddev": 1.18,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 5.8,
+        "p50": 7.24,
+        "p95": 9.3,
+        "p99": 11.2,
+        "max": 11.68,
+        "mean": 7.32,
+        "stddev": 1.44,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 5.45,
+        "p50": 6.7,
+        "p95": 8.3,
+        "p99": 9.48,
+        "max": 9.77,
+        "mean": 6.88,
+        "stddev": 1.05,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 0.89,
+        "p50": 1.32,
+        "p95": 4.81,
+        "p99": 6.93,
+        "max": 7.46,
+        "mean": 1.89,
+        "stddev": 1.97,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 74.25,
+        "p50": 77.7,
+        "p95": 120.94,
+        "p99": 125.56,
+        "max": 126.72,
+        "mean": 90.23,
+        "stddev": 22.6,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "settle_ms": {
+        "n": 5,
+        "min": 240.03,
+        "p50": 286.55,
+        "p95": 288.16,
+        "p99": 288.18,
+        "max": 288.18,
+        "mean": 276.7,
+        "stddev": 20.73,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 267.78,
+        "p50": 273.36,
+        "p95": 286.53,
+        "p99": 286.66,
+        "max": 286.7,
+        "mean": 276.94,
+        "stddev": 8.75,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 1410,
+          "chars": 1410,
+          "cl100k_base": 555,
+          "o200k_base": 555
+        },
+        "compact_snapshot": {
+          "bytes": 842,
+          "chars": 842,
+          "cl100k_base": 314,
+          "o200k_base": 314
+        },
+        "diff_snapshot": {
+          "bytes": 435,
+          "chars": 435,
+          "cl100k_base": 151,
+          "o200k_base": 151
+        }
+      },
+      "resources": {
+        "pids": [
+          1263
+        ],
+        "rss_mb": 83.25,
+        "cpu_pct": 0.0
+      },
+      "network_total": {
+        "requests": 106,
+        "tx_bytes": 13296,
+        "rx_bytes": 87668
+      }
+    },
+    "agent-device": {
+      "tool": "agent-device",
+      "target": "macos",
+      "version": "0.21.44",
+      "fatal_error": "TimeoutExpired: Command '['agent-device', '--session', 'bench-ad-macos', '--platform', 'macos', 'snapshot', '-i']' timed out after 45 seconds"
+    },
+    "maestro": {
+      "tool": "Maestro",
+      "target": "macos",
+      "status": "unsupported",
+      "note": "Maestro targets Android, iOS, and Web; desktop OS automation is unsupported."
+    }
+  }
+}

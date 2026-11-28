@@ -1,0 +1,216 @@
+{
+  "benchmark": "desktop_linux_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:22:49Z",
+  "host": {
+    "os": "Linux",
+    "os_release": "7.0.0-1018-aws",
+    "os_version": "#19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026",
+    "machine": "x86_64",
+    "python": "3.12.16",
+    "cpu_count": 4,
+    "node": "v22.23.5",
+    "ram_gb": 15.33
+  },
+  "target": "linux",
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "target": "linux",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1",
+      "commit": "371119186671e0a714e77f295b170df9cb5f51c3",
+      "cold_startup_ms": 8783.64,
+      "warm_startup_ms": 193.21,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 147.28,
+        "p50": 179.11,
+        "p95": 194.94,
+        "p99": 197.69,
+        "max": 198.38,
+        "mean": 175.96,
+        "stddev": 15.99,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "native_extract_ms": {
+        "n": 15,
+        "min": 143.09,
+        "p50": 174.92,
+        "p95": 190.8,
+        "p99": 193.52,
+        "max": 194.2,
+        "mean": 171.7,
+        "stddev": 15.97
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 150.94,
+        "p50": 170.58,
+        "p95": 187.94,
+        "p99": 188.62,
+        "max": 188.79,
+        "mean": 169.83,
+        "stddev": 13.13,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_warm_ms": {
+        "n": 15,
+        "min": 159.75,
+        "p50": 191.37,
+        "p95": 213.14,
+        "p99": 216.27,
+        "max": 217.05,
+        "mean": 190.84,
+        "stddev": 17.17,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 165.24,
+        "p50": 184.39,
+        "p95": 223.84,
+        "p99": 224.23,
+        "max": 224.33,
+        "mean": 188.49,
+        "stddev": 19.36,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 169.7,
+        "p50": 199.4,
+        "p95": 234.75,
+        "p99": 235.13,
+        "max": 235.22,
+        "mean": 202.15,
+        "stddev": 21.39,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 6.92,
+        "p50": 11.11,
+        "p95": 11.88,
+        "p99": 12.08,
+        "max": 12.12,
+        "mean": 10.45,
+        "stddev": 1.87,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 201.98,
+        "p50": 213.49,
+        "p95": 220.12,
+        "p99": 221.45,
+        "max": 221.78,
+        "mean": 211.34,
+        "stddev": 7.67,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "settle_ms": {
+        "n": 5,
+        "min": 594.18,
+        "p50": 625.35,
+        "p95": 647.09,
+        "p99": 649.81,
+        "max": 650.49,
+        "mean": 622.23,
+        "stddev": 21.99,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 640.91,
+        "p50": 674.72,
+        "p95": 681.64,
+        "p99": 682.0,
+        "max": 682.1,
+        "mean": 666.36,
+        "stddev": 17.98,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 56275,
+          "chars": 56275,
+          "cl100k_base": 20145,
+          "o200k_base": 20134
+        },
+        "compact_snapshot": {
+          "bytes": 1502,
+          "chars": 1502,
+          "cl100k_base": 592,
+          "o200k_base": 591
+        },
+        "diff_snapshot": {
+          "bytes": 42979,
+          "chars": 42979,
+          "cl100k_base": 15955,
+          "o200k_base": 15938
+        }
+      },
+      "resources": {
+        "pids": [
+          3394
+        ],
+        "rss_mb": 43.91,
+        "cpu_pct": 2.1
+      },
+      "network_total": {
+        "requests": 106,
+        "tx_bytes": 13289,
+        "rx_bytes": 1265398
+      }
+    },
+    "agent-device": {
+      "tool": "agent-device",
+      "target": "linux",
+      "version": "0.21.44",
+      "status": "failed",
+      "error": "Error (TOOL_MISSING): AT-SPI2 Python bindings not found. Install python3-gi and gir1.2-atspi-2.0. Not dispatched. Next: Install the missing tool and put it on PATH.\nLog: /home/runner/.agent-device/sessions/bench-ad-linux/requests/c29a4fe62ab9b101.ndjson\nError (TOOL_MISSING): AT-SPI2 Python bindings "
+    },
+    "maestro": {
+      "tool": "Maestro",
+      "target": "linux",
+      "status": "unsupported",
+      "note": "Maestro targets Android, iOS, and Web; desktop OS automation is unsupported."
+    }
+  }
+}

@@ -1,0 +1,422 @@
+{
+  "benchmark": "android_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:02:05Z",
+  "host": {
+    "os": "Linux",
+    "os_release": "7.0.0-1020-azure",
+    "os_version": "#21~24.04.2-Ubuntu SMP PREEMPT Tue Nov 10 01:36:36 UTC 2026",
+    "machine": "x86_64",
+    "python": "3.12.16",
+    "cpu_count": 4,
+    "node": "v22.23.5",
+    "ram_gb": 15.61
+  },
+  "device": {
+    "serial": "emulator-5554",
+    "model": "sdk_gphone64_x86_64",
+    "api_level": "35",
+    "wm_size": "Physical size: 1080x2400",
+    "wm_density": "Physical density: 420",
+    "app_id": "io.github.apdelrahman1911.nativecmpkit.sample"
+  },
+  "repetitions": {
+    "snapshots": 15,
+    "actions": 10,
+    "workflows": 3
+  },
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1",
+      "commit": "371119186671e0a714e77f295b170df9cb5f51c3",
+      "driver": "a11y_daemon (AndroidAccessibilityDaemon)",
+      "fatal_error": "RuntimeError: session.py exited early (rc=1): Traceback (most recent call last):\n  File \"/home/runner/work/_temp/uita/session.py\", line 857, in <module>\n    main(control)\n  File \"/home/runner/work/_temp/uita/session.py\", line 667, in main\n    duration = duration_setting(\"UI_TEST_DURATION\", 1, 180)\n               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/runner/work/_temp/uita/session.py\", line 36, in duration_setting\n    value = int(os.environ[name])\n                ~~~~~~~~~~^^^^^^\n  File \"<frozen os>\", line 715, in __getitem__\nKeyError: 'UI_TEST_DURATION'\n"
+    },
+    "agent-device": {
+      "tool": "agent-device",
+      "mode": "local CLI + persistent daemon",
+      "version": "0.21.44",
+      "cold_startup_ms": 9111.06,
+      "warm_startup_ms": 417.46,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 379.35,
+        "p50": 497.58,
+        "p95": 638.66,
+        "p99": 719.54,
+        "max": 739.76,
+        "mean": 509.29,
+        "stddev": 90.58,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 295.7,
+        "p50": 402.07,
+        "p95": 500.03,
+        "p99": 500.23,
+        "max": 500.28,
+        "mean": 409.49,
+        "stddev": 61.83,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 315.22,
+        "p50": 394.74,
+        "p95": 437.88,
+        "p99": 465.26,
+        "max": 472.1,
+        "mean": 384.93,
+        "stddev": 44.33,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 1,
+        "min": 996.72,
+        "p50": 996.72,
+        "p95": 996.72,
+        "p99": 996.72,
+        "max": 996.72,
+        "mean": 996.72,
+        "stddev": 0.0,
+        "attempts": 15,
+        "failures": 14,
+        "retries": 0,
+        "failure_rate": 0.9333,
+        "retry_rate": 0.0,
+        "last_error": "RuntimeError: Error (COMMAND_FAILED): find did not match any element. Not dispatched. Next: Run snapshot -i to see current elements and refs, or scroll first if the element may be off-screen. This find clicks its match; to look an element up without acting on it, use find text \"...\" exists.\nLog: /ho"
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 324.65,
+        "p50": 441.59,
+        "p95": 540.7,
+        "p99": 548.55,
+        "max": 550.52,
+        "mean": 444.77,
+        "stddev": 72.56,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "scroll_ms": {
+        "n": 5,
+        "min": 682.61,
+        "p50": 786.02,
+        "p95": 821.2,
+        "p99": 826.53,
+        "max": 827.86,
+        "mean": 767.65,
+        "stddev": 55.54,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 484.59,
+        "p50": 655.93,
+        "p95": 1102.12,
+        "p99": 1171.54,
+        "max": 1188.89,
+        "mean": 745.34,
+        "stddev": 266.2,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 1041.42,
+        "p50": 1216.67,
+        "p95": 1626.85,
+        "p99": 1634.4,
+        "max": 1636.29,
+        "mean": 1307.27,
+        "stddev": 287.8,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "workflow_6step_ms": {
+        "n": 3,
+        "min": 8379.16,
+        "p50": 10408.22,
+        "p95": 11743.63,
+        "p99": 11862.33,
+        "max": 11892.01,
+        "mean": 10226.46,
+        "stddev": 1763.46,
+        "attempts": 3,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 1642,
+          "chars": 1642,
+          "cl100k_base": 418,
+          "o200k_base": 419
+        },
+        "compact_snapshot": {
+          "bytes": 1092,
+          "chars": 1092,
+          "cl100k_base": 266,
+          "o200k_base": 267
+        },
+        "diff_snapshot": {
+          "bytes": 1144,
+          "chars": 1144,
+          "cl100k_base": 357,
+          "o200k_base": 358
+        },
+        "workflow_6step_obs": {
+          "bytes": 3345,
+          "chars": 3345,
+          "cl100k_base": 839,
+          "o200k_base": 841
+        }
+      },
+      "resources": {
+        "pids": [
+          3002,
+          3080
+        ],
+        "rss_mb": 260.96,
+        "cpu_pct": 5.5
+      }
+    },
+    "appium": {
+      "tool": "Appium + uiautomator2",
+      "mode": "local Appium HTTP server (127.0.0.1:4723)",
+      "version": "4.0.2",
+      "drivers": "{\n    \"uiautomator2\": {\n        \"pkgName\": \"appium-uiautomator2-driver\",\n        \"version\": \"10.4.1\",\n        \"installType\": \"npm\",\n        \"installSpec\": \"uiautomator2\",\n        \"installPath\": \"/home/runner/.appium/node_modules/appium-uiautomator2-driver\",\n        \"appiumVersion\": \"^4.0.0-beta.8\",\n        \"automationName\": \"UiAutomator2\",\n        \"platformNames\": [\n            \"Android\"\n        ],\n        \"mainClass\": \"AndroidUiautomator2Driver\",\n        \"scripts\": {\n            \"reset\": \"scripts/reset.mjs\"\n        },\n        \"doctor\": {\n            \"checks\": [\n                \"./build/lib/doctor/required-checks.js\",\n                \"./build/lib/doctor/optional-checks.js\"\n            ]\n        },\n        \"installed\": true,\n        \"repositoryUrl\": \"https://github.com/appium/appium-uiautomator2-driver\"\n    }\n}",
+      "cold_startup_ms": 5465.88,
+      "warm_startup_ms": 505.79,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 23.64,
+        "p50": 29.97,
+        "p95": 46.11,
+        "p99": 51.37,
+        "max": 52.69,
+        "mean": 32.15,
+        "stddev": 7.74,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 0,
+        "note": "Appium has no built-in compact/diff snapshot mode; agents consume full XML /source"
+      },
+      "diff_ms": {
+        "n": 0,
+        "note": "Unsupported natively"
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 36.42,
+        "p50": 44.44,
+        "p95": 87.97,
+        "p99": 148.12,
+        "max": 163.16,
+        "mean": 53.15,
+        "stddev": 30.95,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 70.78,
+        "p50": 79.67,
+        "p95": 85.81,
+        "p99": 88.31,
+        "max": 88.94,
+        "mean": 79.79,
+        "stddev": 4.4,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "scroll_ms": {
+        "n": 5,
+        "min": 257.86,
+        "p50": 410.01,
+        "p95": 459.53,
+        "p99": 468.53,
+        "max": 470.78,
+        "mean": 365.35,
+        "stddev": 94.22,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 269.96,
+        "p50": 276.29,
+        "p95": 360.36,
+        "p99": 375.34,
+        "max": 379.08,
+        "mean": 296.78,
+        "stddev": 46.37,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 93.36,
+        "p50": 102.08,
+        "p95": 119.55,
+        "p99": 122.08,
+        "max": 122.72,
+        "mean": 104.53,
+        "stddev": 11.35,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "workflow_6step_ms": {
+        "n": 3,
+        "min": 8980.03,
+        "p50": 9260.89,
+        "p95": 9279.96,
+        "p99": 9281.66,
+        "max": 9282.08,
+        "mean": 9174.34,
+        "stddev": 168.6,
+        "attempts": 3,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "workflow_network": {
+        "requests_total": 36,
+        "requests_per_run": 12.0,
+        "tx_bytes_total": 888,
+        "rx_bytes_total": 347798
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 32010,
+          "chars": 32010,
+          "cl100k_base": 8131,
+          "o200k_base": 8182
+        },
+        "workflow_6step_obs": {
+          "bytes": 103705,
+          "chars": 103705,
+          "cl100k_base": 26354,
+          "o200k_base": 26506
+        }
+      },
+      "resources": {
+        "pids": [
+          4518
+        ],
+        "rss_mb": 138.92,
+        "cpu_pct": 8.8
+      },
+      "network_total": {
+        "requests": 100,
+        "tx_bytes": 8481,
+        "rx_bytes": 2669202
+      }
+    },
+    "maestro": {
+      "tool": "Maestro",
+      "mode": "local CLI (maestro hierarchy / maestro test)",
+      "version": "2.13.0",
+      "cold_startup_ms": 5966.57,
+      "full_snapshot_ms": {
+        "n": 8,
+        "min": 5456.01,
+        "p50": 5580.34,
+        "p95": 5764.23,
+        "p99": 5814.51,
+        "max": 5827.07,
+        "mean": 5593.52,
+        "stddev": 112.37,
+        "attempts": 8,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 0,
+        "note": "Maestro has no compact/diff agent snapshot mode"
+      },
+      "workflow_6step_ms": {
+        "n": 2,
+        "min": 24420.35,
+        "p50": 24904.57,
+        "p95": 25340.36,
+        "p99": 25379.1,
+        "max": 25388.79,
+        "mean": 24904.57,
+        "stddev": 684.79,
+        "attempts": 3,
+        "failures": 1,
+        "retries": 0,
+        "failure_rate": 0.3333,
+        "retry_rate": 0.0,
+        "last_error": "RuntimeError: urrent = Not defined \u2192 Set this value (e.g., 500ms) if your UI updates frequently between scrolls\n- `visibilityPercentage`: current = 100% \u2192 Lower this value if you want to detect partially visible elements\n- `centerElement`: current = false \u2192 Enable if you want the element to be cente"
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 82062,
+          "chars": 82060,
+          "cl100k_base": 14408,
+          "o200k_base": 14371
+        },
+        "workflow_6step_obs_equivalent_5x_hierarchy": {
+          "bytes": 410314,
+          "chars": 410304,
+          "cl100k_base": 72040,
+          "o200k_base": 71855
+        }
+      }
+    }
+  }
+}
