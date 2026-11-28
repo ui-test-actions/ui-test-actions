@@ -74,11 +74,16 @@ class XCTestClient:
         _, raw = self._request("GET", "/health", timeout=timeout)
         return json.loads(raw.decode("utf-8"))
 
-    def snapshot_raw(self, *, bundle_id: str = "", include_remote: bool = True, max_depth: int = 48) -> dict:
+    def snapshot_raw(self, *, bundle_id: str = "", include_remote: bool = True, max_depth: int = 48,
+                     extra_bundles: list[str] | None = None) -> dict:
+        from urllib.parse import quote
         q = f"/snapshot?include_remote={'1' if include_remote else '0'}&max_depth={int(max_depth)}"
         if bundle_id:
-            from urllib.parse import quote
             q += f"&bundle_id={quote(bundle_id)}"
+        if extra_bundles:
+            cleaned = [b.strip() for b in extra_bundles if b and b.strip()][:24]
+            if cleaned:
+                q += f"&extra_bundles={quote(','.join(cleaned))}"
         t0 = time.monotonic()
         _, raw = self._request("GET", q, timeout=18.0)
         rt_ms = round((time.monotonic() - t0) * 1000, 2)
@@ -87,9 +92,13 @@ class XCTestClient:
         return data
 
     def snapshot(self, viewport, *, bundle_id: str = "", limit: int = 2500, include_hidden: bool = True,
-                 include_remote: bool = True, max_depth: int = 48) -> dict:
+                 include_remote: bool = True, max_depth: int = 48,
+                 extra_bundles: list[str] | None = None) -> dict:
         t0 = time.monotonic()
-        raw = self.snapshot_raw(bundle_id=bundle_id, include_remote=include_remote, max_depth=max_depth)
+        raw = self.snapshot_raw(
+            bundle_id=bundle_id, include_remote=include_remote, max_depth=max_depth,
+            extra_bundles=extra_bundles,
+        )
         roots = raw.get("roots") or []
         vp = viewport
         if not vp:
@@ -106,6 +115,7 @@ class XCTestClient:
             "total_ms": round((t_done - t0) * 1000, 2),
             "cache_hit": False,
             "probed_bundles": raw.get("probed_bundles") or [],
+            "probed_diagnostics": raw.get("probed_diagnostics") or {},
         }
         return tree
 

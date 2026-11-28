@@ -20,11 +20,17 @@ final class UitaXCTestRunner: XCTestCase {
     private var defaultBundleId: String = ""
 
     private static let remoteSystemBundles: [String] = [
+        "com.apple.DocumentManagerUICore.Service",
+        "com.apple.DocumentManagerUICore.DocBrowser",
+        "com.apple.DocumentManager.Service",
         "com.apple.DocumentsApp",
         "com.apple.DocumentManagerUICore",
+        "com.apple.UIKit.DocumentBrowser",
         "com.apple.FileProviderUI",
+        "com.apple.QuickLookUIService",
         "com.apple.mobileslideshow",
         "com.apple.SafariViewService",
+        "com.apple.PassbookUIService",
         "com.apple.springboard",
     ]
 
@@ -205,7 +211,9 @@ final class UitaXCTestRunner: XCTestCase {
                 let bundleId = query["bundle_id"] ?? self.defaultBundleId
                 let includeRemote = (query["include_remote"] ?? "1") != "0"
                 let maxDepth = Int(query["max_depth"] ?? "48") ?? 48
-                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth)
+                let extraRaw = query["extra_bundles"] ?? ""
+                let extraBundles = extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles)
                 self.sendJSON(conn, status: 200, object: payload)
 
             case ("GET", "/screenshot"):
@@ -290,30 +298,41 @@ final class UitaXCTestRunner: XCTestCase {
         return springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
     }
 
-    private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int) -> [String: Any] {
+    private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = []) -> [String: Any] {
         let t0 = Date()
         var roots: [[String: Any]] = []
         var probedBundles: [String] = []
+        var diagnostics: [String: Any] = [:]
         var seenBundles = Set<String>()
+
+        func countNodes(_ dict: [String: Any]) -> Int {
+            var n = 1
+            if let kids = dict["children"] as? [[String: Any]] {
+                for k in kids { n += countNodes(k) }
+            }
+            return n
+        }
 
         func snapshotBundle(_ bid: String, isRemote: Bool) {
             if bid.isEmpty || seenBundles.contains(bid) { return }
             seenBundles.insert(bid)
             let app = XCUIApplication(bundleIdentifier: bid)
             // IMPORTANT: NEVER call app.activate() here — calling activate() cancels presented sheets/pickers!
-            let state = app.state
-            if isRemote && state != .runningForeground && state != .runningBackground {
-                return
-            }
+            // Note: Do NOT gate on `app.state` for XPC view services (e.g. DocumentManagerUICore.Service),
+            // because XPC services often report `.unknown` or `.notRunning` even while presenting a live sheet.
             if let snap = try? app.snapshot() {
                 var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote)
                 serialized["owner_app"] = bid
                 serialized["is_remote_host"] = isRemote
+                let total = countNodes(serialized)
+                diagnostics[bid] = ["state": app.state.rawValue, "nodes": total]
                 let children = (serialized["children"] as? [[String: Any]]) ?? []
                 if !children.isEmpty || !isRemote {
                     roots.append(serialized)
                     probedBundles.append(bid)
                 }
+            } else {
+                diagnostics[bid] = ["state": app.state.rawValue, "nodes": 0]
             }
         }
 
@@ -321,14 +340,23 @@ final class UitaXCTestRunner: XCTestCase {
             snapshotBundle(bundleId, isRemote: false)
         }
         if includeRemote {
-            for host in Self.remoteSystemBundles {
-                // Only inspect system hosts that are actually active or hosting sheets/alerts.
-                let app = XCUIApplication(bundleIdentifier: host)
+            // Probe live dynamic bundles first (discovered via launchctl list), then static known system hosts.
+            let candidates = extraBundles + Self.remoteSystemBundles
+            // Deduplicate while preserving order
+            var ordered: [String] = []
+            var seenCand = Set<String>()
+            for c in candidates {
+                if !c.isEmpty && !seenCand.contains(c) {
+                    seenCand.insert(c)
+                    ordered.append(c)
+                }
+            }
+            for host in ordered {
                 if host == "com.apple.springboard" {
-                    // Include SpringBoard only if it has an active alert/sheet/dialog
+                    let app = XCUIApplication(bundleIdentifier: host)
                     if let snap = try? app.snapshot() {
                         let hasModal = snap.children.contains { child in
-                            child.elementType == .alert || child.elementType == .sheet || child.elementType == .dialog
+                            child.elementType == .alert || child.elementType == .sheet || child.elementType == .dialog || child.elementType == .popover
                         }
                         if hasModal {
                             var serialized = serializeSnapshot(snap, ownerBundle: host, depth: 0, maxDepth: maxDepth, isRemote: true)
@@ -336,6 +364,7 @@ final class UitaXCTestRunner: XCTestCase {
                             serialized["is_remote_host"] = true
                             roots.append(serialized)
                             probedBundles.append(host)
+                            diagnostics[host] = ["state": app.state.rawValue, "nodes": countNodes(serialized), "modal": true]
                         }
                     }
                 } else {
@@ -345,12 +374,13 @@ final class UitaXCTestRunner: XCTestCase {
         }
 
         let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
-        let screenFrame = XCUIScreen.main.screenshot().image.size
+        let screenFrame = UIScreen.main.bounds.size
         return [
             "ok": true,
             "engine": "ios_xctest",
             "extract_ms": elapsedMs,
             "probed_bundles": probedBundles,
+            "probed_diagnostics": diagnostics,
             "viewport": ["width": Int(screenFrame.width), "height": Int(screenFrame.height)],
             "roots": roots,
         ]

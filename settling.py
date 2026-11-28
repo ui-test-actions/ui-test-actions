@@ -15,10 +15,10 @@ _STATUS_BAR_PACKAGES = frozenset({"com.android.systemui"})
 
 SETTLE_PRESETS = {
     "off": {"enabled": False, "quiet_ms": 0, "timeout_ms": 0, "min_polls": 0},
-    "fast": {"enabled": True, "quiet_ms": 200, "timeout_ms": 4000, "min_polls": 2},
-    "normal": {"enabled": True, "quiet_ms": 350, "timeout_ms": 6000, "min_polls": 2},
-    "strict": {"enabled": True, "quiet_ms": 500, "timeout_ms": 10000, "min_polls": 2},
-    "target": {"enabled": True, "quiet_ms": 150, "timeout_ms": 4500, "min_polls": 2},
+    "fast": {"enabled": True, "quiet_ms": 200, "timeout_ms": 6500, "min_polls": 2},
+    "normal": {"enabled": True, "quiet_ms": 350, "timeout_ms": 10000, "min_polls": 2},
+    "strict": {"enabled": True, "quiet_ms": 500, "timeout_ms": 14000, "min_polls": 2},
+    "target": {"enabled": True, "quiet_ms": 150, "timeout_ms": 6500, "min_polls": 2},
 }
 
 

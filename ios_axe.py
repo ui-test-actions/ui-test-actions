@@ -369,10 +369,10 @@ class AxeSimulator:
                 return served
         return self._axe_oneshot(*args, timeout=timeout, stdin=stdin)
 
-    def _pid_map(self):
+    def _pid_map(self, *, force=False):
         now = time.monotonic()
         cached_at, mapping = self._pid_cache
-        if now - cached_at < 3.0 and mapping:
+        if not force and now - cached_at < 15.0 and mapping:
             return mapping
         result = {}
         try:
@@ -383,11 +383,37 @@ class AxeSimulator:
                     pid = int(parts[0])
                     label = parts[2]
                     m = re.match(r"UIKitApplication:([^[]+)", label)
-                    result[pid] = m[1] if m else label
+                    if m:
+                        result[pid] = m[1]
+                    else:
+                        m2 = re.match(r"application\.([A-Za-z0-9_.-]+?)\.\d+\.\d+$", label)
+                        result[pid] = m2[1] if m2 else re.sub(r"\[.*$", "", label)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass
         self._pid_cache = (now, result)
         return result
+
+    def _remote_candidate_bundles(self):
+        """Return currently running iOS remote view-service / system-sheet bundle IDs from launchctl."""
+        mapping = self._pid_map(force=True)
+        keywords = (
+            "document", "fileprovider", "files", "picker", "browser",
+            "photos", "slides", "sharing", "quicklook", "safari", "passbook",
+            "viewservice", "remote",
+        )
+        found = []
+        seen = set()
+        for label in mapping.values():
+            low = str(label or "").lower()
+            if not low or "." not in low:
+                continue
+            if any(k in low for k in keywords):
+                # Strip any trailing launchd instance suffix like .12345 or [abcd]
+                clean = re.sub(r"\[.*$", "", str(label)).strip()
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    found.append(clean)
+        return found
 
     def _parse_roots(self, source):
         if len(source) > 4_000_000:
@@ -838,6 +864,7 @@ class AxeSimulator:
                             if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
                                 fg_bundle = w["owner_app"]
                                 break
+                        extra_bundles = self._remote_candidate_bundles()
                         xc_tree = self.xctest.snapshot(
                             self.viewport,
                             bundle_id=fg_bundle,
@@ -845,9 +872,11 @@ class AxeSimulator:
                             include_hidden=include_hidden,
                             include_remote=True,
                             max_depth=params.get("max_depth", 48),
+                            extra_bundles=extra_bundles,
                         )
                         if xc_tree.get("nodes"):
                             xc_tree["performance"]["escalated_from"] = self._last_engine
+                            xc_tree["performance"]["extra_bundles"] = extra_bundles
                             return xc_tree
                     except (OSError, RuntimeError, ValueError) as xc_err:
                         print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
@@ -1028,7 +1057,9 @@ class AxeSimulator:
                 stable_ms=params.get("stable_ms", 250),
             )
         elif command in ("app.launch", "app.restart"):
+            self._pid_cache = (0.0, {})
             identifier = self.mobile._app_id(params)
+            self._active_bundle_id = identifier
             res = self.mobile.execute(command, params)
             if params.get("wait_ready", True):
                 ready = self.wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))
