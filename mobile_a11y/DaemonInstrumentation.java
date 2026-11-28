@@ -10,6 +10,9 @@ import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -270,6 +273,15 @@ public final class DaemonInstrumentation extends Instrumentation {
             running.set(false);
             return "{\"ok\":true,\"closing\":true}";
         }
+        if ("tap".equals(cmd)) {
+            return handleTap(parts);
+        }
+        if ("swipe".equals(cmd)) {
+            return handleSwipe(parts);
+        }
+        if ("key".equals(cmd)) {
+            return handleKey(parts);
+        }
         if ("snapshot".equals(cmd)) {
             boolean forceRefresh = false;
             boolean includeHidden = true;
@@ -300,6 +312,175 @@ public final class DaemonInstrumentation extends Instrumentation {
             return Integer.parseInt(s);
         } catch (NumberFormatException e) {
             return fallback;
+        }
+    }
+
+    private void markMutated() {
+        cachedSeq = -1L;
+        cachedJson = null;
+        eventSeq.incrementAndGet();
+    }
+
+    private String handleTap(String[] parts) {
+        int x = -1;
+        int y = -1;
+        int holdMs = 0;
+        int count = 1;
+        int intervalMs = 80;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("x=")) {
+                x = parseInt(arg.substring(2), -1);
+            } else if (arg.startsWith("y=")) {
+                y = parseInt(arg.substring(2), -1);
+            } else if (arg.startsWith("hold=")) {
+                holdMs = Math.max(0, Math.min(10000, parseInt(arg.substring(5), 0)));
+            } else if (arg.startsWith("count=")) {
+                count = Math.max(1, Math.min(5, parseInt(arg.substring(6), 1)));
+            } else if (arg.startsWith("interval=")) {
+                intervalMs = Math.max(10, Math.min(1000, parseInt(arg.substring(9), 80)));
+            }
+        }
+        if (x < 0 || y < 0) {
+            return "{\"ok\":false,\"error\":\"invalid_coordinates\"}";
+        }
+        long t0 = SystemClock.uptimeMillis();
+        try {
+            for (int c = 0; c < count; c++) {
+                long downTime = SystemClock.uptimeMillis();
+                MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
+                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                boolean okDown = automation.injectInputEvent(down, true);
+                down.recycle();
+                if (!okDown) {
+                    return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
+                }
+                if (holdMs > 0) {
+                    SystemClock.sleep(holdMs);
+                }
+                long upTime = SystemClock.uptimeMillis();
+                MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
+                up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                boolean okUp = automation.injectInputEvent(up, true);
+                up.recycle();
+                if (!okUp) {
+                    return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
+                }
+                if (c + 1 < count) {
+                    SystemClock.sleep(intervalMs);
+                }
+            }
+            markMutated();
+            return "{\"ok\":true,\"method\":\"daemon_inject\",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"inject_exception\"}";
+        }
+    }
+
+    private String handleSwipe(String[] parts) {
+        int x1 = -1, y1 = -1, x2 = -1, y2 = -1;
+        int durationMs = 250;
+        int steps = 16;
+        int holdMs = 0;
+        int endHoldMs = 0;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("x1=")) {
+                x1 = parseInt(arg.substring(3), -1);
+            } else if (arg.startsWith("y1=")) {
+                y1 = parseInt(arg.substring(3), -1);
+            } else if (arg.startsWith("x2=")) {
+                x2 = parseInt(arg.substring(3), -1);
+            } else if (arg.startsWith("y2=")) {
+                y2 = parseInt(arg.substring(3), -1);
+            } else if (arg.startsWith("duration=")) {
+                durationMs = Math.max(20, Math.min(10000, parseInt(arg.substring(9), 250)));
+            } else if (arg.startsWith("steps=")) {
+                steps = Math.max(2, Math.min(60, parseInt(arg.substring(6), 16)));
+            } else if (arg.startsWith("hold=")) {
+                holdMs = Math.max(0, Math.min(5000, parseInt(arg.substring(5), 0)));
+            } else if (arg.startsWith("end_hold=")) {
+                endHoldMs = Math.max(0, Math.min(5000, parseInt(arg.substring(9), 0)));
+            }
+        }
+        if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
+            return "{\"ok\":false,\"error\":\"invalid_coordinates\"}";
+        }
+        long t0 = SystemClock.uptimeMillis();
+        try {
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0);
+            down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            if (!automation.injectInputEvent(down, true)) {
+                down.recycle();
+                return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
+            }
+            down.recycle();
+            if (holdMs > 0) {
+                SystemClock.sleep(holdMs);
+            }
+            long moveStart = SystemClock.uptimeMillis();
+            for (int step = 1; step <= steps; step++) {
+                float frac = (float) step / (float) steps;
+                float cx = x1 + (x2 - x1) * frac;
+                float cy = y1 + (y2 - y1) * frac;
+                long target = moveStart + (long) (durationMs * frac);
+                long now = SystemClock.uptimeMillis();
+                if (target > now) {
+                    SystemClock.sleep(target - now);
+                }
+                MotionEvent move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 0);
+                move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                automation.injectInputEvent(move, true);
+                move.recycle();
+            }
+            if (endHoldMs > 0) {
+                SystemClock.sleep(endHoldMs);
+            }
+            MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            automation.injectInputEvent(up, true);
+            up.recycle();
+            markMutated();
+            return "{\"ok\":true,\"method\":\"daemon_inject\",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"inject_exception\"}";
+        }
+    }
+
+    private String handleKey(String[] parts) {
+        String keyName = null;
+        int meta = 0;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("name=")) {
+                keyName = arg.substring(5);
+            } else if (arg.startsWith("meta=")) {
+                meta = parseInt(arg.substring(5), 0);
+            }
+        }
+        if (keyName == null || keyName.isEmpty()) {
+            return "{\"ok\":false,\"error\":\"invalid_key\"}";
+        }
+        int code = KeyEvent.keyCodeFromString(keyName);
+        if (code == KeyEvent.KEYCODE_UNKNOWN) {
+            return "{\"ok\":false,\"error\":\"unknown_key\"}";
+        }
+        long t0 = SystemClock.uptimeMillis();
+        try {
+            long now = SystemClock.uptimeMillis();
+            KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta,
+                    -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            KeyEvent up = new KeyEvent(now, now + 5, KeyEvent.ACTION_UP, code, 0, meta,
+                    -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+            boolean ok = automation.injectInputEvent(down, true) && automation.injectInputEvent(up, true);
+            if (!ok) {
+                return "{\"ok\":false,\"error\":\"inject_key_failed\"}";
+            }
+            markMutated();
+            return "{\"ok\":true,\"method\":\"daemon_inject\",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"inject_exception\"}";
         }
     }
 

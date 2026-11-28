@@ -18,7 +18,7 @@ The same release supports all four transports. Use `v4.1.1` (or `v4`) or its ful
 This is the default. No Cloudflare account, custom domain, client installation or GitHub network secret is required. Download the live artifact and follow the [agent connection guide](../README.md#connect-and-hand-the-session-to-an-agent).
 
 ```yaml
-- uses: ui-test-actions/ui-test-actions@v4.1.1
+- uses: ui-test-actions/ui-test-actions@v4.2.0
   with:
     target: linux
     token-sha256: ${{ inputs.token_sha256 }}
@@ -44,7 +44,7 @@ concurrency:
 ```
 
 ```yaml
-- uses: ui-test-actions/ui-test-actions@v4.1.1
+- uses: ui-test-actions/ui-test-actions@v4.2.0
   with:
     target: linux
     transport: cloudflare-named
@@ -88,7 +88,7 @@ The example uses the official Tailscale Action with a federated identity and an 
 - id: overlay
   shell: bash
   run: printf 'ip=%s\n' "$(tailscale ip -4)" >> "$GITHUB_OUTPUT"
-- uses: ui-test-actions/ui-test-actions@v4.1.1
+- uses: ui-test-actions/ui-test-actions@v4.2.0
   with:
     transport: private
     private-address: ${{ steps.overlay.outputs.ip }}
@@ -106,7 +106,7 @@ The official Tailscale Action currently installs on hosted Linux. If you already
 When only a process on the runner needs UI access, use `local`. A process elsewhere cannot reach a GitHub runner using its advertised loopback URL. Start the observer before the action because the action holds its caller's step open. The [hosted transport workflow](../.github/workflows/transports.yml) includes a working Bash example with a background observer and a private bearer generated in that job.
 
 ```yaml
-- uses: ui-test-actions/ui-test-actions@v4.1.1
+- uses: ui-test-actions/ui-test-actions@v4.2.0
   with:
     transport: local
     target: linux

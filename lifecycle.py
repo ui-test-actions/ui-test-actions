@@ -57,6 +57,9 @@ def interrupt(*_args):
 def hold():
     signal.signal(signal.SIGTERM, interrupt)
     work = Path(os.environ["UI_TEST_CONNECTION_FILE"]).parent
+    if os.environ.get("UI_TEST_JOB_STATUS") == "cancelled":
+        (work / "stop").touch()
+        return
     if os.environ["UI_TEST_PUBLISH_OUTCOME"] != "success":
         (work / "stop").touch()
         raise RuntimeError("Connection file upload failed")
@@ -64,7 +67,8 @@ def hold():
         outcome = work / "outcome"
         heartbeat = work / HoldLease.heartbeat
         deadline_file = work / "deadline"
-        renew = 0
+        heartbeat.touch()
+        renew = time.monotonic() + 2
         deadline = time.monotonic() + int(os.environ["UI_TEST_DURATION"]) * 60 + 45
         while not outcome.exists():
             now = time.monotonic()

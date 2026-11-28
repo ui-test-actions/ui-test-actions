@@ -1,0 +1,262 @@
+{
+  "benchmark": "ios_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:25:42Z",
+  "host": {
+    "os": "Darwin",
+    "os_release": "25.6.0",
+    "os_version": "Darwin Kernel Version 25.6.0: Mon Oct 12 00:39:04 PDT 2026; root:xnu-12377.161.15.701.48~2/RELEASE_ARM64_VMAPPLE",
+    "machine": "arm64",
+    "python": "3.12.10",
+    "cpu_count": 3,
+    "node": "v22.23.5",
+    "ram_gb": 7.0
+  },
+  "device": {
+    "udid": "7F81FA48-EEA2-44A5-AC62-55FB6DDF82EA",
+    "xcode": "Xcode 26.6\nBuild version 17F113",
+    "bundle_id": "io.github.apdelrahman1911.nativecmpkit.sample"
+  },
+  "repetitions": {
+    "snapshots": 15,
+    "actions": 10,
+    "workflows": 3
+  },
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1",
+      "commit": "371119186671e0a714e77f295b170df9cb5f51c3",
+      "driver": "ios_axe (AXe serve + UitaXCTestRunner)",
+      "cold_startup_ms": 60866.6,
+      "warm_startup_ms": 344.28,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 219.26,
+        "p50": 444.16,
+        "p95": 1185.04,
+        "p99": 1212.36,
+        "max": 1219.19,
+        "mean": 562.49,
+        "stddev": 355.64,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "native_extract_ms": {
+        "n": 15,
+        "min": 215.11,
+        "p50": 441.15,
+        "p95": 1180.63,
+        "p99": 1207.33,
+        "max": 1214.0,
+        "mean": 552.08,
+        "stddev": 354.74
+      },
+      "driver_engine": "axe_serve",
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 300.2,
+        "p50": 818.12,
+        "p95": 1692.9,
+        "p99": 2537.27,
+        "max": 2748.36,
+        "mean": 826.2,
+        "stddev": 626.44,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_warm_ms": {
+        "n": 15,
+        "min": 124.74,
+        "p50": 241.65,
+        "p95": 5036.41,
+        "p99": 6928.39,
+        "max": 7401.39,
+        "mean": 1300.89,
+        "stddev": 2102.52,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 130.42,
+        "p50": 157.2,
+        "p95": 180.99,
+        "p99": 182.45,
+        "max": 182.82,
+        "mean": 158.24,
+        "stddev": 17.26,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 156.28,
+        "p50": 227.1,
+        "p95": 1168.3,
+        "p99": 2801.08,
+        "max": 3209.28,
+        "mean": 423.02,
+        "stddev": 771.93,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 342.27,
+        "p50": 638.98,
+        "p95": 14806.41,
+        "p99": 19574.15,
+        "max": 20766.09,
+        "mean": 3521.39,
+        "stddev": 6443.77,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "scroll_ms": {
+        "n": 5,
+        "min": 1547.47,
+        "p50": 1856.9,
+        "p95": 2027.24,
+        "p99": 2040.41,
+        "max": 2043.7,
+        "mean": 1835.86,
+        "stddev": 191.66,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 1226.91,
+        "p50": 1475.78,
+        "p95": 10240.54,
+        "p99": 11751.59,
+        "max": 12129.36,
+        "mean": 3772.33,
+        "stddev": 4708.24,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "settle_ms": {
+        "n": 5,
+        "min": 678.89,
+        "p50": 837.04,
+        "p95": 1143.62,
+        "p99": 1192.16,
+        "max": 1204.3,
+        "mean": 879.69,
+        "stddev": 199.02,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 1646.07,
+        "p50": 2296.86,
+        "p95": 4466.71,
+        "p99": 4754.36,
+        "max": 4826.28,
+        "mean": 2777.73,
+        "stddev": 1249.29,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "workflow_6step_ms": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stddev": null,
+        "attempts": 3,
+        "failures": 3,
+        "retries": 0,
+        "failure_rate": 1.0,
+        "retry_rate": 0.0,
+        "last_error": "ClientError: HTTP 400 (invalid_arguments)"
+      },
+      "workflow_network": {
+        "requests_total": 18,
+        "requests_per_run": 6.0,
+        "tx_bytes_total": 3081,
+        "rx_bytes_total": 214421
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 34038,
+          "chars": 34038,
+          "cl100k_base": 12644,
+          "o200k_base": 12650
+        },
+        "compact_snapshot": {
+          "bytes": 5959,
+          "chars": 5959,
+          "cl100k_base": 2248,
+          "o200k_base": 2251
+        },
+        "diff_snapshot": {
+          "bytes": 436,
+          "chars": 436,
+          "cl100k_base": 148,
+          "o200k_base": 148
+        },
+        "workflow_6step_compact_diff": {
+          "bytes": 16869,
+          "chars": 16865,
+          "cl100k_base": 6594,
+          "o200k_base": 6590
+        },
+        "workflow_6step_full_equivalent": {
+          "bytes": 106432,
+          "chars": 106432,
+          "cl100k_base": 39716,
+          "o200k_base": 39729
+        }
+      },
+      "resources": {
+        "pids": [
+          3960
+        ],
+        "rss_mb": 21.91,
+        "cpu_pct": 0.0
+      },
+      "network_total": {
+        "requests": 127,
+        "tx_bytes": 17199,
+        "rx_bytes": 1002112
+      }
+    }
+  }
+}

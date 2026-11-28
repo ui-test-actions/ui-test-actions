@@ -1,5 +1,6 @@
 """Run the UI API and publish its session endpoint."""
 
+import gzip
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import socket
 import ssl
 import signal
 import subprocess
@@ -214,7 +216,7 @@ class Session(ThreadingHTTPServer):
             self, driver, exchange, network, diagnostics,
             isolation_store=isolation_store, isolation_lease=isolation_lease,
         )
-        self.workers = threading.BoundedSemaphore(24)
+        self.workers = threading.BoundedSemaphore(48)
 
     def seconds_remaining(self):
         return max(0, round(self.deadline - time.monotonic()))
@@ -303,19 +305,51 @@ class Session(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def setup(self):
-        self.request.settimeout(10)
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        self.request.settimeout(25)
         super().setup()
 
     def log_message(self, *_args):
         pass
 
-    def reply(self, code, payload, content_type="application/json"):
+    def _wants_gzip(self):
+        accept = self.headers.get("Accept-Encoding", "") if self.headers else ""
+        return "gzip" in accept.lower()
+
+    def reply(self, code, payload, content_type="application/json", *, close=False):
         if isinstance(payload, dict):
-            payload = json.dumps(payload).encode()
+            payload = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        encoded_gzip = False
+        if (
+            200 <= code < 300
+            and len(payload) >= 512
+            and content_type.startswith(("application/json", "text/"))
+            and self._wants_gzip()
+        ):
+            compressed = gzip.compress(payload, compresslevel=4)
+            if len(compressed) < len(payload):
+                payload = compressed
+                encoded_gzip = True
+        if close:
+            self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", content_type)
+        if encoded_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(payload)))
+        if close or self.close_connection:
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", "timeout=25, max=200")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -330,7 +364,7 @@ class Handler(BaseHTTPRequestHandler):
         expected = self.server.expected_host
         if expected is None or self.headers.get_all("Host") == [expected]:
             return True
-        self.reply(421, {"error": "Incorrect origin"})
+        self.reply(421, {"error": "Incorrect origin"}, close=True)
         return False
 
     def body_size(self):
@@ -352,19 +386,19 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         scheme, _, token = header.partition(" ")
         if scheme.lower() != "bearer" or not re.fullmatch(r"[0-9a-f]{64}", token):
-            self.reply(401, {"error": "Bearer token required"})
+            self.reply(401, {"error": "Bearer token required"}, close=True)
             return False
         if not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), self.server.digest):
-            self.reply(401, {"error": "Invalid session token"})
+            self.reply(401, {"error": "Invalid session token"}, close=True)
             return False
         session_id = self.headers.get("X-UI-Session-ID")
         if session_id is not None and session_id != self.server.id:
-            self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}})
+            self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}}, close=True)
             return False
         if time.monotonic() >= self.server.deadline:
             self.reply(410, {"ok": False, "error": {
                 "code": "session_ended", "message": "Session ended", "details": {"seconds_remaining": 0},
-            }})
+            }}, close=True)
             return False
         return True
 
@@ -465,34 +499,54 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.reply(404, {"error": "Unknown endpoint"})
 
+    def _drain_small_body(self, limit=4096):
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            return True
+        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
+            return False
+        size = int(lengths[0])
+        if size > limit:
+            return False
+        if size > 0:
+            data = self.rfile.read(size)
+            if len(data) != size:
+                return False
+        return True
+
     def do_POST(self):
         if not self.origin_allowed() or not self.authorized():
             return
         if self.path == "/v1/session/heartbeat":
+            drained = self._drain_small_body()
             self.server.last_heartbeat = time.monotonic()
             rem = self.server.seconds_remaining()
             self.reply(200, {
                 "ok": True, "session_id": self.server.id,
                 "seconds_remaining": rem, "expires_unix": int(time.time() + rem), "warning": rem <= 120,
-            })
+            }, close=not drained)
             return
         if self.path == "/v1/session/extend":
+            body_read = False
             try:
                 size = self.body_size()
                 if not 1 <= size <= 1024:
                     raise CommandError("invalid_arguments", "Expected a small JSON object with minutes.")
                 body = self.read_json(size)
+                body_read = True
                 if not isinstance(body, dict) or "minutes" not in body:
                     raise CommandError("invalid_arguments", "Provide minutes to extend the session.",
                                        details={"field": "minutes", "reason": "missing_required"})
                 self.reply(200, self.server.extend_deadline(body["minutes"]))
             except CommandError as error:
-                self.reply(error.status, {"ok": False, "error": error_result(error)})
+                self.reply(error.status, {"ok": False, "error": error_result(error)}, close=not body_read)
             return
         if self.path == "/v1/takeover/start":
+            body_read = False
             try:
                 size = self.body_size()
                 body = self.read_json(size) if size else {}
+                body_read = True
                 if not isinstance(body, dict):
                     raise CommandError("invalid_arguments", "Expected JSON object.")
                 res = self.server.automation.dispatch("takeover.start", {
@@ -500,12 +554,14 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 self.reply(200, res)
             except CommandError as error:
-                self.reply(error.status, {"ok": False, "error": error_result(error)})
+                self.reply(error.status, {"ok": False, "error": error_result(error)}, close=not body_read)
             return
         if self.path == "/v1/takeover/release":
+            body_read = False
             try:
                 size = self.body_size()
                 body = self.read_json(size) if size else {}
+                body_read = True
                 if not isinstance(body, dict):
                     raise CommandError("invalid_arguments", "Expected JSON object.")
                 res = self.server.automation.dispatch("takeover.release", {
@@ -513,16 +569,17 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 self.reply(200, res)
             except CommandError as error:
-                self.reply(error.status, {"ok": False, "error": error_result(error)})
+                self.reply(error.status, {"ok": False, "error": error_result(error)}, close=not body_read)
             return
         if self.path == "/v1/session/close":
-            self.reply(200, self.server.close_gracefully())
+            self._drain_small_body()
+            self.reply(200, self.server.close_gracefully(), close=True)
             return
         if self.path in ("/v2/action", "/v2/batch"):
             self.execute_v2()
             return
         if self.path != "/v1/input":
-            self.reply(404, {"error": "Unknown endpoint"})
+            self.reply(404, {"error": "Unknown endpoint"}, close=True)
             return
         try:
             size = self.body_size()
@@ -555,6 +612,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"ok": True})
 
     def execute_v2(self):
+        body_read = False
         try:
             size = self.body_size()
             if self.headers.get_content_type() != "application/json":
@@ -563,6 +621,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= size <= max_bytes:
                 raise CommandError("request_too_large", f"The request must contain 1–{max_bytes} bytes.", 413)
             request = self.read_json(size)
+            body_read = True
             if not self.server.lock.acquire(blocking=False):
                 raise CommandError("session_busy", "Another command is running. Retry the same request ID.", 429)
             try:
@@ -572,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.lock.release()
         except CommandError as error:
             status, payload = error.status, {"ok": False, "error": error_result(error)}
-        self.reply(status, payload)
+        self.reply(status, payload, close=not body_read)
 
     def apply_input(self, data):
         kind = data.get("action")
@@ -654,6 +713,39 @@ def load_driver(backend, target, *, checked_ios_device=None):
     from app_processes import DesktopApps
     from desktop_driver import DesktopDriver
     return DesktopApps(DesktopDriver(backend, target), os.environ.get("UI_TEST_DESKTOP_APPS", "{}"))
+
+
+def _initial_capture(session, startup_timeout, cancelled):
+    """Capture the initial frame within the startup budget, retrying transient framebuffer errors."""
+    budget = max(15.0, min(float(startup_timeout), 180.0))
+    deadline = time.monotonic() + budget
+    max_attempts = 4
+    backoffs = (1.0, 2.0, 4.0)
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        if cancelled():
+            raise RuntimeError("Session startup was cancelled.")
+        try:
+            return session.capture()
+        except (subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+            last_error = error
+            remaining = deadline - time.monotonic()
+            if attempt >= max_attempts or remaining <= 0.5:
+                raise RuntimeError(
+                    f"Initial screenshot capture failed after {attempt} attempt(s): {error}"
+                ) from error
+            delay = min(backoffs[min(attempt - 1, len(backoffs) - 1)], remaining)
+            print(
+                f"Initial screenshot capture attempt {attempt}/{max_attempts} failed ({error}); "
+                f"retrying in {delay:.1f}s within startup budget...",
+                flush=True,
+            )
+            sleep_until = time.monotonic() + delay
+            while time.monotonic() < sleep_until:
+                if cancelled():
+                    raise RuntimeError("Session startup was cancelled.")
+                time.sleep(min(0.25, max(0.0, sleep_until - time.monotonic())))
+    raise RuntimeError(f"Initial screenshot capture failed: {last_error}")
 
 
 def main(control):
@@ -773,11 +865,11 @@ def main(control):
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease) as session:
                 session.startup = startup_observation
-                session.capture()
+                cancelled = (control / "stop").exists
+                _initial_capture(session, startup, cancelled)
                 serving = threading.Thread(target=session.serve_forever, daemon=True)
                 serving.start()
                 try:
-                    cancelled = (control / "stop").exists
                     address = transport.start(session, cancelled)
                     if cancelled():
                         raise RuntimeError("Session startup was cancelled.")
@@ -800,7 +892,14 @@ def main(control):
                     unpublished = control / "connection.tmp"
                     unpublished.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
                     unpublished.replace(control / "connection.json")
-                    lease = HoldLease(control)
+                    raw_grace = os.environ.get("UI_TEST_HOLD_STARTUP_GRACE")
+                    startup_grace = HoldLease.DEFAULT_STARTUP_GRACE
+                    if raw_grace:
+                        try:
+                            startup_grace = max(15, min(900, int(raw_grace)))
+                        except ValueError:
+                            pass
+                    lease = HoldLease(control, startup_grace=startup_grace)
                     while (remaining := session.deadline - time.monotonic()) > 0 and not (control / "stop").exists():
                         if not lease.active():
                             raise RuntimeError("The GitHub hold step stopped renewing its lease.")

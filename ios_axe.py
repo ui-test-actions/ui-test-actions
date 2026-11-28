@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from contract import CommandError
+from ios_sim_bridge import IosSimulatorSnapshotBridge
 from mobile_driver import _run
 from semantics import (
     annotate_modal_occlusion,
@@ -297,6 +298,7 @@ class AxeSimulator:
         self._last_engine = "axe_oneshot"
         self._active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
         self._use_serve = os.environ.get("UI_TEST_AXE_SERVE", "1") != "0"
+        self.sim_bridge = IosSimulatorSnapshotBridge(mobile.device)
 
     def capabilities(self):
         return set(self.mobile.capabilities()) | {
@@ -361,6 +363,20 @@ class AxeSimulator:
         except (OSError, BrokenPipeError):
             self._serve_proc = None
             return None
+
+    def _reset_serve(self):
+        proc = self._serve_proc
+        self._serve_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
     def _axe_oneshot(self, *args, timeout=20, stdin=None):
         self._last_engine = "axe_oneshot"
@@ -439,9 +455,9 @@ class AxeSimulator:
             return decoded
         return None
 
-    def observe(self):
+    def observe(self, *, force_oneshot=False):
         try:
-            source = self.axe("describe-ui")
+            source = self._axe_oneshot("describe-ui") if force_oneshot else self.axe("describe-ui")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
                                retryable=True, retry_after_ms=500) from None
@@ -451,7 +467,7 @@ class AxeSimulator:
         except ValueError:
             roots = None
         # If axe serve returned an unrecognized schema/empty payload, fall back cleanly to one-shot describe-ui!
-        if roots is None and self._last_engine == "axe_serve":
+        if roots is None and not force_oneshot and self._last_engine == "axe_serve":
             self._use_serve = False
             try:
                 source = self._axe_oneshot("describe-ui")
@@ -477,9 +493,25 @@ class AxeSimulator:
     def capture(self):
         from PIL import Image
 
+        raw_timeout = os.environ.get("UI_TEST_IOS_CAPTURE_TIMEOUT")
+        cap_timeout = 45
+        if raw_timeout:
+            try:
+                cap_timeout = max(10, min(120, int(raw_timeout)))
+            except ValueError:
+                pass
         with TemporaryDirectory(prefix="ios-ui-capture-") as directory:
             capture = Path(directory) / "screen.png"
-            _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=25)
+            for attempt in range(2):
+                try:
+                    _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=cap_timeout)
+                    if not capture.is_file() or capture.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+                        raise RuntimeError("simctl screenshot did not produce a valid PNG frame.")
+                    break
+                except (subprocess.TimeoutExpired, RuntimeError, OSError):
+                    if attempt == 1:
+                        raise
+                    time.sleep(1.0)
             with Image.open(capture) as image:
                 if image.size != self.capture_size or self.viewport is None:
                     root_size = frame(self.observe()[0])
@@ -490,9 +522,9 @@ class AxeSimulator:
                         raise RuntimeError("The iOS screen and AXe viewport are out of alignment.")
                     self.viewport = (width, height)
                     self.capture_size = image.size
-                scaled = image.resize(self.viewport, Image.Resampling.LANCZOS)
+                scaled = image.resize(self.viewport, Image.Resampling.BILINEAR)
                 output = BytesIO()
-                scaled.save(output, "PNG")
+                scaled.save(output, "PNG", compress_level=1)
                 return output.getvalue()
 
     def current_orientation(self):
@@ -793,20 +825,29 @@ class AxeSimulator:
                 pass
         return None
 
-    def _app_status(self, identifier):
+    def _app_status_probe(self, identifier, *, force_oneshot=False):
         from process_metrics import simulator_metrics
         metrics = simulator_metrics(self.mobile.simctl, identifier)
         pid = metrics.get("pid")
         foreground = False
+        observed = not metrics["running"]
+        source = "simctl" if not metrics["running"] else None
         if pid:
             try:
-                roots = self.observe()
+                roots = self.observe(force_oneshot=force_oneshot)
+                observed = True
+                source = "axe_oneshot" if force_oneshot else self._last_engine
                 foreground = any(root.get("pid") == pid for root in roots if isinstance(root, dict))
             except (CommandError, RuntimeError):
-                pass
+                observed = False
+                source = None
         state = "not_running" if not metrics["running"] else ("foreground" if foreground else "background")
         return {"id": identifier, "running": metrics["running"], "pid": pid,
-                "foreground": foreground, "state": state}
+                "foreground": foreground, "state": state}, observed, source
+
+    def _app_status(self, identifier, *, force_oneshot=False):
+        status, _, _ = self._app_status_probe(identifier, force_oneshot=force_oneshot)
+        return status
 
     def wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=250):
         deadline = time.monotonic() + timeout_ms / 1000.0
@@ -844,8 +885,21 @@ class AxeSimulator:
             window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
             include_hidden = params.get("include_hidden", True)
             limit = params.get("limit", 2500)
+            max_depth = params.get("max_depth", 48)
             t0 = time.monotonic()
-            roots = self.observe()
+            roots = None
+            engine = None
+            bridge_has_remote = False
+            if scope != "all" and self.sim_bridge is not None and self.sim_bridge.enabled:
+                bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
+                if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
+                    roots = bresp["roots"]
+                    bridge_has_remote = bool(bresp.get("hasRemote"))
+                    engine = "ios_sim_bridge"
+                    self._last_engine = engine
+            if roots is None:
+                roots = self.observe()
+                engine = self._last_engine
             t1 = time.monotonic()
             tree = source_tree(
                 roots, self.viewport, limit=limit,
@@ -854,7 +908,7 @@ class AxeSimulator:
             )
             t2 = time.monotonic()
             tree["performance"] = {
-                "engine": self._last_engine,
+                "engine": engine,
                 "extract_ms": round((t1 - t0) * 1000, 2),
                 "normalize_ms": round((t2 - t1) * 1000, 2),
                 "total_ms": round((t2 - t0) * 1000, 2),
@@ -864,7 +918,7 @@ class AxeSimulator:
             # is detected or scope == "all" so file picker rows inside com.apple.DocumentsApp are observable!
             if self.xctest is not None:
                 from ios_xctest import looks_like_remote_ios_sheet
-                if scope == "all" or looks_like_remote_ios_sheet(tree):
+                if scope == "all" or bridge_has_remote or looks_like_remote_ios_sheet(tree):
                     try:
                         # Determine foreground bundle id if available
                         fg_bundle = self._active_bundle_id
@@ -879,11 +933,11 @@ class AxeSimulator:
                             limit=limit,
                             include_hidden=include_hidden,
                             include_remote=True,
-                            max_depth=params.get("max_depth", 48),
+                            max_depth=max_depth,
                             extra_bundles=extra_bundles,
                         )
                         if xc_tree.get("nodes"):
-                            xc_tree["performance"]["escalated_from"] = self._last_engine
+                            xc_tree["performance"]["escalated_from"] = engine
                             xc_tree["performance"]["extra_bundles"] = extra_bundles
                             return xc_tree
                     except (OSError, RuntimeError, ValueError) as xc_err:
@@ -1014,15 +1068,54 @@ class AxeSimulator:
             return self._app_status(identifier)
         elif command in ("app.background", "app.suspend"):
             identifier = self.mobile._app_id(params)
-            before = self._app_status(identifier)
+            before, _, _ = self._app_status_probe(identifier)
             self.axe("button", "home")
-            deadline = time.monotonic() + 2.0
-            after = self._app_status(identifier)
-            while after["foreground"] and time.monotonic() < deadline:
+            timeout_s = max(1.0, min(30.0, float(params.get("timeout_ms", 6000)) / 1000.0))
+            started = time.monotonic()
+            deadline = started + timeout_s
+            last_oneshot_at = started
+            after, observed, source = self._app_status_probe(identifier)
+            while time.monotonic() < deadline:
+                if observed and not after["foreground"]:
+                    break
+                # Persistent axe_serve handles can transiently hold the previous foreground app hierarchy
+                # after pressing Home; periodically cross-check with fresh one-shot describe-ui.
+                now = time.monotonic()
+                if self._last_engine == "axe_serve" and (now - last_oneshot_at) >= 0.75:
+                    last_oneshot_at = now
+                    os_after, os_obs, os_src = self._app_status_probe(identifier, force_oneshot=True)
+                    if os_obs and not os_after["foreground"]:
+                        self._reset_serve()
+                        after, observed, source = os_after, os_obs, os_src
+                        break
                 time.sleep(0.25)
-                after = self._app_status(identifier)
-            return {"id": identifier, "pid": after.get("pid") or before.get("pid"),
-                    "state": after["state"], "backgrounded": not after["foreground"]}
+                after, observed, source = self._app_status_probe(identifier)
+            if (not observed or after["foreground"]) and source != "axe_oneshot":
+                os_after, os_obs, os_src = self._app_status_probe(identifier, force_oneshot=True)
+                if os_obs:
+                    if not os_after["foreground"] and self._serve_proc is not None:
+                        self._reset_serve()
+                    after, observed, source = os_after, os_obs, os_src
+            pid_out = after.get("pid") or before.get("pid")
+            if observed and not after["foreground"]:
+                return {
+                    "id": identifier,
+                    "pid": pid_out,
+                    "state": after["state"],
+                    "backgrounded": True,
+                    "transition_pending": False,
+                    "verified": True,
+                    "verification_source": source or "simctl",
+                }
+            return {
+                "id": identifier,
+                "pid": pid_out,
+                "state": "transition_pending" if not observed else after["state"],
+                "backgrounded": False,
+                "transition_pending": True,
+                "verified": False,
+                "verification_source": source or "unavailable",
+            }
         elif command in ("app.foreground", "app.resume"):
             identifier = self.mobile._app_id(params)
             self.mobile._launch_simulator(identifier, self.mobile.environment.ios_locales.get(identifier), restart=False)
@@ -1079,6 +1172,11 @@ class AxeSimulator:
         return {}
 
     def close(self):
+        if getattr(self, "sim_bridge", None) is not None:
+            try:
+                self.sim_bridge.close()
+            except Exception:
+                pass
         if self._serve_proc and self._serve_proc.poll() is None:
             try:
                 self._serve_proc.stdin.close()

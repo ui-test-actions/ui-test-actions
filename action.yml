@@ -157,11 +157,12 @@ runs:
         if-no-files-found: error
         retention-days: 1
     - name: Hold UI session open
-      if: success() && steps.start.outcome == 'success'
+      if: always() && steps.start.outcome == 'success'
       shell: bash
       env:
         UI_TEST_ACTION_PATH: ${{ github.action_path }}
         UI_TEST_DURATION: ${{ inputs.duration-minutes }}
         UI_TEST_CONNECTION_FILE: ${{ steps.start.outputs.file }}
         UI_TEST_PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+        UI_TEST_JOB_STATUS: ${{ job.status }}
       run: python "$UI_TEST_ACTION_PATH/lifecycle.py" hold

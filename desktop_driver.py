@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -91,6 +92,8 @@ class DesktopDriver:
             and Path("/usr/lib/python3/dist-packages/pyatspi").is_dir()
         )
         self.ax = None
+        self._win_worker = None
+        self._linux_worker = None
         if target == "macos":
             try:
                 from ApplicationServices import AXIsProcessTrusted
@@ -98,6 +101,26 @@ class DesktopDriver:
                     self.ax = MacAccessibility()
             except (ImportError, AttributeError, OSError):
                 pass
+
+    def close(self):
+        for attr in ("_win_worker", "_linux_worker"):
+            proc = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if proc is not None and proc.poll() is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write("QUIT\n")
+                        proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
 
     def capabilities(self):
         supported = [*POINTER_COMMANDS, "keyboard.press", "device.info"]
@@ -442,26 +465,101 @@ class DesktopDriver:
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
         return {}
 
+    def _start_line_worker(self, argv, *, ready_timeout=12.0):
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        # Wait for the worker's single-line READY handshake.
+        deadline = time.monotonic() + ready_timeout
+        line = ""
+        if platform.system() != "Windows":
+            import select
+            rem = max(0.1, deadline - time.monotonic())
+            if select.select([proc.stdout], [], [], rem)[0]:
+                line = proc.stdout.readline().strip()
+        else:
+            line = proc.stdout.readline().strip()
+        if line != "READY":
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            return None
+        return proc
+
+    def _query_line_worker(self, attr, argv, limit, *, timeout=10.0):
+        proc = getattr(self, attr, None)
+        if proc is None or proc.poll() is not None:
+            proc = self._start_line_worker(argv, ready_timeout=12.0)
+            setattr(self, attr, proc)
+        if proc is None:
+            return None
+        try:
+            proc.stdin.write(f"SNAPSHOT {int(limit)}\n")
+            proc.stdin.flush()
+            if platform.system() != "Windows":
+                import select
+                if not select.select([proc.stdout], [], [], timeout)[0]:
+                    raise TimeoutError("Desktop accessibility worker timed out")
+            reply = proc.stdout.readline()
+            if not reply:
+                raise ConnectionResetError("Desktop accessibility worker closed stdout")
+            return json.loads(reply.lstrip("\ufeff"))
+        except (OSError, ValueError, TimeoutError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            setattr(self, attr, None)
+            return None
+
     def tree(self, params=None):
         params = params or {}
         limit = max(1, min(int(params.get("limit") or 600), 2500))
         t0 = time.monotonic()
         if self.win:
-            encoded = os_command(
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
+            data = self._query_line_worker(
+                "_win_worker",
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE_SERVER],
+                limit,
+                timeout=12.0,
             )
-            t1 = time.monotonic()
-            data = json.loads(encoded.decode("utf-8-sig"))
-            engine = "windows_uia"
+            if data is not None:
+                t1 = time.monotonic()
+                engine = "windows_uia_worker"
+            else:
+                encoded = os_command(
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
+                )
+                t1 = time.monotonic()
+                data = json.loads(encoded.decode("utf-8-sig"))
+                engine = "windows_uia"
         elif self.ax:
             data = self.ax.tree(limit=limit)
             t1 = time.monotonic()
             engine = "macos_ax"
         else:
-            encoded = os_command("/usr/bin/python3", str(Path(__file__).resolve()), "--atspi", timeout=14)
-            t1 = time.monotonic()
-            data = json.loads(encoded.decode("utf-8"))
-            engine = "linux_atspi"
+            data = self._query_line_worker(
+                "_linux_worker",
+                ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                limit,
+                timeout=12.0,
+            )
+            if data is not None:
+                t1 = time.monotonic()
+                engine = "linux_atspi_worker"
+            else:
+                encoded = os_command("/usr/bin/python3", str(Path(__file__).resolve()), "--atspi", timeout=14)
+                t1 = time.monotonic()
+                data = json.loads(encoded.decode("utf-8"))
+                engine = "linux_atspi"
         t2 = time.monotonic()
         if isinstance(data, list):
             data = {"nodes": data}
@@ -709,6 +807,88 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
     } catch [System.Windows.Automation.ElementNotAvailableException] {}
 }
 ConvertTo-Json -InputObject @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)} -Depth 5 -Compress
+"""
+
+WINDOWS_TREE_SERVER = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$elementType = [System.Windows.Automation.AutomationElement]
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$desktop = $elementType::RootElement
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $trimmed = $line.Trim()
+    if ($trimmed -eq 'QUIT') { break }
+    $limit = 300
+    if ($trimmed -match '^SNAPSHOT\s+(\d+)$') {
+        $limit = [Math]::Max(1, [Math]::Min([int]$Matches[1], 2500))
+    }
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $queue = [System.Collections.Queue]::new()
+    $truncated = $false
+    try {
+        $root = $elementType::FocusedElement
+        while ($root) {
+            $parent = $walker.GetParent($root)
+            if (-not $parent -or [System.Windows.Automation.Automation]::Compare($parent, $desktop)) { break }
+            $root = $parent
+        }
+        if ($root) { $queue.Enqueue(@($root, $null)) }
+        while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
+            $pair = $queue.Dequeue()
+            $element = $pair[0]
+            $parentId = $pair[1]
+            try {
+                $current = $element.Current
+                $role = $current.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
+                $rect = $current.BoundingRectangle
+                $bounds = $null
+                if (-not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
+                    $bounds = @{x = [int]$rect.X; y = [int]$rect.Y; width = [int]$rect.Width; height = [int]$rect.Height}
+                }
+                $name = [string]$current.Name
+                $value = ''
+                if ($current.IsPassword) {
+                    $name = ''
+                } else {
+                    try {
+                        $pattern = $null
+                        if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                            $value = [string]$pattern.Current.Value
+                        } elseif ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+                            $value = [string]$pattern.DocumentRange.GetText(2048)
+                        }
+                    } catch {}
+                }
+                if ($value.Length -gt 2048) { $value = $value.Substring(0, 2048) }
+                if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
+                $identity = $element.GetRuntimeId() -join '.'
+                $nodeId = "win:$($current.ProcessId):$identity"
+                $nodes.Add(@{
+                    id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
+                    enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
+                })
+                if (-not $current.IsPassword) {
+                    $child = $walker.GetFirstChild($element)
+                    while ($child -and $nodes.Count + $queue.Count -lt $limit) {
+                        $queue.Enqueue(@($child, $nodeId))
+                        $child = $walker.GetNextSibling($child)
+                    }
+                    if ($child) { $truncated = $true }
+                }
+            } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        }
+    } catch {}
+    $out = ConvertTo-Json -InputObject @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)} -Depth 5 -Compress
+    [Console]::Out.WriteLine($out)
+    [Console]::Out.Flush()
+}
 """
 
 
@@ -1075,11 +1255,12 @@ class MacAccessibility:
             return {}
 
 
-def linux_tree():
+def linux_tree(limit=300):
     from collections import deque
 
     import pyatspi
 
+    limit = max(1, min(int(limit or 300), 2500))
     roots = []
     try:
         desktop = pyatspi.Registry.getDesktop(0)
@@ -1095,7 +1276,6 @@ def linux_tree():
     queue = deque((str(i), item) for i, item in enumerate(roots))
     nodes = []
     truncated = False
-    limit = 300
     # Visit the editor and sibling controls before large nested menu trees.
     while queue and len(nodes) < limit:
         path, item = queue.popleft()
@@ -1139,9 +1319,37 @@ def linux_tree():
     return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
 
+def linux_tree_serve():
+    import sys
+
+    import pyatspi  # noqa: F401 - warm import once for persistent worker
+
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        cmd = line.strip()
+        if not cmd:
+            continue
+        if cmd == "QUIT":
+            break
+        limit = 300
+        parts = cmd.split()
+        if len(parts) >= 2 and parts[0] == "SNAPSHOT" and parts[1].isdigit():
+            limit = int(parts[1])
+        try:
+            payload = linux_tree(limit=limit)
+        except Exception:
+            payload = {"nodes": [], "truncated": False}
+        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+
+
 if __name__ == "__main__":
     import sys
 
-    if sys.argv[1:] != ["--atspi"]:
-        sys.exit("Expected --atspi")
-    print(json.dumps(linux_tree(), ensure_ascii=True))
+    if sys.argv[1:] == ["--atspi"]:
+        print(json.dumps(linux_tree(), ensure_ascii=True))
+    elif sys.argv[1:] == ["--atspi-serve"]:
+        linux_tree_serve()
+    else:
+        sys.exit("Expected --atspi or --atspi-serve")

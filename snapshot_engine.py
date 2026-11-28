@@ -693,23 +693,32 @@ def diff_snapshots(
             "key": k,
             "id": c["id"],
             "role": c["role"],
-            "label": c["label"],
-            "text": c["text"],
-            "value": c["value"],
-            "numeric_value": c["numeric_value"],
-            "enabled": c["enabled"],
-            "visible": c["visible"],
-            "occluded": c["occluded"],
-            "checked": c["checked"],
-            "selected": c["selected"],
-            "focused": c["focused"],
-            "expanded": c["expanded"],
-            "bounds": c["bounds"],
-            "parent_id": c["parent_id"],
-            "window_id": c["window_id"],
-            "sibling_index": c["sibling_index"],
-            "accessibility_id": c["accessibility_id"],
         }
+        if c.get("label"):
+            item["label"] = c["label"]
+        if c.get("text") and c.get("text") != c.get("label"):
+            item["text"] = c["text"]
+        if c.get("value") is not None:
+            item["value"] = c["value"]
+        if c.get("numeric_value") is not None:
+            item["numeric_value"] = c["numeric_value"]
+        if c.get("enabled") is False:
+            item["enabled"] = False
+        if c.get("visible") is False:
+            item["visible"] = False
+        if c.get("occluded"):
+            item["occluded"] = True
+        for flag in ("checked", "selected", "focused", "expanded"):
+            if c.get(flag) is not None:
+                item[flag] = c[flag]
+        if c.get("bounds") is not None:
+            item["bounds"] = c["bounds"]
+        if c.get("parent_id") is not None:
+            item["parent_id"] = c["parent_id"]
+        if c.get("window_id"):
+            item["window_id"] = c["window_id"]
+        if c.get("accessibility_id"):
+            item["accessibility_id"] = c["accessibility_id"]
         if c["id"] in curr_id_to_ref:
             item["ref"] = curr_id_to_ref[c["id"]]
         added.append(item)

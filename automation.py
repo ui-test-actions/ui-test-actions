@@ -511,7 +511,13 @@ class Automation:
                       force_refresh=False, window_id=None, scope=None, include_hidden=True):
         prev_entry = from_entry or self.history.get(generation=from_generation, snapshot_id=from_snapshot_id)
         if raw_snapshot is None:
+            base_limit = TREE_LIMIT
+            if prev_entry and isinstance(prev_entry.get("raw"), dict):
+                prev_lim = prev_entry["raw"].get("_requested_limit")
+                if isinstance(prev_lim, int) and 1 <= prev_lim <= TREE_LIMIT:
+                    base_limit = prev_lim
             raw_snapshot = self.capture_tree(
+                limit=base_limit,
                 window_id=window_id, scope=scope, include_hidden=include_hidden,
                 force_refresh=force_refresh, _record_history=False,
             )
@@ -799,7 +805,7 @@ class Automation:
                      format="full", interactive_only=False, visible_only=False, max_depth=None,
                      scope_selector=None, properties=None, max_text_len=120, ref_all=False,
                      force_refresh=False, wait_idle_ms=0, _record_history=True):
-        driver_params = {}
+        driver_params = {"limit": limit}
         if window_id is not None:
             driver_params["window_id"] = window_id
         if scope is not None:
@@ -836,6 +842,7 @@ class Automation:
             "snapshot_id": secrets.token_hex(12),
             "nodes": nodes,
             "truncated": bool(data.get("truncated")) or len(data["nodes"]) > limit,
+            "_requested_limit": limit,
         }
         if "windows" in data:
             snapshot["windows"] = data["windows"]
@@ -882,7 +889,7 @@ class Automation:
             if perf:
                 out["performance"] = perf
             return out
-        return snapshot
+        return {k: v for k, v in snapshot.items() if not k.startswith("_")}
 
     @staticmethod
     def matches(node, selector, nodes_by_id=None, children_by_id=None):
