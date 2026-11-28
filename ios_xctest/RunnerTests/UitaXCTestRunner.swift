@@ -300,6 +300,7 @@ final class UitaXCTestRunner: XCTestCase {
 
     private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = []) -> [String: Any] {
         let t0 = Date()
+        let budgetSeconds: TimeInterval = 6.5
         var roots: [[String: Any]] = []
         var probedBundles: [String] = []
         var diagnostics: [String: Any] = [:]
@@ -315,24 +316,31 @@ final class UitaXCTestRunner: XCTestCase {
 
         func snapshotBundle(_ bid: String, isRemote: Bool) {
             if bid.isEmpty || seenBundles.contains(bid) { return }
+            if isRemote && Date().timeIntervalSince(t0) > budgetSeconds {
+                diagnostics[bid] = ["skipped": "budget_exceeded"]
+                return
+            }
             seenBundles.insert(bid)
             let app = XCUIApplication(bundleIdentifier: bid)
             // IMPORTANT: NEVER call app.activate() here — calling activate() cancels presented sheets/pickers!
-            // Note: Do NOT gate on `app.state` for XPC view services (e.g. DocumentManagerUICore.Service),
-            // because XPC services often report `.unknown` or `.notRunning` even while presenting a live sheet.
+            let state = app.state
+            if isRemote && state == .notRunning {
+                diagnostics[bid] = ["state": state.rawValue, "skipped": "not_running"]
+                return
+            }
             if let snap = try? app.snapshot() {
                 var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote)
                 serialized["owner_app"] = bid
                 serialized["is_remote_host"] = isRemote
                 let total = countNodes(serialized)
-                diagnostics[bid] = ["state": app.state.rawValue, "nodes": total]
+                diagnostics[bid] = ["state": state.rawValue, "nodes": total]
                 let children = (serialized["children"] as? [[String: Any]]) ?? []
                 if !children.isEmpty || !isRemote {
                     roots.append(serialized)
                     probedBundles.append(bid)
                 }
             } else {
-                diagnostics[bid] = ["state": app.state.rawValue, "nodes": 0]
+                diagnostics[bid] = ["state": state.rawValue, "nodes": 0]
             }
         }
 
@@ -340,18 +348,30 @@ final class UitaXCTestRunner: XCTestCase {
             snapshotBundle(bundleId, isRemote: false)
         }
         if includeRemote {
-            // Probe live dynamic bundles first (discovered via launchctl list), then static known system hosts.
-            let candidates = extraBundles + Self.remoteSystemBundles
-            // Deduplicate while preserving order
+            // Probe live dynamic UI host bundles first (from launchctl), plus high-priority system hosts.
+            let priorityHosts = [
+                "com.apple.DocumentsApp",
+                "com.apple.DocumentManagerUICore.Service",
+                "com.apple.DocumentManagerUICore",
+                "com.apple.FileProviderUI",
+                "com.apple.SafariViewService",
+                "com.apple.PassbookUIService",
+                "com.apple.springboard",
+            ]
+            let rawCandidates = extraBundles.isEmpty ? Self.remoteSystemBundles : (extraBundles + priorityHosts)
             var ordered: [String] = []
             var seenCand = Set<String>()
-            for c in candidates {
+            for c in rawCandidates {
                 if !c.isEmpty && !seenCand.contains(c) {
                     seenCand.insert(c)
                     ordered.append(c)
                 }
             }
-            for host in ordered {
+            for host in ordered.prefix(12) {
+                if Date().timeIntervalSince(t0) > budgetSeconds {
+                    diagnostics[host] = ["skipped": "budget_exceeded"]
+                    continue
+                }
                 if host == "com.apple.springboard" {
                     let app = XCUIApplication(bundleIdentifier: host)
                     if let snap = try? app.snapshot() {
@@ -365,6 +385,8 @@ final class UitaXCTestRunner: XCTestCase {
                             roots.append(serialized)
                             probedBundles.append(host)
                             diagnostics[host] = ["state": app.state.rawValue, "nodes": countNodes(serialized), "modal": true]
+                        } else {
+                            diagnostics[host] = ["state": app.state.rawValue, "modal": false]
                         }
                     }
                 } else {

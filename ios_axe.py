@@ -394,23 +394,26 @@ class AxeSimulator:
         return result
 
     def _remote_candidate_bundles(self):
-        """Return currently running iOS remote view-service / system-sheet bundle IDs from launchctl."""
+        """Return currently running iOS UI view-service / system-sheet bundle IDs from launchctl."""
         mapping = self._pid_map(force=True)
-        keywords = (
-            "document", "fileprovider", "files", "picker", "browser",
-            "photos", "slides", "sharing", "quicklook", "safari", "passbook",
-            "viewservice", "remote",
+        ui_keywords = (
+            "documentsapp", "documentmanager", "fileproviderui", "docbrowser",
+            "documentbrowser", "uiviewservice", "viewservice", "picker",
+            "mobileslideshow", "safariviewservice", "passbookuiservice", "quicklookui",
         )
         found = []
         seen = set()
         for label in mapping.values():
-            low = str(label or "").lower()
+            clean = re.sub(r"\[.*$", "", str(label or "")).strip()
+            low = clean.lower()
             if not low or "." not in low:
                 continue
-            if any(k in low for k in keywords):
-                # Strip any trailing launchd instance suffix like .12345 or [abcd]
-                clean = re.sub(r"\[.*$", "", str(label)).strip()
-                if clean and clean not in seen:
+            last_seg = low.rsplit(".", 1)[-1]
+            # Skip headless system daemons (*d) that never own a UI hierarchy
+            if last_seg.endswith("d") and "viewservice" not in low and "ui" not in last_seg:
+                continue
+            if any(k in low for k in ui_keywords):
+                if clean not in seen:
                     seen.add(clean)
                     found.append(clean)
         return found
@@ -879,6 +882,7 @@ class AxeSimulator:
                             xc_tree["performance"]["extra_bundles"] = extra_bundles
                             return xc_tree
                     except (OSError, RuntimeError, ValueError) as xc_err:
+                        tree["performance"]["xctest_error"] = str(xc_err)
                         print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
             return tree
         if command == "ui.windows":
