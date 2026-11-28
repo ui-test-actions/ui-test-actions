@@ -1,0 +1,34 @@
+name: Feature Request
+description: Propose a new capability, driver improvement, or SDK/MCP enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: Describe the workflow, platform, or AI agent scenario that is currently difficult or unsupported.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the API, command, action input, or driver behavior you would like to see.
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: Target Platforms
+      options:
+        - label: Android (Emulator / Physical)
+        - label: iOS (Simulator / Physical)
+        - label: Windows Desktop
+        - label: macOS Desktop
+        - label: Linux Desktop
+        - label: SDK / CLI / MCP / Transports
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds or alternative designs you considered.

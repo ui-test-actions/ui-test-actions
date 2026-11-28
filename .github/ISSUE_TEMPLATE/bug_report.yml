@@ -1,0 +1,72 @@
+name: Bug Report
+description: Report a reproducible bug, regression, or platform driver issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue. Please avoid pasting raw session bearer tokens, `connection.json` URLs from active sessions, or private credentials.
+  - type: input
+    id: version
+    attributes:
+      label: Action version or commit SHA
+      description: Example: v4.2.0, v4, or exact commit SHA
+      placeholder: "v4.2.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target platform
+      options:
+        - Android Emulator (Phone / Tablet)
+        - Android Physical Device
+        - iOS Simulator (iPhone / iPad)
+        - iOS Physical Device
+        - Linux Desktop
+        - Windows Desktop
+        - macOS Desktop
+        - Client / SDK / CLI / MCP
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      options:
+        - cloudflare-quick (auto)
+        - cloudflare-named
+        - private
+        - local
+        - N/A
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Runner / Host Environment
+      description: Runner image (e.g., ubuntu-24.04, macos-26, windows-2025, self-hosted), OS/Xcode/AVD version, and driver (a11y_daemon, axe_serve, ios_xctest, windows_uia_worker, etc.)
+      placeholder: "macos-26, iOS 26.5 Simulator, AXe 2.1.1 (axe_serve)"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps
+      description: Minimal workflow snippet, client command, or SDK sequence that reproduces the issue
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed Behavior & Structured Error
+      description: Include HTTP status, error code (`details`), and relevant redacted log excerpts
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What should have happened instead?
+    validations:
+      required: true

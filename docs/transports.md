@@ -11,11 +11,11 @@ Use the same [UI API](automation.md) and client with every transport. The action
 
 The transport carries screenshots and control requests. The Android/iOS app LAN has its own interfaces, routes, discovery traffic, and credentials. Selecting a transport does not reconfigure those networks. The [mobile LAN workflow](mobile-lan.md) keeps its own relay and interface lifecycle.
 
-The same release supports all four transports. Use `v4.1.1` (or `v4`) or its full Action commit from the [release page](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.1.1). In the snippets below, declare `token_sha256` as a required string dispatch input, set up Python 3.12 earlier in the job, and use your app's existing Bash launch and readiness commands.
+The same release supports all four transports. Use `v4.2.0` (or `v4`) or its full Action commit from the [release page](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.2.0). In the snippets below, declare `token_sha256` as a required string dispatch input, set up Python 3.12 earlier in the job, and use your app's existing Bash launch and readiness commands.
 
 ## Quick Tunnel
 
-This is the default. No Cloudflare account, custom domain, client installation or GitHub network secret is required. Download the live artifact and follow the [agent connection guide](../README.md#connect-and-hand-the-session-to-an-agent).
+This is the default. No Cloudflare account, custom domain, client installation or GitHub network secret is required. Download the live artifact and follow the [Quick Start guide](../README.md#quick-start).
 
 ```yaml
 - uses: ui-test-actions/ui-test-actions@v4.2.0
