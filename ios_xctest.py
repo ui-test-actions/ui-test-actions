@@ -168,7 +168,7 @@ class XCTestRunnerProcess:
         self.proc = None
         self.client = XCTestClient(f"http://127.0.0.1:{self.port}", token=self.token)
 
-    def start(self, *, build_timeout: int = 180, ready_timeout: int = 50, xctestrun_path: str | None = None) -> XCTestClient:
+    def start(self, *, build_timeout: int = 180, ready_timeout: int = 120, xctestrun_path: str | None = None) -> XCTestClient:
         destination = f"id={self.udid}"
         if xctestrun_path and Path(xctestrun_path).is_file():
             xctestrun_file = Path(xctestrun_path)
