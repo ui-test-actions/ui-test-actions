@@ -181,7 +181,9 @@ class TestIssue6HiddenAncestorTraversal(unittest.TestCase):
     """Issue #6: Hidden/zero-bounds ancestors must never prune visible Compose AlertDialog descendants."""
 
     def test_daemon_java_traverses_children_even_when_ancestor_invisible(self):
-        java_src = Path("/root/projects/ui-test-actions/mobile_a11y/DaemonInstrumentation.java").read_text(encoding="utf-8")
+        java_src = (
+            Path(__file__).resolve().parent.parent / "mobile_a11y" / "DaemonInstrumentation.java"
+        ).read_text(encoding="utf-8")
         # Must NOT have the old early-return pruning bug
         self.assertNotIn("if (!includeHidden && !visible) {\n            return;\n        }", java_src)
         self.assertIn("boolean emit = includeHidden || visible;", java_src)
