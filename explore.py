@@ -18,8 +18,13 @@ from contract import validate_operation
 
 
 MUTATIONS = frozenset({
-    "pointer.click", "pointer.move", "pointer.drag", "pointer.scroll", "pointer.pinch", "pointer.gesture",
-    "keyboard.press", "text.insert", "device.rotate", "device.orientation"
+    "pointer.click", "pointer.double_tap", "pointer.long_press", "pointer.move", "pointer.drag",
+    "pointer.swipe", "pointer.scroll", "pointer.pinch", "pointer.gesture",
+    "keyboard.press", "keyboard.dismiss", "text.insert", "text.replace", "text.clear",
+    "element.toggle", "element.adjust", "element.set_value", "element.focus", "element.perform_action",
+    "element.scroll", "element.scroll_into_view", "element.drag",
+    "alert.accept", "alert.deny", "alert.dismiss",
+    "device.rotate", "device.orientation",
 })
 ELEMENT = obj(("selector", "state"), selector=SELECTOR, state=choice("present", "absent"))
 PIXEL = obj(("x", "y", "rgb"), x=COORD, y=COORD, tolerance=integer(0, 48),
@@ -37,8 +42,12 @@ class ExplorationError(ValueError):
 
 
 def validate_selector(selector):
-    if "id" in selector or not (selector.get("role") or selector.get("name") or selector.get("text")
-                                or selector.get("resource_id") or selector.get("text_contains")):
+    if "id" in selector or not (
+        selector.get("role") or selector.get("name") or selector.get("name_contains")
+        or selector.get("text") or selector.get("text_contains")
+        or selector.get("label") or selector.get("label_contains")
+        or selector.get("resource_id") or selector.get("accessibility_id")
+    ):
         raise ExplorationError("Use a semantic selector with a role, label, text or resource ID.")
 
 
@@ -273,7 +282,7 @@ class Exploration(UI):
                     observed = self.check({**expectation, "timeout_ms": 1200}, wait=True)
                     self.report["recheck"] = "appeared_late" if observed else "still_unobserved"
                 except ClientError as recheck_error:
-                    self.report["recheck"] = "still_unobserved" if recheck_error.status == 408 else "unavailable"
+                    self.report["recheck"] = "still_unobserved" if recheck_error.status in (404, 408) else "unavailable"
                 except (OSError, ValueError, KeyError):
                     self.report["recheck"] = "unavailable"
         finally:

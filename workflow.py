@@ -93,7 +93,10 @@ def compile_workflow(workflow, inputs, capabilities):
     commands = capabilities["commands"]
     baselines = set()
     for step in steps:
-        if not isinstance(step, dict) or set(step) - {"summary", "action", "before", "expect", "save_as", "display", "ms"}:
+        if not isinstance(step, dict) or set(step) - {
+            "summary", "action", "before", "expect", "save_as", "display", "ms",
+            "timestamp_utc", "request_id", "duration_ms", "snapshot_id",
+        }:
             raise ValueError("A workflow step contains an unknown field.")
         if "summary" in step:
             validate(step["summary"], string(300), "summary")

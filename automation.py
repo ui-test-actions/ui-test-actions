@@ -1,29 +1,71 @@
-"""Session-local orchestration for agent commands and observable assertions."""
+"""Session-local orchestration for agent commands, ledger, scrolling, and assertions."""
 
+import base64
 from collections import OrderedDict, deque
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
 import logging
+from pathlib import Path
 import secrets
 import subprocess
 import time
 
-from recording import Recording
-from interaction_trace import InteractionTrace
-
 from contract import BATCH_REQUEST, COMMANDS, OPERATION_REQUEST, CommandError, validate, validate_operation
+from interaction_trace import InteractionTrace
+from recording import Recording
+from semantics import (
+    build_index,
+    classify_node_state,
+    evaluate_node_expectation,
+    is_actionable,
+    match_node,
+    parse_numeric_value,
+    unified_label,
+)
 
 
 LOG = logging.getLogger(__name__)
-RESPONSE_LIMIT = 512 * 1024
+RESPONSE_LIMIT = 2 * 1024 * 1024
 CACHE_SIZE = 64
+LEDGER_SIZE = 512
 REQUEST_ID_LIMIT = 65536
 TREE_LIMIT = 2500
 
+_ACCEPT_LABELS = ("Allow", "While using the app", "Only this time", "Allow While Using App",
+                  "Allow Once", "OK", "Ok", "Confirm", "Continue", "Done", "Accept", "Yes")
+_DENY_LABELS = ("Don't allow", "Don’t allow", "Don't Allow", "Don’t Allow", "Deny", "Cancel",
+                "Not Now", "Dismiss", "Close", "No")
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _harness_revision():
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.strip()
+        return out if len(out) == 40 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+HARNESS_REVISION = _harness_revision()
+
 
 def error_result(error):
-    return {"code": error.code, "message": str(error)}
+    payload = {"code": error.code, "message": str(error)}
+    if getattr(error, "details", None):
+        payload["details"] = error.details
+    if getattr(error, "retryable", None) is not None:
+        payload["retryable"] = bool(error.retryable)
+    if getattr(error, "retry_after_ms", None) is not None:
+        payload["retry_after_ms"] = int(error.retry_after_ms)
+    return payload
 
 
 class Automation:
@@ -37,14 +79,23 @@ class Automation:
         self.trace = InteractionTrace(session)
         self.timings = deque(maxlen=256)
         self.replies = OrderedDict()
+        self.ledger = OrderedDict()
+        self.step_ledger = OrderedDict()
         self.request_hashes = {}
         self.baselines = OrderedDict()
         self.snapshot = None
+        self.latest_screenshot = None
+        self.latest_screenshot_meta = None
+        self.last_action_id = None
+        self.active_action_id = None
 
     def capabilities(self):
         provided = set(self.driver.capabilities()) if self.driver else set()
-        provided.update(("visual.sample", "visual.wait", "recording.start", "recording.stop", "trace.start", "trace.stop",
-                         "performance.observations"))
+        provided.update((
+            "visual.sample", "visual.wait", "screenshot.capture",
+            "recording.start", "recording.stop", "trace.start", "trace.stop",
+            "performance.observations",
+        ))
         if self.exchange:
             provided.update(("files.list", "files.stage", "files.read"))
         if self.network:
@@ -52,28 +103,61 @@ class Automation:
         if self.diagnostics:
             provided.update(("diagnostics.sources", "diagnostics.events"))
         if "tree.snapshot" in provided:
-            provided.update(("element.find", "element.assert", "element.wait"))
+            provided.update((
+                "element.find", "element.assert", "element.wait",
+                "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
+            ))
             if "pointer.click" in provided:
-                provided.add("element.click")
+                provided.update(("element.click", "element.toggle", "element.focus", "element.perform_action"))
+            if "pointer.drag" in provided:
+                provided.update((
+                    "element.adjust", "element.drag",
+                    "element.scroll", "element.scroll_into_view",
+                    "element.scroll_to_start", "element.scroll_to_end",
+                ))
+            if "text.insert" in provided and "pointer.click" in provided:
+                provided.add("element.set_value")
         return {name: COMMANDS[name] for name in sorted(provided) if name in COMMANDS}
 
     def check_live(self):
         if time.monotonic() >= self.session.deadline:
-            raise CommandError("session_ended", "The session has ended.", 410)
+            raise CommandError("session_ended", "The session has ended.", 410,
+                               details={"seconds_remaining": 0}, retryable=False)
+
+    def _record_ledger(self, request_id, entry):
+        if not request_id:
+            return
+        self.ledger[request_id] = entry
+        self.ledger.move_to_end(request_id)
+        while len(self.ledger) > LEDGER_SIZE:
+            self.ledger.popitem(last=False)
+
+    def action_status(self, request_id):
+        if request_id in self.ledger:
+            return dict(self.ledger[request_id])
+        if request_id in self.step_ledger:
+            return dict(self.step_ledger[request_id])
+        return None
+
+    def _fingerprint(self, batch, payload):
+        return hashlib.sha256(json.dumps(
+            [batch, payload], sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode()).digest()
 
     def execute(self, request, batch=False):
         validate(request, BATCH_REQUEST if batch else OPERATION_REQUEST, "request")
         request_id = request.get("request_id")
+        fingerprint = None
         if request_id is not None:
-            fingerprint = hashlib.sha256(json.dumps(
-                [batch, request], sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-            ).encode()).digest()
+            fingerprint = self._fingerprint(batch, request)
             if request_id in self.request_hashes:
                 if fingerprint != self.request_hashes[request_id]:
-                    raise CommandError("request_conflict", "This request ID was already used for different input.", 409)
+                    raise CommandError("request_conflict", "This request ID was already used for different input.", 409,
+                                       details={"request_id": request_id})
                 if request_id not in self.replies:
                     raise CommandError("replay_unavailable",
-                                       "The original response is unavailable. Inspect the live UI.", 409)
+                                       "The original response is unavailable. Inspect the live UI.", 409,
+                                       details={"request_id": request_id})
                 self.replies.move_to_end(request_id)
                 return self.replies[request_id]
             if len(self.request_hashes) >= REQUEST_ID_LIMIT:
@@ -82,60 +166,207 @@ class Automation:
         capabilities = self.capabilities()
         operations = request["steps"] if batch else [request]
         commands = [validate_operation(item, capabilities) for item in operations]
+        step_ids = []
+        if batch:
+            seen_step_ids = set()
+            for idx, item in enumerate(operations):
+                sid = item.get("step_id")
+                if sid is not None:
+                    if sid in seen_step_ids:
+                        raise CommandError("invalid_arguments", f"Duplicate step_id '{sid}' in batch.",
+                                           details={"field": f"request.steps[{idx}].step_id", "reason": "duplicate"})
+                    seen_step_ids.add(sid)
+                    step_fp = self._fingerprint(False, {"command": item["command"], "params": item.get("params", {})})
+                    if sid in self.step_ledger and self.step_ledger[sid].get("_fingerprint") != step_fp:
+                        raise CommandError("request_conflict", f"Step ID '{sid}' was used for a different operation.", 409,
+                                           details={"step_id": sid})
+                step_ids.append(sid or (f"{request_id}:step-{idx + 1}" if request_id else f"step-{idx + 1}"))
+
         if request_id is not None:
             # Reserve before dispatch. A driver can change the UI before raising an unexpected error.
             self.request_hashes[request_id] = fingerprint
+
+        policy = request.get("policy", "stop_on_error") if batch else "stop_on_error"
+        batch_timeout_s = (request.get("timeout_ms", 30000) / 1000.0) if batch else 30.0
+        started_utc = _utc_now()
+        exec_started = time.monotonic()
+
+        ledger_entry = {
+            "request_id": request_id,
+            "batch": batch,
+            "command": None if batch else commands[0][0],
+            "state": "running",
+            "ok": None,
+            "http_status": None,
+            "started_at": started_utc,
+            "finished_at": None,
+            "duration_ms": None,
+        }
+        if batch:
+            ledger_entry["policy"] = policy
+            ledger_entry["total_steps"] = len(commands)
+            ledger_entry["completed"] = 0
+            ledger_entry["steps"] = [
+                {"step_id": step_ids[i], "index": i, "command": commands[i][0], "state": "pending", "ok": None}
+                for i in range(len(commands))
+            ]
+        self._record_ledger(request_id, ledger_entry)
+        self.active_action_id = request_id
+
         output = []
-        batch_deadline = time.monotonic() + 30
-        for name, params in commands:
-            started = time.monotonic()
-            count = len(output)
-            try:
-                self.check_live()
-                if batch and time.monotonic() >= batch_deadline:
-                    raise CommandError("batch_timeout", "The batch time budget has elapsed.", 408)
-                result = self.dispatch(name, params)
-                if name == "app.metrics":
-                    result["sample_monotonic_ms"] = round(time.monotonic() * 1000, 3)
-                self.trace.command(name, params, result)
-                output.append({"command": name, "ok": True, "result": result})
-            except CommandError as error:
-                status = error.status
-                self.trace.command(name, params, error=error.code)
-                output.append({"command": name, "ok": False, "error": error_result(error)})
-                break
-            except LookupError:
-                status = 404
-                self.trace.command(name, params, error="target_not_found")
-                output.append({"command": name, "ok": False, "error": {
-                    "code": "target_not_found", "message": "The requested driver target is no longer available.",
-                }})
-                break
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                if isinstance(error, ValueError):
-                    code, message, status = "invalid_arguments", "The driver rejected these arguments.", 400
-                elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-                    code, message, status = "driver_timeout", "The platform command timed out.", 504
-                else:
-                    code, message, status = "driver_error", "The platform command failed.", 502
-                LOG.warning("Command %s failed (%s)", name, type(error).__name__)
-                self.trace.command(name, params, error=code)
-                output.append({"command": name, "ok": False, "error": {"code": code, "message": message}})
-                break
-            finally:
-                if name != "performance.observations" and len(output) > count:
-                    self.timings.append({"command": name, "milliseconds": round((time.monotonic() - started) * 1000, 3),
-                                         "ok": output[-1]["ok"]})
-        else:
-            status = 200
-        reply = {"request_id": request_id, "ok": status == 200, "steps": output,
-                 "completed": sum(step["ok"] for step in output)} if batch else {"request_id": request_id, **output[0]}
+        batch_deadline = time.monotonic() + batch_timeout_s
+        first_error_status = None
+        try:
+            for idx, (name, params) in enumerate(commands):
+                sid = step_ids[idx] if batch else request_id
+                explicit_sid = operations[idx].get("step_id") if batch else None
+                # Idempotent step replay for resumed batches!
+                if batch and explicit_sid and explicit_sid in self.step_ledger:
+                    prior = self.step_ledger[explicit_sid]
+                    if prior.get("state") == "succeeded":
+                        step_out = {"step_id": sid, "command": name, "ok": True,
+                                    "replayed": True, "result": prior.get("result", {})}
+                        output.append(step_out)
+                        ledger_entry["steps"][idx].update(state="succeeded", ok=True, replayed=True,
+                                                          duration_ms=0.0)
+                        ledger_entry["completed"] = sum(1 for s in output if s["ok"])
+                        continue
+
+                started = time.monotonic()
+                count = len(output)
+                if batch:
+                    ledger_entry["steps"][idx]["state"] = "running"
+                try:
+                    self.check_live()
+                    if batch and time.monotonic() >= batch_deadline:
+                        raise CommandError("batch_timeout", "The batch time budget has elapsed.", 408,
+                                           details={"completed": sum(1 for s in output if s["ok"]),
+                                                    "total": len(commands)}, retryable=True)
+                    result = self.dispatch(name, params)
+                    if name == "app.metrics":
+                        result["sample_monotonic_ms"] = round(time.monotonic() * 1000, 3)
+                    duration_ms = round((time.monotonic() - started) * 1000, 3)
+                    self.trace.command(name, params, result, request_id=sid, duration_ms=duration_ms,
+                                       snapshot_id=(result.get("snapshot_id") if isinstance(result, dict) else None))
+                    step_out = {"command": name, "ok": True, "result": result}
+                    if batch:
+                        step_out["step_id"] = sid
+                        ledger_entry["steps"][idx].update(state="succeeded", ok=True, duration_ms=duration_ms,
+                                                          result=result)
+                        ledger_entry["completed"] = sum(1 for s in output if s["ok"]) + 1
+                        if explicit_sid:
+                            step_fp = self._fingerprint(False, {"command": name, "params": params})
+                            self.step_ledger[explicit_sid] = {
+                                "step_id": explicit_sid, "request_id": explicit_sid, "command": name,
+                                "state": "succeeded", "ok": True, "result": result,
+                                "duration_ms": duration_ms, "_fingerprint": step_fp,
+                            }
+                            while len(self.step_ledger) > LEDGER_SIZE:
+                                self.step_ledger.popitem(last=False)
+                    output.append(step_out)
+                except CommandError as error:
+                    status = error.status
+                    if first_error_status is None:
+                        first_error_status = status
+                    err_obj = error_result(error)
+                    duration_ms = round((time.monotonic() - started) * 1000, 3)
+                    self.trace.command(name, params, error=error.code, request_id=sid, duration_ms=duration_ms)
+                    step_out = {"command": name, "ok": False, "error": err_obj}
+                    if batch:
+                        step_out["step_id"] = sid
+                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                          error=err_obj)
+                    output.append(step_out)
+                    if policy == "stop_on_error":
+                        if batch:
+                            for rest in range(idx + 1, len(commands)):
+                                ledger_entry["steps"][rest]["state"] = "skipped"
+                        break
+                except LookupError:
+                    status = 404
+                    if first_error_status is None:
+                        first_error_status = status
+                    err_obj = {"code": "target_not_found",
+                               "message": "The requested driver target is no longer available."}
+                    duration_ms = round((time.monotonic() - started) * 1000, 3)
+                    self.trace.command(name, params, error="target_not_found", request_id=sid, duration_ms=duration_ms)
+                    step_out = {"command": name, "ok": False, "error": err_obj}
+                    if batch:
+                        step_out["step_id"] = sid
+                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                          error=err_obj)
+                    output.append(step_out)
+                    if policy == "stop_on_error":
+                        break
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    # Distinguish JSON decode failures (subclass of ValueError!) from bad arguments.
+                    if isinstance(error, json.JSONDecodeError):
+                        code, message, status = "driver_not_ready", "The driver returned an incomplete response.", 503
+                        err_obj = {"code": code, "message": message, "retryable": True, "retry_after_ms": 300}
+                    elif isinstance(error, ValueError):
+                        code, message, status = "invalid_arguments", "The driver rejected these arguments.", 400
+                        err_obj = {"code": code, "message": message}
+                    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+                        code, message, status = "driver_timeout", "The platform command timed out.", 504
+                        err_obj = {"code": code, "message": message, "retryable": True}
+                    else:
+                        code, message, status = "driver_error", "The platform command failed.", 502
+                        err_obj = {"code": code, "message": message}
+                    if first_error_status is None:
+                        first_error_status = status
+                    LOG.warning("Command %s failed (%s)", name, type(error).__name__)
+                    duration_ms = round((time.monotonic() - started) * 1000, 3)
+                    self.trace.command(name, params, error=code, request_id=sid, duration_ms=duration_ms)
+                    step_out = {"command": name, "ok": False, "error": err_obj}
+                    if batch:
+                        step_out["step_id"] = sid
+                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                          error=err_obj)
+                    output.append(step_out)
+                    if policy == "stop_on_error":
+                        break
+                finally:
+                    if name != "performance.observations" and len(output) > count:
+                        self.timings.append({"command": name,
+                                             "milliseconds": round((time.monotonic() - started) * 1000, 3),
+                                             "ok": output[-1]["ok"]})
+            status = 200 if first_error_status is None else first_error_status
+        except BaseException:
+            ledger_entry.update(
+                state="outcome_unknown", ok=False, finished_at=_utc_now(),
+                duration_ms=round((time.monotonic() - exec_started) * 1000, 3),
+            )
+            self.active_action_id = None
+            raise
+
+        reply = (
+            {"request_id": request_id, "ok": status == 200, "policy": policy,
+             "steps": output, "completed": sum(1 for step in output if step["ok"]),
+             "total": len(commands)}
+            if batch else {"request_id": request_id, **output[0]}
+        )
         if len(json.dumps(reply).encode()) > RESPONSE_LIMIT:
             status = 413
             reply = {"ok": False, "request_id": request_id, "error": {
                 "code": "result_too_large", "message": "The driver returned more observation data than the session allows.",
             }}
+
+        total_ms = round((time.monotonic() - exec_started) * 1000, 3)
+        ledger_entry.update(
+            state="succeeded" if status == 200 else "failed",
+            ok=(status == 200),
+            http_status=status,
+            finished_at=_utc_now(),
+            duration_ms=total_ms,
+        )
+        if not batch:
+            if output[0]["ok"]:
+                ledger_entry["result"] = output[0]["result"]
+            else:
+                ledger_entry["error"] = output[0]["error"]
+        self.active_action_id = None
         if request_id is not None:
+            self.last_action_id = request_id
             self.replies[request_id] = (status, reply)
             if len(self.replies) > CACHE_SIZE:
                 self.replies.popitem(last=False)
@@ -143,11 +374,38 @@ class Automation:
 
     def dispatch(self, name, params):
         if name == "tree.snapshot":
-            return self.capture_tree(params.get("limit", TREE_LIMIT))
+            return self.capture_tree(
+                limit=params.get("limit", TREE_LIMIT),
+                window_id=params.get("window_id"),
+                scope=params.get("scope"),
+                include_hidden=params.get("include_hidden", True),
+            )
         if name == "element.click":
             return self.click_element(params)
+        if name == "element.toggle":
+            return self.toggle_element(params)
+        if name == "element.adjust":
+            return self.adjust_element(params)
+        if name == "element.set_value":
+            return self.set_element_value(params)
+        if name == "element.focus":
+            return self.focus_element(params)
+        if name == "element.perform_action":
+            return self.perform_element_action(params)
+        if name == "element.scroll":
+            return self.scroll_element(params)
+        if name == "element.scroll_into_view":
+            return self.scroll_into_view(params)
+        if name in ("element.scroll_to_start", "element.scroll_to_end"):
+            return self.scroll_to_boundary(name, params)
+        if name == "element.drag":
+            return self.drag_element(params)
         if name.startswith("element."):
             return self.find_element(name, params)
+        if name.startswith("alert."):
+            return self.handle_alert(name, params)
+        if name == "screenshot.capture":
+            return self.capture_stable_screenshot(params)
         if name.startswith("visual."):
             return self.visual(name, params)
         if name == "recording.start":
@@ -166,86 +424,863 @@ class Automation:
             return self.diagnostics.execute(name, params)
         if name.startswith("files."):
             return self.exchange.execute(name, params)
+        if name in ("text.insert", "text.replace", "text.clear") and ("selector" in params or "id" in params):
+            return self._scoped_text(name, params)
         if name.startswith("pointer."):
             self.check_coordinates(params)
-        if name != "clipboard.get" and name != "windows.list":
+        if name not in ("clipboard.get", "windows.list", "ui.windows", "ui.active_window",
+                        "ui.active_application", "device.info", "keyboard.visible", "app.status", "app.metrics"):
             self.snapshot = None
-        return self.driver.execute(name, params)
+        result = self.driver.execute(name, params)
+        if name in ("device.rotate", "device.orientation", "device.configure"):
+            self._sync_screen_size(result)
+        return result
+
+    def _sync_screen_size(self, result=None):
+        if isinstance(result, dict):
+            vp = result.get("viewport")
+            if isinstance(vp, list) and len(vp) == 2 and all(isinstance(v, int) and v > 0 for v in vp):
+                self.session.size = (vp[0], vp[1])
+                return
+        try:
+            self.session.capture()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
 
     def check_coordinates(self, params):
         width, height = self.session.size
         for x, y in (("x", "y"), ("end_x", "end_y")):
             if x in params and not (0 <= params[x] < width and 0 <= params[y] < height):
-                raise CommandError("invalid_arguments", "Coordinates must lie within the latest screen size.")
+                raise CommandError("invalid_arguments", "Coordinates must lie within the latest screen size.",
+                                   details={"field": f"params.{x}", "screen": [width, height],
+                                            "point": [params[x], params[y]]})
+        if "points" in params:
+            for idx, pt in enumerate(params["points"]):
+                if not (0 <= pt["x"] < width and 0 <= pt["y"] < height):
+                    raise CommandError("invalid_arguments", "Gesture point must lie within the latest screen size.",
+                                       details={"field": f"params.points[{idx}]", "screen": [width, height]})
 
-    def capture_tree(self, limit=TREE_LIMIT):
-        data = self.driver.execute("tree.snapshot", {})
+    def capture_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True):
+        driver_params = {}
+        if window_id is not None:
+            driver_params["window_id"] = window_id
+        if scope is not None:
+            driver_params["scope"] = scope
+        if include_hidden is not True:
+            driver_params["include_hidden"] = include_hidden
+        data = self.driver.execute("tree.snapshot", driver_params)
         if isinstance(data, list):
             data = {"nodes": data}
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
             raise RuntimeError("Invalid observation")
         nodes = data["nodes"][:limit]
-        snapshot = {"snapshot_id": secrets.token_hex(12), "nodes": nodes,
-                    "truncated": bool(data.get("truncated")) or len(data["nodes"]) > limit}
+        snapshot = {
+            "snapshot_id": secrets.token_hex(12),
+            "nodes": nodes,
+            "truncated": bool(data.get("truncated")) or len(data["nodes"]) > limit,
+        }
+        if "windows" in data:
+            snapshot["windows"] = data["windows"]
+        if "focused_element_id" in data:
+            snapshot["focused_element_id"] = data["focused_element_id"]
         self.snapshot = snapshot
         return snapshot
 
     @staticmethod
-    def matches(node, selector):
-        for key, value in selector.items():
-            if key == "text_contains":
-                if not any(value in str(node.get(field, "")) for field in ("text", "name")):
-                    return False
-            elif key == "properties":
-                properties = node.get("properties", {})
-                if any(properties.get(flag, node.get(flag)) != expected for flag, expected in value.items()):
-                    return False
-            elif node.get(key) != value:
-                return False
-        return True
+    def matches(node, selector, nodes_by_id=None, children_by_id=None):
+        return match_node(node, selector, nodes_by_id, children_by_id)
 
-    def find_element(self, name, params):
-        def observe():
-            snapshot = self.capture_tree()
-            matches = [node for node in snapshot["nodes"] if self.matches(node, params["selector"])]
-            state = params.get("state", "present")
-            if state == "absent" and not matches and snapshot["truncated"]:
-                raise CommandError("observation_incomplete", "The tree was truncated and cannot prove absence.", 422)
-            return {"matched": len(matches), "snapshot_id": snapshot["snapshot_id"], "nodes": matches,
-                    "satisfied": bool(matches) == (state == "present")}
+    def _select_matches(self, snapshot, selector):
+        nodes = snapshot["nodes"]
+        by_id, children_by_id = build_index(nodes)
+        matched = [node for node in nodes if match_node(node, selector, by_id, children_by_id)]
+        return matched, by_id, children_by_id
 
-        if name == "element.wait":
-            return self.wait_for(observe, params.get("timeout_ms", 4000))
-        observation = observe()
-        if name == "element.assert" and not observation["satisfied"]:
-            raise CommandError("assertion_failed", "The element condition was not satisfied.", 422)
-        return observation
+    def _resolve_target_node(self, params, *, require_actionable=True):
+        if "id" in params and "snapshot_id" in params:
+            snapshot = self.snapshot
+            if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
+                raise CommandError("stale_snapshot", "Refresh the element snapshot before targeting it.", 409,
+                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            previous = [node for node in snapshot["nodes"] if node.get("id") == params["id"]]
+            if len(previous) != 1:
+                raise CommandError("element_not_found", "The element ID is not unique in this snapshot.", 404,
+                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            current = self.capture_tree()
+            nodes = [node for node in current["nodes"] if node.get("id") == params["id"]]
+            stable_fields = ("role", "name", "text", "resource_id", "bounds")
+            if len(nodes) != 1 or any(nodes[0].get(key) != previous[0].get(key) for key in stable_fields):
+                raise CommandError("stale_snapshot", "The target changed after inspection.", 409,
+                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            node = nodes[0]
+        else:
+            selector = params["selector"]
+            current = self.capture_tree()
+            matched, _, _ = self._select_matches(current, selector)
+            if not matched:
+                raise CommandError("element_not_found", "No element matched the selector.", 404,
+                                   details={"selector": selector, "snapshot_id": current["snapshot_id"],
+                                            "reason": "not_found"})
+            index = params.get("index", selector.get("index"))
+            if index is not None:
+                if index >= len(matched):
+                    raise CommandError("element_not_found", "Selector index is out of range.", 404,
+                                       details={"selector": selector, "matched": len(matched), "index": index})
+                node = matched[index]
+            elif len(matched) > 1:
+                actionable = [n for n in matched if is_actionable(n, self.session.size)]
+                if len(actionable) == 1:
+                    node = actionable[0]
+                elif require_actionable and not actionable:
+                    # All matching nodes are non-actionable (e.g. behind a modal, hidden, or disabled).
+                    node = matched[0]
+                else:
+                    raise CommandError(
+                        "ambiguous_selector",
+                        f"Selector matched {len(matched)} elements; narrow the selector or specify index.",
+                        409,
+                        details={"selector": selector, "matched": len(matched),
+                                 "snapshot_id": current["snapshot_id"],
+                                 "candidates": [{"id": n["id"], "role": n.get("role"), "label": n.get("label")}
+                                                for n in matched[:8]]},
+                    )
+            else:
+                node = matched[0]
 
-    def click_element(self, params):
-        snapshot = self.snapshot
-        if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
-            raise CommandError("stale_snapshot", "Refresh the element snapshot before targeting it.", 409)
-        previous = [node for node in snapshot["nodes"] if node.get("id") == params["id"]]
-        if len(previous) != 1:
-            raise CommandError("element_not_found", "The element ID is not unique in this snapshot.", 404)
-        current = self.capture_tree()
-        nodes = [node for node in current["nodes"] if node.get("id") == params["id"]]
-        stable_fields = ("role", "name", "text", "resource_id", "bounds")
-        if len(nodes) != 1 or any(nodes[0].get(key) != previous[0].get(key) for key in stable_fields):
-            raise CommandError("stale_snapshot", "The target changed after inspection.", 409)
-        node = nodes[0]
+        if require_actionable:
+            state = classify_node_state(node, self.session.size)
+            if state == "hidden":
+                raise CommandError("element_not_visible", "The target element is hidden.", 422,
+                                   details={"element_id": node["id"], "reason": "hidden",
+                                            "snapshot_id": current["snapshot_id"]})
+            if state != "actionable":
+                raise CommandError("element_not_actionable",
+                                   f"The element is not actionable ({state}).", 422,
+                                   details={"element_id": node["id"], "reason": state,
+                                            "enabled": node.get("enabled"), "visible": node.get("visible"),
+                                            "occluded": node.get("occluded", False),
+                                            "snapshot_id": current["snapshot_id"]})
+        return node, current
+
+    def _clipped_center(self, node):
         bounds = node.get("bounds")
-        if not bounds or node.get("visible") is False or node.get("enabled") is False:
-            raise CommandError("element_not_actionable", "The element has no usable visible bounds.", 422)
         width, height = self.session.size
         left, top = max(0, bounds["x"]), max(0, bounds["y"])
         right, bottom = min(width, bounds["x"] + bounds["width"]), min(height, bounds["y"] + bounds["height"])
         if left >= right or top >= bottom:
-            raise CommandError("element_not_actionable", "The element is outside the visible screen.", 422)
-        x, y = (left + right) // 2, (top + bottom) // 2
+            raise CommandError("element_not_actionable", "The element is outside the visible screen.", 422,
+                               details={"element_id": node["id"], "reason": "offscreen"})
+        return (left + right) // 2, (top + bottom) // 2, (left, top, right, bottom)
+
+    def _state_satisfied(self, matches, state, expected, by_id, children_by_id):
+        if state == "absent":
+            return not matches, {}
+        if not matches:
+            return False, {"reason": "not_found"}
+        last_mismatches = {}
+        for node in matches:
+            props = node.get("properties", {})
+            ok = True
+            if state == "visible":
+                ok = node.get("visible") is True
+            elif state == "hidden":
+                ok = node.get("visible") is False
+            elif state == "enabled":
+                ok = node.get("enabled") is True
+            elif state == "disabled":
+                ok = node.get("enabled") is False
+            elif state == "actionable":
+                ok = is_actionable(node, self.session.size)
+            elif state == "focused":
+                ok = props.get("focused") is True
+            elif state == "checked":
+                ok = props.get("checked") is True
+            elif state == "unchecked":
+                ok = props.get("checked") is False
+            elif state == "selected":
+                ok = props.get("selected") is True
+            elif state == "unselected":
+                ok = props.get("selected") is False
+            if not ok:
+                last_mismatches = {"state": {"expected": state, "observed": classify_node_state(node, self.session.size)}}
+                continue
+            if expected:
+                exp_ok, mismatches = evaluate_node_expectation(
+                    node, expected, by_id, children_by_id, self.session.size
+                )
+                if not exp_ok:
+                    last_mismatches = mismatches
+                    continue
+            return True, {}
+        return False, last_mismatches
+
+    def find_element(self, name, params):
+        has_ref = "id" in params and "snapshot_id" in params
+        selector = params.get("selector")
+        state = params.get("state", "present")
+        expected = params.get("expected")
+
+        def observe():
+            if has_ref:
+                snapshot = self.snapshot
+                if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
+                    raise CommandError("stale_snapshot", "Refresh the element snapshot before asserting on it.", 409,
+                                       details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+                fresh = self.capture_tree()
+                by_id, children_by_id = build_index(fresh["nodes"])
+                node = by_id.get(params["id"])
+                matches = [node] if node else []
+                snapshot_out = fresh
+            else:
+                snapshot_out = self.capture_tree(
+                    window_id=params.get("window_id"),
+                    scope=params.get("scope"),
+                    include_hidden=params.get("include_hidden", True),
+                )
+                matches, by_id, children_by_id = self._select_matches(snapshot_out, selector)
+
+            if state == "absent" and not matches and snapshot_out["truncated"]:
+                raise CommandError("observation_incomplete", "The tree was truncated and cannot prove absence.", 422,
+                                   details={"selector": selector, "snapshot_id": snapshot_out["snapshot_id"]})
+            satisfied, mismatches = self._state_satisfied(matches, state, expected, by_id, children_by_id)
+            return {
+                "matched": len(matches),
+                "snapshot_id": snapshot_out["snapshot_id"],
+                "nodes": matches,
+                "satisfied": satisfied,
+                "mismatches": mismatches,
+            }
+
+        if name == "element.wait":
+            timeout_ms = params.get("timeout_ms", 4000)
+            interval = params.get("interval_ms", 200) / 1000.0
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            started = time.monotonic()
+            last_obs = None
+            while True:
+                self.check_live()
+                obs = observe()
+                last_obs = obs
+                self.check_live()
+                if obs["satisfied"]:
+                    obs.pop("mismatches", None)
+                    return obs
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    elapsed = round((time.monotonic() - started) * 1000, 1)
+                    if state != "absent" and last_obs["matched"] == 0:
+                        raise CommandError(
+                            "element_not_found",
+                            "No matching element appeared before timeout.",
+                            404,
+                            details={"selector": selector, "state": state,
+                                     "snapshot_id": last_obs["snapshot_id"], "elapsed_ms": elapsed},
+                        )
+                    raise CommandError(
+                        "condition_timeout",
+                        "The element condition was not satisfied before timeout.",
+                        408,
+                        details={"selector": selector, "state": state, "expected": expected,
+                                 "snapshot_id": last_obs["snapshot_id"], "matched": last_obs["matched"],
+                                 "mismatches": last_obs.get("mismatches"), "elapsed_ms": elapsed},
+                    )
+                time.sleep(min(remaining, interval))
+
+        observation = observe()
+        mismatches = observation.pop("mismatches", {})
+        if name == "element.assert" and not observation["satisfied"]:
+            raise CommandError(
+                "assertion_failed",
+                "The element condition was not satisfied.",
+                422,
+                details={"selector": selector, "state": state, "expected": expected,
+                         "snapshot_id": observation["snapshot_id"], "matched": observation["matched"],
+                         "mismatches": mismatches},
+            )
+        return observation
+
+    def click_element(self, params):
+        node, current = self._resolve_target_node(params, require_actionable=True)
+        x, y, _ = self._clipped_center(node)
         self.check_live()
-        result = self.dispatch("pointer.click", {"x": x, "y": y})
+        click_params = {"x": x, "y": y}
+        for key in ("button", "count", "hold_ms", "interval_ms"):
+            if key in params:
+                click_params[key] = params[key]
+        result = self.dispatch("pointer.click", click_params)
         self.trace.click(node, current["nodes"], x, y)
+        return result
+
+    def toggle_element(self, params):
+        node, current = self._resolve_target_node(params, require_actionable=True)
+        props = node.get("properties", {})
+        before = props.get("checked")
+        if before is None:
+            before = props.get("selected")
+        want = params.get("target_state")
+        if want is not None and before is want:
+            return {"toggled": False, "before": before, "after": before, "node": node,
+                    "snapshot_id": current["snapshot_id"]}
+        x, y, _ = self._clipped_center(node)
+        self.check_live()
+        self.dispatch("pointer.click", {"x": x, "y": y})
+        time.sleep(0.15)
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        if after_node is None and "selector" in params:
+            # Re-find by non-state part of selector
+            base_sel = {k: v for k, v in params["selector"].items() if k != "properties"}
+            if base_sel:
+                matched, _, _ = self._select_matches(after_tree, base_sel)
+                if len(matched) == 1:
+                    after_node = matched[0]
+        after = None
+        if after_node:
+            ap = after_node.get("properties", {})
+            after = ap.get("checked") if ap.get("checked") is not None else ap.get("selected")
+        return {
+            "toggled": True,
+            "before": before,
+            "after": after,
+            "changed": (before is not None and after is not None and before != after) or None,
+            "node": after_node,
+            "snapshot_id": after_tree["snapshot_id"],
+        }
+
+    def adjust_element(self, params):
+        node, current = self._resolve_target_node(params, require_actionable=True)
+        before_val = node.get("numeric_value")
+        if before_val is None:
+            before_val = parse_numeric_value(node.get("value") or node.get("text"))
+
+        if "percent" in params:
+            target_pct = float(params["percent"])
+        elif "value" in params:
+            v = float(params["value"])
+            target_pct = v * 100.0 if 0.0 <= v <= 1.0 else max(0.0, min(100.0, v))
+        else:
+            step = 10.0 * params.get("steps", 1)
+            cur_pct = (before_val * 100.0 if before_val is not None and 0.0 <= before_val <= 1.0
+                       else (before_val if before_val is not None else 50.0))
+            target_pct = max(0.0, min(100.0, cur_pct + (step if params["direction"] == "increment" else -step)))
+
+        method = "drag"
+        if hasattr(self.driver, "adjust_slider"):
+            native = self.driver.adjust_slider(node, target_pct)
+            if native:
+                method = native.get("method", "native")
+
+        if method == "drag":
+            _, _, (left, top, right, bottom) = self._clipped_center(node)
+            width = right - left
+            cy = (top + bottom) // 2
+            inset = max(4, min(16, width // 14))
+            usable = max(1, width - 2 * inset)
+            cur_ratio = (before_val if before_val is not None and 0.0 <= before_val <= 1.0 else 0.5)
+            start_x = int(round(left + inset + usable * cur_ratio))
+            end_x = int(round(left + inset + usable * (target_pct / 100.0)))
+            if abs(end_x - start_x) < 2:
+                start_x = left + width // 2
+            self.check_live()
+            self.dispatch("pointer.drag", {
+                "x": start_x, "y": cy, "end_x": end_x, "end_y": cy,
+                "duration_ms": 600, "steps": 60, "hold_ms": 60,
+            })
+
+        time.sleep(0.15)
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        after_val = None
+        if after_node:
+            after_val = after_node.get("numeric_value")
+            if after_val is None:
+                after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
+        return {
+            "method": method,
+            "target_percent": round(target_pct, 2),
+            "before_value": before_val,
+            "after_value": after_val,
+            "node": after_node,
+            "snapshot_id": after_tree["snapshot_id"],
+        }
+
+    def focus_element(self, params):
+        node, _ = self._resolve_target_node(params, require_actionable=True)
+        x, y, _ = self._clipped_center(node)
+        self.check_live()
+        self.dispatch("pointer.click", {"x": x, "y": y})
+        time.sleep(0.1)
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        focused = after_node.get("properties", {}).get("focused") if after_node else None
+        return {"focused": focused, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+
+    def set_element_value(self, params):
+        node, _ = self._resolve_target_node(params, require_actionable=True)
+        if node.get("role") == "slider" or node.get("properties", {}).get("adjustable"):
+            num = parse_numeric_value(params["value"])
+            if num is None:
+                raise CommandError("invalid_arguments", "Slider value must be numeric or percentage.")
+            return self.adjust_element({**{k: params[k] for k in ("id", "snapshot_id", "selector", "index") if k in params},
+                                        "value": num})
+        x, y, _ = self._clipped_center(node)
+        self.dispatch("pointer.click", {"x": x, "y": y})
+        time.sleep(0.1)
+        replace = params.get("replace", True)
+        text = str(params["value"])
+        self.dispatch("text.insert", {"text": text, "replace": replace})
+        if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():
+            try:
+                self.driver.execute("clipboard.set", {"text": ""})
+            except (OSError, RuntimeError):
+                pass
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        return {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+
+    def _scoped_text(self, name, params):
+        node, _ = self._resolve_target_node(params, require_actionable=True)
+        x, y, _ = self._clipped_center(node)
+        self.dispatch("pointer.click", {"x": x, "y": y})
+        if params.get("verify_focus"):
+            time.sleep(0.1)
+            tree = self.capture_tree()
+            refreshed = next((n for n in tree["nodes"] if n.get("id") == node["id"]), None)
+            if refreshed and refreshed.get("properties", {}).get("focused") is False:
+                raise CommandError("element_not_actionable", "Target element did not accept focus.", 422,
+                                   details={"element_id": node["id"], "reason": "not_focused"})
+        clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "index", "verify_focus")}
+        res = self.driver.execute(name, clean)
+        if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():
+            try:
+                self.driver.execute("clipboard.set", {"text": ""})
+            except (OSError, RuntimeError):
+                pass
+        return res
+
+    def perform_element_action(self, params):
+        action = params["action"]
+        args = params.get("args", {})
+        target = {k: params[k] for k in ("id", "snapshot_id", "selector", "index") if k in params}
+        if action == "click":
+            return self.click_element(target)
+        if action == "long_click":
+            return self.click_element({**target, "hold_ms": args.get("duration_ms", 800)})
+        if action == "toggle":
+            return self.toggle_element({**target, **({"target_state": args["target_state"]} if "target_state" in args else {})})
+        if action == "focus":
+            return self.focus_element(target)
+        if action in ("increment", "decrement"):
+            return self.adjust_element({**target, "direction": action, "steps": args.get("steps", 1)})
+        if action == "set_value":
+            return self.set_element_value({**target, "value": str(args.get("value", ""))})
+        if action == "clear":
+            return self._scoped_text("text.clear", target)
+        if action in ("scroll_forward", "scroll_backward"):
+            direction = "down" if action == "scroll_forward" else "up"
+            return self.scroll_element({**target, "direction": direction})
+        if action == "dismiss":
+            return self.handle_alert("alert.dismiss", {})
+        raise CommandError("unsupported_capability", f"Semantic action '{action}' is not supported.", 422,
+                           details={"action": action})
+
+    def _scroll_inside_bounds(self, bounds, direction, distance=0.65, duration_ms=400):
+        width, height = self.session.size
+        left = max(0, bounds["x"])
+        top = max(0, bounds["y"])
+        right = min(width - 1, bounds["x"] + bounds["width"] - 1)
+        bottom = min(height - 1, bounds["y"] + bounds["height"] - 1)
+        bw, bh = max(1, right - left), max(1, bottom - top)
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        pad_x = max(8, int(bw * 0.15))
+        pad_y = max(8, int(bh * 0.15))
+        span_x = max(10, int((bw - 2 * pad_x) * distance))
+        span_y = max(10, int((bh - 2 * pad_y) * distance))
+        if direction == "down":
+            start_x, start_y = cx, min(bottom - pad_y, cy + span_y // 2)
+            end_x, end_y = cx, max(top + pad_y, cy - span_y // 2)
+        elif direction == "up":
+            start_x, start_y = cx, max(top + pad_y, cy - span_y // 2)
+            end_x, end_y = cx, min(bottom - pad_y, cy + span_y // 2)
+        elif direction == "right":
+            start_x, start_y = min(right - pad_x, cx + span_x // 2), cy
+            end_x, end_y = max(left + pad_x, cx - span_x // 2), cy
+        else:  # left
+            start_x, start_y = max(left + pad_x, cx - span_x // 2), cy
+            end_x, end_y = min(right - pad_x, cx + span_x // 2), cy
+        self.check_live()
+        self.dispatch("pointer.drag", {
+            "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y,
+            "duration_ms": duration_ms, "steps": 30,
+        })
+        return {"start": [start_x, start_y], "end": [end_x, end_y]}
+
+    def scroll_element(self, params):
+        if "id" in params or "selector" in params:
+            node, current = self._resolve_target_node(params, require_actionable=False)
+            bounds = node.get("bounds")
+            if not bounds:
+                raise CommandError("element_not_actionable", "Scroll container has no visible bounds.", 422)
+        else:
+            w, h = self.session.size
+            bounds = {"x": 0, "y": 0, "width": w, "height": h}
+            node = None
+        move = self._scroll_inside_bounds(
+            bounds, params["direction"],
+            distance=params.get("distance", 0.65),
+            duration_ms=params.get("duration_ms", 400),
+        )
+        return {"direction": params["direction"], "container_id": node["id"] if node else None, **move}
+
+    def _pick_scroll_container(self, snapshot, container_selector=None, target_node=None):
+        nodes = snapshot["nodes"]
+        by_id, children_by_id = build_index(nodes)
+        if container_selector:
+            matched = [n for n in nodes if match_node(n, container_selector, by_id, children_by_id) and n.get("bounds")]
+            if matched:
+                return matched[0]
+        if target_node:
+            cur = target_node.get("parent_id")
+            seen = set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                anc = by_id.get(cur)
+                if not anc:
+                    break
+                if (anc.get("properties", {}).get("scrollable") or anc.get("role") in ("scrollarea", "list")) and anc.get("bounds"):
+                    return anc
+                cur = anc.get("parent_id")
+        # Prefer the largest visible scrollable container (outermost screen scroller, not an inner calendar/card).
+        scrollables = [
+            n for n in nodes
+            if (n.get("properties", {}).get("scrollable") or n.get("role") in ("scrollarea", "list"))
+            and n.get("visible") and n.get("bounds") and not n.get("occluded")
+        ]
+        if scrollables:
+            return max(scrollables, key=lambda n: n["bounds"]["width"] * n["bounds"]["height"])
+        # If a modal sheet/dialog is active, scroll within it rather than full screen.
+        modals = [n for n in nodes if n.get("role") in ("sheet", "dialog", "popover") and n.get("bounds")]
+        if modals:
+            return max(modals, key=lambda n: n["bounds"]["width"] * n["bounds"]["height"])
+        return None
+
+    @staticmethod
+    def _tree_signature(snapshot):
+        return hashlib.sha1(json.dumps(
+            [(n.get("role"), n.get("label") or n.get("text") or n.get("name"), n.get("bounds"))
+             for n in snapshot["nodes"] if n.get("visible")],
+            ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+
+    def scroll_into_view(self, params):
+        selector = params["selector"]
+        container_selector = params.get("container_selector")
+        direction = params.get("direction", "auto")
+        max_scrolls = params.get("max_scrolls", 12)
+        step_distance = params.get("step_distance", 0.65)
+        width, height = self.session.size
+        scrolls = 0
+        reversed_once = False
+        cur_dir = "down" if direction == "auto" else direction
+
+        while True:
+            self.check_live()
+            snapshot = self.capture_tree(include_hidden=True)
+            matched, _, _ = self._select_matches(snapshot, selector)
+            actionable = [n for n in matched if is_actionable(n, self.session.size)]
+            if actionable:
+                return {
+                    "found": True,
+                    "scrolls": scrolls,
+                    "node": actionable[0],
+                    "nodes": actionable,
+                    "snapshot_id": snapshot["snapshot_id"],
+                }
+            if scrolls >= max_scrolls:
+                raise CommandError(
+                    "element_not_found",
+                    "Target element could not be scrolled into view within budget.",
+                    404,
+                    details={"selector": selector, "scrolls": scrolls, "snapshot_id": snapshot["snapshot_id"],
+                             "matched_hidden": len(matched)},
+                )
+            # If the node exists offscreen with raw_bounds, infer exact direction!
+            target_hint = matched[0] if matched else None
+            if target_hint and target_hint.get("raw_bounds") and direction == "auto":
+                rb = target_hint["raw_bounds"]
+                if rb["y"] + rb["height"] <= 0:
+                    cur_dir = "up"
+                elif rb["y"] >= height:
+                    cur_dir = "down"
+                elif rb["x"] + rb["width"] <= 0:
+                    cur_dir = "left"
+                elif rb["x"] >= width:
+                    cur_dir = "right"
+
+            container = self._pick_scroll_container(snapshot, container_selector, target_hint)
+            bounds = container["bounds"] if container else {"x": 0, "y": 0, "width": width, "height": height}
+            sig_before = self._tree_signature(snapshot)
+            self._scroll_inside_bounds(bounds, cur_dir, distance=step_distance, duration_ms=350)
+            scrolls += 1
+            time.sleep(0.15)
+            after_snap = self.capture_tree(include_hidden=True)
+            sig_after = self._tree_signature(after_snap)
+            if sig_after == sig_before:
+                if direction == "auto" and not reversed_once:
+                    cur_dir = {"down": "up", "up": "down", "right": "left", "left": "right"}[cur_dir]
+                    reversed_once = True
+                else:
+                    matched_after, _, _ = self._select_matches(after_snap, selector)
+                    actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
+                    if actionable_after:
+                        return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
+                                "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
+                    raise CommandError(
+                        "element_not_found",
+                        "Reached scroll boundary without locating target element.",
+                        404,
+                        details={"selector": selector, "scrolls": scrolls, "reached_boundary": True,
+                                 "snapshot_id": after_snap["snapshot_id"]},
+                    )
+
+    def scroll_to_boundary(self, name, params):
+        axis = params.get("direction", "vertical")
+        scroll_dir = ("up" if name == "element.scroll_to_start" else "down") if axis == "vertical" else (
+            "left" if name == "element.scroll_to_start" else "right"
+        )
+        max_scrolls = params.get("max_scrolls", 15)
+        width, height = self.session.size
+        if "id" in params or "selector" in params:
+            node, _ = self._resolve_target_node(params, require_actionable=False)
+            bounds = node.get("bounds") or {"x": 0, "y": 0, "width": width, "height": height}
+        else:
+            snap = self.capture_tree()
+            container = self._pick_scroll_container(snap)
+            bounds = container["bounds"] if container else {"x": 0, "y": 0, "width": width, "height": height}
+        scrolls = 0
+        reached = False
+        for _ in range(max_scrolls):
+            before_sig = self._tree_signature(self.capture_tree())
+            self._scroll_inside_bounds(bounds, scroll_dir, distance=0.75, duration_ms=300)
+            scrolls += 1
+            time.sleep(0.12)
+            after_sig = self._tree_signature(self.capture_tree())
+            if after_sig == before_sig:
+                reached = True
+                break
+        return {"direction": scroll_dir, "scrolls": scrolls, "reached_boundary": reached}
+
+    def drag_element(self, params):
+        node, _ = self._resolve_target_node(params, require_actionable=True)
+        sx, sy, _ = self._clipped_center(node)
+        width, height = self.session.size
+        if "target_selector" in params or "target_id" in params:
+            t_params = ({"selector": params["target_selector"]} if "target_selector" in params
+                        else {"id": params["target_id"], "snapshot_id": self.snapshot["snapshot_id"]})
+            target_node, _ = self._resolve_target_node(t_params, require_actionable=True)
+            ex, ey, _ = self._clipped_center(target_node)
+        elif "end_x" in params:
+            ex, ey = params["end_x"], params["end_y"]
+        else:
+            ex = max(0, min(width - 1, sx + params.get("dx", 0)))
+            ey = max(0, min(height - 1, sy + params.get("dy", 0)))
+        drag_params = {
+            "x": sx, "y": sy, "end_x": ex, "end_y": ey,
+            "duration_ms": params.get("duration_ms", 500),
+            "steps": params.get("steps", 40),
+        }
+        if "hold_ms" in params:
+            drag_params["hold_ms"] = params["hold_ms"]
+        return self.dispatch("pointer.drag", drag_params)
+
+    def _inspect_alert(self):
+        snapshot = self.capture_tree()
+        nodes = snapshot["nodes"]
+        windows = snapshot.get("windows", [])
+        modal_node = next((n for n in reversed(nodes)
+                           if n.get("role") in ("alert", "popover", "sheet", "dialog")
+                           or n.get("properties", {}).get("modal") is True), None)
+        modal_win = next((w for w in reversed(windows) if w.get("modal")), None)
+        if not modal_node and not modal_win:
+            return {"present": False, "snapshot_id": snapshot["snapshot_id"]}
+
+        by_id, children_by_id = build_index(nodes)
+        if modal_node:
+            # Collect descendants of modal_node
+            scope_nodes = []
+            queue = [modal_node]
+            seen = set()
+            while queue:
+                cur = queue.pop(0)
+                if cur["id"] in seen:
+                    continue
+                seen.add(cur["id"])
+                scope_nodes.append(cur)
+                queue.extend(children_by_id.get(cur["id"], ()))
+        else:
+            scope_nodes = [n for n in nodes if not n.get("occluded")]
+
+        buttons = [
+            {"id": n["id"], "label": unified_label(n.get("label"), n.get("name"), n.get("text")),
+             "enabled": n.get("enabled", True), "bounds": n.get("bounds")}
+            for n in scope_nodes
+            if (n.get("role") in ("button", "menuitem") or n.get("properties", {}).get("clickable"))
+            and n.get("visible") and unified_label(n.get("label"), n.get("name"), n.get("text"))
+        ]
+        texts = [
+            unified_label(n.get("label"), n.get("name"), n.get("text"))
+            for n in scope_nodes
+            if n.get("role") in ("text", "heading") and n.get("visible")
+            and unified_label(n.get("label"), n.get("name"), n.get("text"))
+        ]
+        kind = (modal_node.get("role") if modal_node else None) or (modal_win.get("type") if modal_win else "alert")
+        has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close") for b in buttons)
+        bounds = (modal_node.get("bounds") if modal_node else None) or (modal_win.get("bounds") if modal_win else None)
+        outside = None
+        w, h = self.session.size
+        if bounds and w > 0 and h > 0:
+            if bounds["y"] > 40:
+                outside = {"x": max(10, w // 2), "y": max(10, bounds["y"] // 2)}
+            elif bounds["x"] > 40:
+                outside = {"x": max(10, bounds["x"] // 2), "y": max(10, h // 2)}
+            elif bounds["x"] + bounds["width"] < w - 40:
+                outside = {"x": min(w - 10, bounds["x"] + bounds["width"] + 20), "y": max(10, h // 2)}
+        return {
+            "present": True,
+            "type": kind,
+            "title": texts[0] if texts else (modal_win.get("title") if modal_win else ""),
+            "message": " ".join(texts[1:]) if len(texts) > 1 else "",
+            "buttons": buttons,
+            "has_cancel": has_cancel,
+            "modal_cancel": "present" if has_cancel else "absent",
+            "dismissible_by_outside_tap": kind in ("popover", "sheet") and outside is not None,
+            "outside_tap_point": outside,
+            "bounds": bounds,
+            "window_id": (modal_node.get("window_id") if modal_node else None) or (modal_win.get("id") if modal_win else None),
+            "owner_app": (modal_node.get("owner_app") if modal_node else "") or (modal_win.get("owner_app") if modal_win else ""),
+            "snapshot_id": snapshot["snapshot_id"],
+        }
+
+    def handle_alert(self, name, params):
+        info = self._inspect_alert()
+        if name == "alert.present":
+            return info
+        if not info["present"]:
+            raise CommandError("element_not_found", "No active alert, popover, or modal sheet was found.", 404,
+                               details={"snapshot_id": info["snapshot_id"]})
+        buttons = info.get("buttons", [])
+        chosen = None
+        explicit = params.get("label")
+        if explicit:
+            chosen = next((b for b in buttons if b["label"] == explicit or explicit.lower() in b["label"].lower()), None)
+        elif name == "alert.accept":
+            for cand in _ACCEPT_LABELS:
+                chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
+                if chosen:
+                    break
+        elif name == "alert.deny":
+            for cand in _DENY_LABELS:
+                chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
+                if chosen:
+                    break
+        elif name == "alert.dismiss":
+            for cand in ("Cancel", "Dismiss", "Close", "Done"):
+                chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
+                if chosen:
+                    break
+            if chosen is None and info.get("outside_tap_point"):
+                pt = info["outside_tap_point"]
+                self.dispatch("pointer.click", {"x": pt["x"], "y": pt["y"]})
+                time.sleep(0.25)
+                after = self._inspect_alert()
+                return {"dismissed": not after["present"], "method": "outside_tap", "point": pt}
+
+        if chosen and chosen.get("bounds"):
+            b = chosen["bounds"]
+            self.dispatch("pointer.click", {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2})
+            time.sleep(0.25)
+            after = self._inspect_alert()
+            return {"handled": True, "dismissed": not after["present"], "button": chosen["label"]}
+        raise CommandError("element_not_found", "Could not find a matching actionable alert button.", 404,
+                           details={"buttons": [b["label"] for b in buttons], "has_cancel": info["has_cancel"]})
+
+    def capture_stable_screenshot(self, params):
+        wait_stable_ms = params.get("wait_stable_ms", 0)
+        timeout_ms = params.get("timeout_ms", 4000)
+        threshold = params.get("threshold", 2)
+        region = params.get("region")
+        bind_snapshot = params.get("bind_snapshot", True)
+        include_base64 = params.get("include_base64", False)
+
+        started = time.monotonic()
+        deadline = started + max(0.1, timeout_ms / 1000.0)
+        png = self.session.capture()
+        frames = 1
+        stable = wait_stable_ms == 0
+        timed_out = False
+
+        if wait_stable_ms > 0:
+            from PIL import Image
+
+            def sample_bytes(raw_png):
+                with Image.open(io.BytesIO(raw_png)) as img:
+                    rgb = img.convert("RGB")
+                    if region:
+                        x, y = region["x"], region["y"]
+                        rgb = rgb.crop((x, y, x + region["width"], y + region["height"]))
+                    return rgb.resize((96, 96)).tobytes()
+
+            prev = sample_bytes(png)
+            stable_since = None
+            while time.monotonic() < deadline:
+                time.sleep(0.12)
+                self.check_live()
+                png = self.session.capture()
+                frames += 1
+                cur = sample_bytes(png)
+                diff = sum(abs(a - b) for a, b in zip(prev, cur)) / len(prev)
+                prev = cur
+                if diff <= threshold:
+                    stable_since = stable_since if stable_since is not None else time.monotonic()
+                    if (time.monotonic() - stable_since) * 1000 >= wait_stable_ms:
+                        stable = True
+                        break
+                else:
+                    stable_since = None
+            if not stable:
+                timed_out = True
+
+        snapshot_id = None
+        obs_interval_ms = 0.0
+        correlation = "uncorrelated"
+        if bind_snapshot and "tree.snapshot" in self.capabilities():
+            t0 = time.monotonic()
+            snap = self.capture_tree()
+            obs_interval_ms = round((time.monotonic() - t0) * 1000, 2)
+            snapshot_id = snap["snapshot_id"]
+            correlation = "post_capture_bounded"
+
+        meta = {
+            "timestamp_utc": _utc_now(),
+            "bytes": len(png),
+            "sha256": hashlib.sha256(png).hexdigest(),
+            "viewport": list(self.session.size),
+            "stable": stable,
+            "timed_out": timed_out,
+            "frames_sampled": frames,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+            "snapshot_id": snapshot_id,
+            "action_id": self.last_action_id,
+            "observation_interval_ms": obs_interval_ms,
+            "correlation": correlation,
+            "target": self.session.target,
+            "harness_revision": HARNESS_REVISION,
+        }
+        self.latest_screenshot = png
+        self.latest_screenshot_meta = meta
+        result = dict(meta)
+        if include_base64:
+            result["base64"] = base64.b64encode(png).decode("ascii")
         return result
 
     def wait_for(self, observe, timeout_ms):

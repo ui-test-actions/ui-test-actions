@@ -63,10 +63,20 @@ def hold():
     try:
         outcome = work / "outcome"
         heartbeat = work / HoldLease.heartbeat
+        deadline_file = work / "deadline"
         renew = 0
         deadline = time.monotonic() + int(os.environ["UI_TEST_DURATION"]) * 60 + 45
         while not outcome.exists():
             now = time.monotonic()
+            if deadline_file.exists():
+                try:
+                    ext = json.loads(deadline_file.read_text(encoding="utf-8")).get("expires_unix")
+                    if isinstance(ext, (int, float)):
+                        extended_mono = now + max(0.0, ext - time.time()) + 45
+                        if extended_mono > deadline:
+                            deadline = extended_mono
+                except (OSError, ValueError):
+                    pass
             if now >= deadline:
                 raise RuntimeError("UI server did not report completion")
             if now >= renew:

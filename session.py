@@ -17,8 +17,8 @@ import tempfile
 import threading
 import time
 
-from automation import Automation, CACHE_SIZE, REQUEST_ID_LIMIT, error_result
-from contract import CommandError
+from automation import Automation, CACHE_SIZE, HARNESS_REVISION, LEDGER_SIZE, REQUEST_ID_LIMIT, error_result
+from contract import CommandError, REQUEST_ID, validate
 from exchange import Exchange
 from lease import HoldLease
 from transports import prepare_transport
@@ -203,11 +203,59 @@ class Session(ThreadingHTTPServer):
         self.target = target
         self.lock = threading.Lock()
         self.id = os.urandom(12).hex()
+        self.started_monotonic = time.monotonic()
         self.deadline = 0
+        self.max_deadline = None
+        self.control_dir = None
+        self.last_heartbeat = time.monotonic()
         self.size = (0, 0)
         self.startup = {}
         self.automation = Automation(self, driver, exchange, network, diagnostics)
         self.workers = threading.BoundedSemaphore(24)
+
+    def seconds_remaining(self):
+        return max(0, round(self.deadline - time.monotonic()))
+
+    def extend_deadline(self, minutes):
+        if not isinstance(minutes, int) or not 1 <= minutes <= 60:
+            raise CommandError("invalid_arguments", "minutes must be an integer between 1 and 60.",
+                               details={"field": "minutes", "min": 1, "max": 60})
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise CommandError("session_ended", "The session has ended.", 410, details={"seconds_remaining": 0})
+        cap = self.max_deadline if self.max_deadline is not None else (self.started_monotonic + 180 * 60)
+        proposed = min(self.deadline + minutes * 60, cap)
+        added = max(0, round(proposed - self.deadline))
+        if added <= 0:
+            raise CommandError("extension_limit_reached", "The session has reached its maximum authorized duration.", 409,
+                               details={"seconds_remaining": self.seconds_remaining()})
+        self.deadline = proposed
+        self.automation.trace.transport("session_extended", {"added_seconds": added})
+        if self.control_dir is not None:
+            try:
+                expires_unix = int(time.time() + max(0, self.deadline - time.monotonic()))
+                tmp = self.control_dir / "deadline.tmp"
+                tmp.write_text(json.dumps({"expires_unix": expires_unix}), encoding="utf-8")
+                tmp.replace(self.control_dir / "deadline")
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "id": self.id,
+            "added_seconds": added,
+            "seconds_remaining": self.seconds_remaining(),
+            "expires_unix": int(time.time() + max(0, self.deadline - time.monotonic())),
+        }
+
+    def close_gracefully(self):
+        self.deadline = 0
+        self.automation.trace.transport("session_closed")
+        if self.control_dir is not None:
+            try:
+                (self.control_dir / "stop").touch()
+            except OSError:
+                pass
+        return {"ok": True, "id": self.id, "closed": True}
 
     def process_request(self, request, address):
         if not self.workers.acquire(blocking=False):
@@ -311,7 +359,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}})
             return False
         if time.monotonic() >= self.server.deadline:
-            self.reply(410, {"error": "Session ended"})
+            self.reply(410, {"ok": False, "error": {
+                "code": "session_ended", "message": "Session ended", "details": {"seconds_remaining": 0},
+            }})
             return False
         return True
 
@@ -326,11 +376,38 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/v2/capabilities":
                 self.reply(200, {
                     "api_version": 2, "id": self.server.id, "target": self.server.target,
+                    "harness_revision": HARNESS_REVISION,
                     "screen": {"width": self.server.size[0], "height": self.server.size[1]},
                     "commands": self.server.automation.capabilities(),
-                    "limits": {"max_batch_steps": 12, "replay_window": CACHE_SIZE, "max_request_bytes": 65536,
+                    "limits": {"max_batch_steps": 64, "replay_window": CACHE_SIZE,
+                               "ledger_window": LEDGER_SIZE, "max_request_bytes": 131072,
                                "max_request_ids": REQUEST_ID_LIMIT},
                 })
+            elif self.path.startswith("/v2/action/"):
+                request_id = self.path[len("/v2/action/"):]
+                try:
+                    validate(request_id, REQUEST_ID, "request_id")
+                except CommandError as error:
+                    self.reply(error.status, {"ok": False, "error": error_result(error)})
+                    return
+                entry = self.server.automation.action_status(request_id)
+                if entry is None:
+                    self.reply(404, {"ok": False, "error": {
+                        "code": "action_not_found",
+                        "message": "No action with that request ID was received in this session.",
+                        "details": {"request_id": request_id},
+                    }})
+                else:
+                    entry.pop("_fingerprint", None)
+                    self.reply(200, entry)
+            elif self.path == "/v2/screenshot/latest":
+                data = self.server.automation.latest_screenshot
+                if data:
+                    self.reply(200, data, "image/png")
+                else:
+                    self.reply(404, {"ok": False, "error": {
+                        "code": "screenshot_missing", "message": "Capture a screenshot with screenshot.capture first.",
+                    }})
             elif self.path == "/v2/recording":
                 data = self.server.automation.recording.latest
                 if data:
@@ -339,11 +416,29 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(404, {"ok": False, "error": {
                         "code": "recording_missing", "message": "Stop a recording before downloading it.",
                     }})
+            elif self.path == "/v1/health":
+                rem = self.server.seconds_remaining()
+                status_label = "ending" if rem <= 15 else ("expiring" if rem <= 120 else "healthy")
+                self.reply(200, {
+                    "ok": True,
+                    "status": status_label,
+                    "session_id": self.server.id,
+                    "target": self.server.target,
+                    "seconds_remaining": rem,
+                    "expires_unix": int(time.time() + rem),
+                    "warning": rem <= 120,
+                    "active_action_id": self.server.automation.active_action_id,
+                    "driver_ready": True,
+                })
             elif self.path == "/v1/session":
+                rem = self.server.seconds_remaining()
                 self.reply(200, {
                     "id": self.server.id,
                     "target": self.server.target,
-                    "seconds_remaining": max(0, round(self.server.deadline - time.monotonic())),
+                    "seconds_remaining": rem,
+                    "expires_unix": int(time.time() + rem),
+                    "warning": rem <= 120,
+                    "harness_revision": HARNESS_REVISION,
                 })
             elif self.path == "/v1/screenshot":
                 if not self.server.lock.acquire(blocking=False):
@@ -351,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 try:
                     if time.monotonic() >= self.server.deadline:
-                        self.reply(410, {"error": "Session ended"})
+                        self.reply(410, {"ok": False, "error": {"code": "session_ended", "message": "Session ended"}})
                         return
                     try:
                         screenshot = self.server.capture()
@@ -367,6 +462,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.origin_allowed() or not self.authorized():
+            return
+        if self.path == "/v1/session/heartbeat":
+            self.server.last_heartbeat = time.monotonic()
+            rem = self.server.seconds_remaining()
+            self.reply(200, {
+                "ok": True, "session_id": self.server.id,
+                "seconds_remaining": rem, "expires_unix": int(time.time() + rem), "warning": rem <= 120,
+            })
+            return
+        if self.path == "/v1/session/extend":
+            try:
+                size = self.body_size()
+                if not 1 <= size <= 1024:
+                    raise CommandError("invalid_arguments", "Expected a small JSON object with minutes.")
+                body = self.read_json(size)
+                if not isinstance(body, dict) or "minutes" not in body:
+                    raise CommandError("invalid_arguments", "Provide minutes to extend the session.",
+                                       details={"field": "minutes", "reason": "missing_required"})
+                self.reply(200, self.server.extend_deadline(body["minutes"]))
+            except CommandError as error:
+                self.reply(error.status, {"ok": False, "error": error_result(error)})
+            return
+        if self.path == "/v1/session/close":
+            self.reply(200, self.server.close_gracefully())
             return
         if self.path in ("/v2/action", "/v2/batch"):
             self.execute_v2()
@@ -409,8 +528,9 @@ class Handler(BaseHTTPRequestHandler):
             size = self.body_size()
             if self.headers.get_content_type() != "application/json":
                 raise CommandError("invalid_media_type", "Expected application/json.", 415)
-            if not 1 <= size <= 65536:
-                raise CommandError("request_too_large", "The request must contain 1–65536 bytes.", 413)
+            max_bytes = 131072 if self.path == "/v2/batch" else 65536
+            if not 1 <= size <= max_bytes:
+                raise CommandError("request_too_large", f"The request must contain 1–{max_bytes} bytes.", 413)
             request = self.read_json(size)
             if not self.server.lock.acquire(blocking=False):
                 raise CommandError("session_busy", "Another command is running. Retry the same request ID.", 429)
@@ -582,7 +702,10 @@ def main(control):
                     address = transport.start(session, cancelled)
                     if cancelled():
                         raise RuntimeError("Session startup was cancelled.")
+                    session.control_dir = control
                     session.deadline = time.monotonic() + duration * 60
+                    max_dur = min(180, max(duration, int(os.environ.get("UI_TEST_MAX_DURATION", str(min(180, duration + 60))))))
+                    session.max_deadline = time.monotonic() + max_dur * 60
                     print(f"UI_SESSION_URL={address}")
                     print(f"{target} session ready for {duration} minute(s) via {transport.kind}")
                     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

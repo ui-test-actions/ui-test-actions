@@ -30,12 +30,25 @@ class ClientError(Exception):
         super().__init__(message)
         self.status = status
         self.payload = payload
+        err = payload.get("error", {}) if isinstance(payload, dict) else {}
+        if isinstance(err, dict):
+            self.code = err.get("code")
+            self.details = err.get("details")
+            self.retryable = err.get("retryable")
+            self.retry_after_ms = err.get("retry_after_ms")
+        else:
+            self.code = None
+            self.details = None
+            self.retryable = None
+            self.retry_after_ms = None
 
 
 class Client:
-    def __init__(self, connection, token_file, access_file=None):
+    def __init__(self, connection, token_file, access_file=None, *, timeout=38, retries=2):
         self.origin, self.opener = open_origin(connection)
         self.session_id = connection.get("session_id")
+        self.timeout = timeout
+        self.default_retries = retries
         token = Path(token_file).read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[0-9a-f]{64}", token):
             raise ClientError("The private token file must contain one 64-digit hexadecimal token.")
@@ -59,14 +72,16 @@ class Client:
                 "CF-Access-Client-Id": access["client_id"], "CF-Access-Client-Secret": access["client_secret"],
             })
 
-    def fetch(self, path, body=None, retries=2):
+    def fetch(self, path, body=None, retries=None, timeout=None):
         if not path.startswith("/") or path.startswith("//") or "\\" in path or not path.isprintable():
             raise ClientError("Expected an absolute path on the existing session origin.")
+        retries = self.default_retries if retries is None else retries
+        timeout = self.timeout if timeout is None else timeout
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         for attempt in range(retries + 1):
             try:
                 request = Request(self.origin + path, data=payload, headers=self.headers)
-                with self.opener.open(request, timeout=38) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     data = response.read(MAX_DOWNLOAD + 1)
                     if len(data) <= MAX_DOWNLOAD and isinstance(response, HTTPResponse) and response.length:
                         raise IncompleteRead(b"", response.length)
@@ -97,17 +112,27 @@ class Client:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 if isinstance(status, dict):
-                    status = status.get("code", "http_error")
+                    code = status.get("code", "http_error")
                 else:
-                    status = "http_error"
+                    code = "session_ended" if error.code == 410 else ("session_disconnected" if error.code == 530 else "http_error")
                 if body is not None and upstream_unavailable:
                     raise uncertain_action(error.code, body) from None
-                raise ClientError(f"HTTP {error.code} ({status})", error.code, error_payload) from None
-            except (URLError, TimeoutError, HTTPException, ConnectionError):
+                if error.code == 530 and not error_payload:
+                    error_payload = {"ok": False, "error": {
+                        "code": "session_disconnected",
+                        "message": "The tunnel origin is unreachable (HTTP 530).",
+                    }}
+                raise ClientError(f"HTTP {error.code} ({code})", error.code, error_payload) from None
+            except (URLError, TimeoutError, HTTPException, ConnectionError) as error:
                 if body is not None:
                     raise uncertain_action(body=body) from None
                 if attempt >= retries:
-                    raise ClientError("The session could not be reached. Confirm the job is still running.") from None
+                    code = "transport_timeout" if isinstance(error, TimeoutError) else "session_disconnected"
+                    raise ClientError(
+                        "The session could not be reached. Confirm the job is still running.",
+                        payload={"ok": False, "error": {"code": code,
+                                                        "message": "The session could not be reached."}},
+                    ) from None
                 time.sleep(0.5 * (attempt + 1))
 
     def identify(self):
@@ -116,18 +141,50 @@ class Client:
             raise ClientError("The endpoint returned a different session.")
         return data
 
-    def command(self, name, params, request_id=None):
+    def health(self):
+        return json.loads(self.fetch("/v1/health"))
+
+    def heartbeat(self):
+        return json.loads(self.fetch("/v1/session/heartbeat", {}))
+
+    def extend(self, minutes):
+        return json.loads(self.fetch("/v1/session/extend", {"minutes": int(minutes)}))
+
+    def close_session(self):
+        return json.loads(self.fetch("/v1/session/close", {}))
+
+    def action_status(self, request_id):
+        return json.loads(self.fetch(f"/v2/action/{request_id}"))
+
+    def recover_action(self, request_id, *, attempts=5, delay_s=0.5):
+        """Query action ledger after an uncertain outcome; never blindly re-dispatches."""
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                return self.action_status(request_id)
+            except ClientError as error:
+                last_error = error
+                if error.status in (404, 410):
+                    raise
+                if attempt + 1 < attempts:
+                    time.sleep(delay_s * (attempt + 1))
+        raise last_error
+
+    def command(self, name, params, request_id=None, *, timeout=None):
         return self.action_result("/v2/action", {
             "request_id": request_id or uuid.uuid4().hex, "command": name, "params": params,
-        })
+        }, timeout=timeout)
 
-    def batch(self, steps, request_id=None):
-        return self.action_result("/v2/batch", {
-            "request_id": request_id or uuid.uuid4().hex, "steps": steps,
-        })
+    def batch(self, steps, request_id=None, *, policy=None, timeout_ms=None, timeout=None):
+        body = {"request_id": request_id or uuid.uuid4().hex, "steps": steps}
+        if policy is not None:
+            body["policy"] = policy
+        if timeout_ms is not None:
+            body["timeout_ms"] = timeout_ms
+        return self.action_result("/v2/batch", body, timeout=timeout)
 
-    def action_result(self, path, body):
-        data = self.fetch(path, body)
+    def action_result(self, path, body, *, timeout=None):
+        data = self.fetch(path, body, timeout=timeout)
         try:
             result = json.loads(data)
         except (ValueError, RecursionError):
@@ -167,7 +224,7 @@ def open_origin(connection):
 
 
 def uncertain_action(status=None, body=None):
-    message = "The action response was lost. Inspect the live UI before deciding whether to retry."
+    message = "The action response was lost. Inspect the live UI or query GET /v2/action/{request_id} before deciding whether to retry."
     payload = {"ok": False, "error": {"code": "action_outcome_unknown", "message": message}}
     if isinstance(body, dict) and isinstance(body.get("request_id"), str):
         payload["request_id"] = body["request_id"]
@@ -181,6 +238,11 @@ def main():
     parser.add_argument("--access-file", type=Path, help="Optional private Cloudflare Access credential JSON")
     commands = parser.add_subparsers(dest="operation", required=True)
     commands.add_parser("capabilities")
+    commands.add_parser("health")
+    status_cmd = commands.add_parser("action-status")
+    status_cmd.add_argument("request_id")
+    extend_cmd = commands.add_parser("extend")
+    extend_cmd.add_argument("minutes", type=int)
     for name in ("screenshot", "recording"):
         reader = commands.add_parser(name)
         reader.add_argument("output", type=Path)
@@ -198,6 +260,12 @@ def main():
         client.identify()
         if args.operation == "capabilities":
             data = json.loads(client.fetch("/v2/capabilities"))
+        elif args.operation == "health":
+            data = client.health()
+        elif args.operation == "action-status":
+            data = client.action_status(args.request_id)
+        elif args.operation == "extend":
+            data = client.extend(args.minutes)
         elif args.operation in ("screenshot", "recording"):
             path = "/v1/screenshot" if args.operation == "screenshot" else "/v2/recording"
             image = client.fetch(path)
