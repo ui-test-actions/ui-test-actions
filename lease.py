@@ -5,8 +5,16 @@ import time
 
 class HoldLease:
     heartbeat = "hold-heartbeat"
+    DEFAULT_STARTUP_GRACE = 360
+    DEFAULT_STALE_AFTER = 14
 
-    def __init__(self, directory, clock=time.monotonic, startup_grace=75, stale_after=14):
+    def __init__(
+        self,
+        directory,
+        clock=time.monotonic,
+        startup_grace=DEFAULT_STARTUP_GRACE,
+        stale_after=DEFAULT_STALE_AFTER,
+    ):
         self.marker = directory / self.heartbeat
         self.clock = clock
         self.last_seen = clock()

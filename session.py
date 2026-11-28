@@ -859,7 +859,14 @@ def main(control):
                     unpublished = control / "connection.tmp"
                     unpublished.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
                     unpublished.replace(control / "connection.json")
-                    lease = HoldLease(control)
+                    raw_grace = os.environ.get("UI_TEST_HOLD_STARTUP_GRACE")
+                    startup_grace = HoldLease.DEFAULT_STARTUP_GRACE
+                    if raw_grace:
+                        try:
+                            startup_grace = max(15, min(900, int(raw_grace)))
+                        except ValueError:
+                            pass
+                    lease = HoldLease(control, startup_grace=startup_grace)
                     while (remaining := session.deadline - time.monotonic()) > 0 and not (control / "stop").exists():
                         if not lease.active():
                             raise RuntimeError("The GitHub hold step stopped renewing its lease.")
