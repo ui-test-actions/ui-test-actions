@@ -204,11 +204,13 @@ def build_compact_snapshot(
 
     # 1. Optional subtree scope & window filter
     scoped_ids: set[str] | None = None
+    scope_matched: bool | None = None
     if scope_selector:
         matched = [n for n in raw_nodes if match_node(n, scope_selector, by_id, children_by_id)]
+        scoped_ids = set()
+        scope_matched = bool(matched)
         if matched:
-            scoped_ids = set()
-            queue = [matched[0]]
+            queue = list(matched)
             while queue:
                 cur = queue.pop(0)
                 if cur["id"] in scoped_ids:
@@ -468,6 +470,8 @@ def build_compact_snapshot(
         fid = snapshot["focused_element_id"]
         out["focused_ref"] = node_id_to_ref.get(fid)
         out["focused_element_id"] = fid
+    if scope_matched is not None:
+        out["scope_matched"] = scope_matched
     if snapshot.get("windows"):
         out["windows"] = [
             {"id": w.get("id"), "owner_app": w.get("owner_app"), "type": w.get("type"), "active": w.get("active")}

@@ -157,7 +157,7 @@ class DesktopDriver:
             case "device.info":
                 return self.device_info()
             case "windows.focus" | "windows.move_resize" | "windows.close":
-                self.window_action(command, params)
+                return self.window_action(command, params) or {}
         return {}
 
     def _ui_windows(self):
@@ -424,11 +424,9 @@ class DesktopDriver:
 
     def window_action(self, command, params):
         if self.win:
-            self.win.window_action(command, params)
-            return
+            return self.win.window_action(command, params)
         if self.ax:
-            self.ax.window_action(command, params)
-            return
+            return self.ax.window_action(command, params)
         window_id = params["id"]
         if not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", window_id):
             raise ValueError("Invalid X11 window ID")
@@ -436,14 +434,17 @@ class DesktopDriver:
             raise LookupError("Window is no longer available")
         if command == "windows.focus":
             os_command("wmctrl", "-ia", window_id, read=False)
+            return {"focused": True, "window_id": window_id}
         elif command == "windows.close":
             os_command("wmctrl", "-ic", window_id, read=False)
         else:
             values = ",".join(str(params[key]) for key in ("x", "y", "width", "height"))
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
+        return {}
 
     def tree(self, params=None):
         params = params or {}
+        limit = max(1, min(int(params.get("limit") or 600), 2500))
         t0 = time.monotonic()
         if self.win:
             encoded = os_command(
@@ -453,7 +454,7 @@ class DesktopDriver:
             data = json.loads(encoded.decode("utf-8-sig"))
             engine = "windows_uia"
         elif self.ax:
-            data = self.ax.tree()
+            data = self.ax.tree(limit=limit)
             t1 = time.monotonic()
             engine = "macos_ax"
         else:
@@ -501,6 +502,7 @@ class WindowsDesktop:
             (self.user, "GetWindowThreadProcessId", wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD)),
             (self.user, "ShowWindow", wt.BOOL, wt.HWND, ctypes.c_int),
             (self.user, "SetForegroundWindow", wt.BOOL, wt.HWND),
+            (self.user, "GetForegroundWindow", wt.HWND),
             (self.user, "MoveWindow", wt.BOOL, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.BOOL),
             (self.user, "PostMessageW", wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM),
             (self.user, "mouse_event", None, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t),
@@ -624,12 +626,23 @@ class WindowsDesktop:
         if command == "windows.focus":
             self.user.ShowWindow(handle, 9)  # SW_RESTORE
             result = self.user.SetForegroundWindow(handle)
+            if not result:
+                raise OSError("Windows refused the window operation")
+            verified = False
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if self.user.GetForegroundWindow() == handle:
+                    verified = True
+                    break
+                time.sleep(0.04)
+            return {"focused": True, "verified": verified, "window_id": window_id}
         elif command == "windows.close":
             result = self.user.PostMessageW(handle, 0x0010, 0, 0)  # WM_CLOSE
         else:
             result = self.user.MoveWindow(handle, params["x"], params["y"], params["width"], params["height"], True)
         if not result:
             raise OSError("Windows refused the window operation")
+        return {}
 
 
 WINDOWS_TREE = r"""
@@ -648,11 +661,13 @@ while ($root) {
 }
 $nodes = [System.Collections.Generic.List[object]]::new()
 $queue = [System.Collections.Queue]::new()
-if ($root) { $queue.Enqueue($root) }
+if ($root) { $queue.Enqueue(@($root, $null)) }
 $limit = 300
 $truncated = $false
 while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
-    $element = $queue.Dequeue()
+    $pair = $queue.Dequeue()
+    $element = $pair[0]
+    $parentId = $pair[1]
     try {
         $current = $element.Current
         $role = $current.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
@@ -678,14 +693,15 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
         if ($value.Length -gt 2048) { $value = $value.Substring(0, 2048) }
         if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
         $identity = $element.GetRuntimeId() -join '.'
+        $nodeId = "win:$($current.ProcessId):$identity"
         $nodes.Add(@{
-            id = "win:$($current.ProcessId):$identity"; role = $role; name = $name; text = $value
+            id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
             enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
         })
         if (-not $current.IsPassword) {
             $child = $walker.GetFirstChild($element)
             while ($child -and $nodes.Count + $queue.Count -lt $limit) {
-                $queue.Enqueue($child)
+                $queue.Enqueue(@($child, $nodeId))
                 $child = $walker.GetNextSibling($child)
             }
             if ($child) { $truncated = $true }
@@ -726,6 +742,10 @@ class MacAccessibility:
         self.cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
         self.cf.CFRelease.restype = None
         self.cf.CFRelease.argtypes = [ctypes.c_void_p]
+        self.cf.CFHash.restype = ctypes.c_ulong
+        self.cf.CFHash.argtypes = [ctypes.c_void_p]
+        self.cf.CFEqual.restype = ctypes.c_bool
+        self.cf.CFEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
     def app(self, pid):
         app = self.ax.AXUIElementCreateApplication(pid)
@@ -753,42 +773,118 @@ class MacAccessibility:
 
     def string(self, element, attribute, limit):
         value = self.value(element, attribute)
-        return str(value)[:limit] if isinstance(value, str) else ""
+        if isinstance(value, str):
+            return value[:limit]
+        if attribute == "AXValue" and type(value) in (int, float, bool):
+            return str(value)[:limit]
+        return ""
 
-    def tree(self):
+    def _element_seen(self, item, seen_buckets):
+        """Deduplicate AXUIElementRef instances across AXChildren/AXVisibleChildren/AXContents."""
+        try:
+            cf = getattr(self, "cf", None)
+            objc = getattr(self, "objc", None)
+            if cf is not None and objc is not None and hasattr(objc, "pyobjc_id"):
+                ptr = objc.pyobjc_id(item)
+                if ptr:
+                    bucket_key = int(cf.CFHash(ptr))
+                    bucket = seen_buckets.setdefault(bucket_key, [])
+                    for existing_ptr in bucket:
+                        if existing_ptr == ptr or cf.CFEqual(existing_ptr, ptr):
+                            return True
+                    bucket.append(ptr)
+                    return False
+        except Exception:
+            pass
+        key = id(item)
+        bucket = seen_buckets.setdefault(0, set())
+        if isinstance(bucket, list):
+            bucket = set(bucket)
+            seen_buckets[0] = bucket
+        if key in bucket:
+            return True
+        bucket.add(key)
+        return False
+
+    def _iter_children(self, item, role):
+        """Collect children across AXChildren, AXVisibleChildren, AXContents, and AXSheets (plus AXWindows for apps)."""
+        relations = ["AXChildren", "AXVisibleChildren", "AXContents", "AXSheets"]
+        if role == "AXApplication":
+            relations.append("AXWindows")
+        merged = []
+        for rel in relations:
+            vals = self.value(item, rel)
+            if isinstance(vals, (list, tuple)):
+                merged.extend(vals)
+            elif vals is not None:
+                try:
+                    merged.extend(list(vals))
+                except TypeError:
+                    pass
+        return merged
+
+    def tree(self, limit=600):
+        from collections import deque
+
+        limit = max(1, min(int(limit or 600), 2500))
         with self.objc.autorelease_pool():
             foreground = self.appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
             if foreground is None:
                 return {"nodes": [], "truncated": False}
             pid = foreground.processIdentifier()
             app = self.app(pid)
-            root = self.value(app, "AXFocusedWindow") or app
+            root = self.value(app, "AXFocusedWindow") or self.value(app, "AXMainWindow")
+            if root is None:
+                app_wins = self.value(app, "AXWindows") or ()
+                root = app_wins[0] if len(app_wins) > 0 else app
             deadline = time.monotonic() + 8
-            stack = [("0", root)]
+            seen = {}
+            self._element_seen(root, seen)
+            queue = deque([(None, "0", root)])
             nodes = []
             truncated = False
-            while stack and len(nodes) < 300 and time.monotonic() < deadline:
-                key, item = stack.pop()
+            while queue and len(nodes) < limit and time.monotonic() < deadline:
+                parent_id, key, item = queue.popleft()
                 role = self.string(item, "AXRole", 128)
-                secure = role == "AXSecureTextField" or self.value(item, "AXSubrole") == "AXSecureTextField"
+                subrole = self.string(item, "AXSubrole", 128)
+                secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
                 bounds = self.bounds(item)
                 enabled = self.value(item, "AXEnabled")
-                nodes.append({
-                    "id": f"mac:{pid}:{key}", "role": role.removeprefix("AX").lower(),
-                    "name": "" if secure else (
-                        self.string(item, "AXTitle", 512) or self.string(item, "AXDescription", 512)
-                    ),
-                    "text": "" if secure else self.string(item, "AXValue", 2048),
+                node_id = f"mac:{pid}:{key}"
+                name = "" if secure else (
+                    self.string(item, "AXTitle", 512)
+                    or self.string(item, "AXDescription", 512)
+                    or self.string(item, "AXHelp", 512)
+                )
+                text = "" if secure else self.string(item, "AXValue", 2048)
+                node = {
+                    "id": node_id,
+                    "parent_id": parent_id,
+                    "role": role.removeprefix("AX").lower(),
+                    "name": name,
+                    "text": text,
                     "enabled": True if enabled is None else bool(enabled),
                     "visible": bounds is not None and not bool(self.value(item, "AXHidden")),
                     "bounds": bounds,
-                })
+                }
                 if not secure:
-                    children = self.value(item, "AXChildren") or ()
-                    available = 300 - len(nodes) - len(stack)
-                    truncated = truncated or len(children) > available
-                    stack.extend((f"{key}.{i}", child) for i, child in reversed(list(enumerate(children[:available]))))
-            return {"nodes": nodes, "truncated": truncated or bool(stack)}
+                    aid = self.string(item, "AXIdentifier", 256)
+                    if aid:
+                        node["resource_id"] = aid
+                        node["accessibility_id"] = aid
+                nodes.append(node)
+                if not secure:
+                    raw_children = self._iter_children(item, role)
+                    child_idx = 0
+                    for child in raw_children:
+                        if child is None or self._element_seen(child, seen):
+                            continue
+                        if len(nodes) + len(queue) >= limit:
+                            truncated = True
+                            break
+                        queue.append((node_id, f"{key}.{child_idx}", child))
+                        child_idx += 1
+            return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
     def windows(self):
         result = []
@@ -829,6 +925,39 @@ class MacAccessibility:
         if code != 0:
             raise OSError("macOS refused the window geometry")
 
+    def _frontmost_app(self):
+        ws = self.appkit.NSWorkspace.sharedWorkspace()
+        front = ws.frontmostApplication() if ws is not None else None
+        if front is None:
+            return None, ""
+        fpid = front.processIdentifier()
+        fname = ""
+        try:
+            fname = str(front.localizedName() or "")
+        except Exception:
+            pass
+        return fpid, fname
+
+    def _wait_frontmost(self, target_pid, timeout_s=0.6):
+        deadline = time.monotonic() + timeout_s
+        last_pid, last_name = self._frontmost_app()
+        while True:
+            if last_pid == target_pid:
+                return True, last_pid, last_name
+            if time.monotonic() >= deadline:
+                return False, last_pid, last_name
+            time.sleep(0.04)
+            last_pid, last_name = self._frontmost_app()
+
+    def _set_ax_bool(self, element, attr_name, flag):
+        try:
+            setter = getattr(self.ax, "AXUIElementSetAttributeValue", None)
+            if setter is not None:
+                return setter(element, attr_name, bool(flag))
+        except Exception:
+            pass
+        return -1
+
     def window_action(self, command, params):
         with self.objc.autorelease_pool():
             data = self.known_windows.get(params["id"])
@@ -836,11 +965,102 @@ class MacAccessibility:
                 raise LookupError("Window is no longer available")
             pid, window = data
             if command == "windows.focus":
+                from contract import CommandError
+
                 application = self.appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
                 if application is None:
                     raise LookupError("Window is no longer available")
-                application.activateWithOptions_(self.appkit.NSApplicationActivateIgnoringOtherApps)
+                try:
+                    if hasattr(application, "unhide"):
+                        application.unhide()
+                except Exception:
+                    pass
+                if self.value(window, "AXMinimized"):
+                    self._set_ax_bool(window, "AXMinimized", False)
+
+                # Tier 1: NSRunningApplication activation + AXFrontmost + AXMain + AXRaise
+                opts = getattr(self.appkit, "NSApplicationActivateIgnoringOtherApps", 1 << 1)
+                opts |= getattr(self.appkit, "NSApplicationActivateAllWindows", 1 << 0)
+                activated = False
+                try:
+                    activated = bool(application.activateWithOptions_(opts))
+                except Exception:
+                    activated = False
+                if not activated and hasattr(application, "activate"):
+                    try:
+                        activated = bool(application.activate())
+                    except Exception:
+                        pass
+                app_ax = self.app(pid)
+                self._set_ax_bool(app_ax, "AXFrontmost", True)
+                self._set_ax_bool(window, "AXMain", True)
                 code = self.ax.AXUIElementPerformAction(window, "AXRaise")
+                verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=0.6)
+                method = "cocoa_ax"
+
+                # Tier 2: System Events AppleScript activation (handles macOS 14-26 cooperative activation blocks)
+                if not verified:
+                    try:
+                        script = (
+                            f'tell application "System Events" to set frontmost of '
+                            f'(first application process whose unix id is {int(pid)}) to true'
+                        )
+                        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6, check=False)
+                        self._set_ax_bool(window, "AXMain", True)
+                        code = self.ax.AXUIElementPerformAction(window, "AXRaise")
+                        verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=1.0)
+                        if verified:
+                            method = "system_events"
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+                # Tier 3: LaunchServices `open -a <bundlePath>` (bypasses background-CLI activation restriction)
+                if not verified:
+                    bundle_path = None
+                    try:
+                        url = application.bundleURL() if hasattr(application, "bundleURL") else None
+                        if url is not None and hasattr(url, "path"):
+                            bundle_path = str(url.path() or "")
+                    except Exception:
+                        bundle_path = None
+                    if bundle_path:
+                        try:
+                            subprocess.run(["open", "-a", bundle_path], capture_output=True, timeout=8, check=False)
+                            self._set_ax_bool(window, "AXMain", True)
+                            code = self.ax.AXUIElementPerformAction(window, "AXRaise")
+                            verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=1.2)
+                            if verified:
+                                method = "launch_services"
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+
+                if not verified:
+                    raise CommandError(
+                        "window_focus_failed",
+                        f"macOS window focus could not bring PID {pid} to the foreground; "
+                        f"frontmost process remains PID {front_pid} ({front_name or 'unknown'}).",
+                        409,
+                        details={
+                            "window_id": params["id"],
+                            "requested_pid": pid,
+                            "frontmost_pid": front_pid,
+                            "frontmost_app": front_name,
+                            "verified": False,
+                            "activate_returned": activated,
+                            "ax_raise_code": int(code) if code is not None else None,
+                        },
+                        retryable=True,
+                    )
+                if code != 0:
+                    raise OSError("macOS refused the window operation")
+                return {
+                    "focused": True,
+                    "verified": True,
+                    "window_id": params["id"],
+                    "process_id": pid,
+                    "frontmost_pid": front_pid,
+                    "method": method,
+                }
             elif command == "windows.close":
                 button = self.value(window, "AXCloseButton")
                 if button is None:
@@ -849,9 +1069,10 @@ class MacAccessibility:
             else:
                 self.set_dimensions(window, "AXSize", 2, _Size(params["width"], params["height"]))
                 self.set_dimensions(window, "AXPosition", 1, _Point(params["x"], params["y"]))
-                return
+                return {}
             if code != 0:
                 raise OSError("macOS refused the window operation")
+            return {}
 
 
 def linux_tree():

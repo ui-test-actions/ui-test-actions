@@ -347,6 +347,7 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
     windows.sort(key=lambda w: w["z_order"])
     result = []
     focused_id = None
+    parent_remap = {}
     for item in raw_nodes:
         if not isinstance(item, dict):
             continue
@@ -359,12 +360,17 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
             bw, bh = int(b.get("width", 0)), int(b.get("height", 0))
             if bw > 0 and bh > 0:
                 bounds = {"x": int(b.get("x", 0)), "y": int(b.get("y", 0)), "width": bw, "height": bh}
+        raw_id = str(item.get("id") or str(len(result) + 1))
+        raw_parent = item.get("parent_id")
+        resolved_parent = parent_remap.get(raw_parent, raw_parent)
         visible = bool(item.get("visible")) and bounds is not None
         if not include_hidden and not visible:
+            parent_remap[raw_id] = resolved_parent
             continue
         pkg = str(item.get("package") or "")[:256]
         win_id = str(item.get("window_id") or "")
         if window_filter and pkg != window_filter and win_id != window_filter:
+            parent_remap[raw_id] = resolved_parent
             continue
 
         attrs = {
@@ -385,7 +391,7 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
         text = "" if secret else str(item.get("text") or "")[:4096]
         hint = "" if secret else str(item.get("hint") or "")[:512]
         res_id = str(item.get("resource_id") or "")[:512]
-        identifier = str(item.get("id") or str(len(result) + 1))
+        identifier = raw_id
 
         props = {
             "resource_id": res_id,
@@ -414,7 +420,7 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
         label = "" if secret else unified_label(name, text, hint)
         entry = {
             "id": identifier,
-            "parent_id": item.get("parent_id"),
+            "parent_id": resolved_parent,
             "name": name,
             "label": label[:512],
             "text": text,

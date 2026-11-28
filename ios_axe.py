@@ -150,6 +150,11 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
         explicit_hidden = item.get("hidden") is True
         visible = (not explicit_hidden) and end_x > start_x and end_y > start_y
         if not include_hidden and not visible:
+            # Never prune children when an ancestor wrapper reports hidden or zero bounds;
+            # reparent visible descendants to the nearest emitted ancestor.
+            if not secure and isinstance(item.get("children"), list):
+                queue.extend((f"{identifier}.{idx}", parent, child, window_id, owner_app)
+                             for idx, child in enumerate(item["children"]))
             continue
 
         enabled = item.get("enabled") is not False and "notenabled" not in trait_set and "disabled" not in trait_set
