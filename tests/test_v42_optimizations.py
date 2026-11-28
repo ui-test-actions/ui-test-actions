@@ -661,10 +661,12 @@ class TestIssue17MacOSLiveForegroundProbes(unittest.TestCase):
         ws = SimpleNamespace(
             frontmostApplication=lambda: SimpleNamespace(processIdentifier=lambda: 888, localizedName=lambda: "StaleWS"),
         )
-        running_target = SimpleNamespace(activateWithOptions_=lambda opts: False, unhide=lambda: None, bundleURL=lambda: None)
+        running_target = SimpleNamespace(activateWithOptions_=lambda opts: False, unhide=lambda: None, bundleURL=lambda: None, activationPolicy=lambda: 0)
+        running_other = SimpleNamespace(activationPolicy=lambda: 0)
         ax.appkit = SimpleNamespace(
             NSWorkspace=SimpleNamespace(sharedWorkspace=lambda: ws),
-            NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: running_target if pid == 555 else None),
+            NSRunningApplication=SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: {555: running_target, 777: running_other}.get(pid)),
+            NSApplicationActivationPolicyRegular=0,
             NSApplicationActivateIgnoringOtherApps=1 << 1,
             NSApplicationActivateAllWindows=1 << 0,
         )
@@ -696,6 +698,39 @@ class TestIssue17MacOSLiveForegroundProbes(unittest.TestCase):
         self.assertEqual(d["cg_top_window_pid"], 777)
         self.assertEqual(d["nsworkspace_pid"], 888)
         self.assertTrue(d["conflicting_probes"])
+
+    def test_cg_window_filter_skips_non_regular_system_processes(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from desktop_driver import MacAccessibility
+
+        ax = MacAccessibility.__new__(MacAccessibility)
+        ax.cf = None
+        ax.objc = SimpleNamespace(autorelease_pool=nullcontext)
+        reg_app = SimpleNamespace(activationPolicy=lambda: 0)
+        daemon_app = SimpleNamespace(activationPolicy=lambda: 2)
+        ax.appkit = SimpleNamespace(
+            NSApplicationActivationPolicyRegular=0,
+            NSRunningApplication=SimpleNamespace(
+                runningApplicationWithProcessIdentifier_=lambda pid: {100: daemon_app, 555: reg_app}.get(pid),
+            ),
+        )
+        ax.ax = SimpleNamespace()
+        ax.quartz = SimpleNamespace(
+            kCGWindowListOptionOnScreenOnly=1,
+            kCGWindowListExcludeDesktopElements=16,
+            kCGNullWindowID=0,
+            CGWindowListCopyWindowInfo=lambda opts, wid: [
+                {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 99,
+                 "kCGWindowOwnerName": "WindowManager", "kCGWindowBounds": {"Width": 1440, "Height": 900}},
+                {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 100,
+                 "kCGWindowOwnerName": "ControlCenter", "kCGWindowBounds": {"Width": 300, "Height": 400}},
+                {"kCGWindowLayer": 0, "kCGWindowAlpha": 1.0, "kCGWindowOwnerPID": 555,
+                 "kCGWindowOwnerName": "Mobile Release Kit", "kCGWindowBounds": {"Width": 800, "Height": 600}},
+            ],
+        )
+        pids = ax._cg_normal_window_pids()
+        self.assertEqual(pids, [(555, "Mobile Release Kit")])
 
 
 if __name__ == "__main__":
