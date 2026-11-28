@@ -6,7 +6,7 @@
 
 Run real Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners and drive their live native UI over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v4.2.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.2.0)
+[![Release v4.2.1](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.2.1)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#platform-and-capability-support)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -213,7 +213,7 @@ flowchart LR
 
 ### 1. Add the Action to a GitHub Workflow
 
-Pin **`@v4.2.0`** for reproducible minor releases, use the floating **`@v4`** tag to follow compatible `v4.x` updates automatically, or pin the exact commit SHA (`92b60e169c5a5b4919c57cc5f83b00e5992e9167`) for strict supply-chain pinning.
+Pin **`@v4.2.1`** for reproducible patch releases, use the floating **`@v4`** tag to follow compatible `v4.x` updates automatically, or pin the exact commit SHA listed on the [release page](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.2.1) for strict supply-chain pinning.
 
 ```yaml
 name: Live UI Session
@@ -239,7 +239,7 @@ jobs:
           python-version: '3.12'
       - name: Build application
         run: bash ci/build-desktop-app.sh
-      - uses: ui-test-actions/ui-test-actions@v4.2.0
+      - uses: ui-test-actions/ui-test-actions@v4.2.1
         with:
           target: linux
           token-sha256: ${{ inputs.token_sha256 }}

@@ -726,7 +726,9 @@ def diff_snapshots(
     removed = []
     for k in removed_keys:
         p = prev_idx[k]
-        item = {"key": k, "id": p["id"], "role": p["role"], "label": p["label"]}
+        item = {"key": k, "id": p["id"], "role": p.get("role", "unknown")}
+        if p.get("label"):
+            item["label"] = p["label"]
         if p["id"] in prev_id_to_ref:
             item["ref"] = prev_id_to_ref[p["id"]]
         removed.append(item)
@@ -750,14 +752,14 @@ def diff_snapshots(
             changes["bounds"] = {"before": p.get("bounds"), "after": c.get("bounds")}
         if p.get("sibling_index") != c.get("sibling_index"):
             reordered.append({
-                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
+                "key": ck, "id": c["id"], "role": c.get("role", "unknown"), "label": c.get("label", ""),
                 "ref": curr_id_to_ref.get(c["id"]),
                 "before_index": p.get("sibling_index"), "after_index": c.get("sibling_index"),
             })
             changes["sibling_index"] = {"before": p.get("sibling_index"), "after": c.get("sibling_index")}
         if changes:
             entry = {
-                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
+                "key": ck, "id": c["id"], "role": c.get("role", "unknown"), "label": c.get("label", ""),
                 "changes": changes,
             }
             if pk != ck:
@@ -779,11 +781,11 @@ def diff_snapshots(
         diff_lines.append(f"! focus: {prev_id_to_ref.get(prev_focus, prev_focus)} -> {curr_id_to_ref.get(curr_focus, curr_focus)}")
     for r in removed:
         prefix = f"- {r['ref']} " if r.get("ref") else "- "
-        diff_lines.append(f"{prefix}{r['role']} \"{truncate_graphemes(r['label'], 80)}\"")
+        diff_lines.append(f"{prefix}{r.get('role', 'unknown')} \"{truncate_graphemes(r.get('label', ''), 80)}\"")
     for a in added:
         prefix = f"+ {a['ref']} " if a.get("ref") else "+ "
-        val_s = f" val=\"{truncate_graphemes(a['value'], 60)}\"" if a.get("value") else ""
-        diff_lines.append(f"{prefix}{a['role']} \"{truncate_graphemes(a['label'], 80)}\"{val_s}")
+        val_s = f" val=\"{truncate_graphemes(a.get('value', ''), 60)}\"" if a.get("value") else ""
+        diff_lines.append(f"{prefix}{a.get('role', 'unknown')} \"{truncate_graphemes(a.get('label', ''), 80)}\"{val_s}")
     for m in modified:
         prefix = f"~ {m['ref']} " if m.get("ref") else "~ "
         ch_desc = ", ".join(
@@ -793,7 +795,7 @@ def diff_snapshots(
         )
         if "bounds" in m["changes"]:
             ch_desc = (ch_desc + ", " if ch_desc else "") + "bounds_moved"
-        diff_lines.append(f"{prefix}{m['role']} \"{truncate_graphemes(m['label'], 60)}\" ({ch_desc})")
+        diff_lines.append(f"{prefix}{m.get('role', 'unknown')} \"{truncate_graphemes(m.get('label', ''), 60)}\" ({ch_desc})")
 
     unchanged = not (added or removed or modified or focus_changed or window_changed)
     if unchanged:

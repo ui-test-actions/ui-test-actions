@@ -325,14 +325,26 @@ class Automation:
                             for rest in range(idx + 1, len(commands)):
                                 ledger_entry["steps"][rest]["state"] = "skipped"
                         break
-                except LookupError:
-                    status = 404
+                except LookupError as error:
+                    if isinstance(error, (KeyError, IndexError)):
+                        status = 500
+                        code = "internal_error"
+                        err_obj = {
+                            "code": code,
+                            "message": "An unexpected internal lookup error occurred while handling the command.",
+                        }
+                        LOG.exception("Internal %s during command %s", type(error).__name__, name)
+                    else:
+                        status = 404
+                        code = "target_not_found"
+                        err_obj = {
+                            "code": code,
+                            "message": "The requested driver target is no longer available.",
+                        }
                     if first_error_status is None:
                         first_error_status = status
-                    err_obj = {"code": "target_not_found",
-                               "message": "The requested driver target is no longer available."}
                     duration_ms = round((time.monotonic() - started) * 1000, 3)
-                    self.trace.command(name, params, error="target_not_found", request_id=sid, duration_ms=duration_ms)
+                    self.trace.command(name, params, error=code, request_id=sid, duration_ms=duration_ms)
                     step_out = {"command": name, "ok": False, "error": err_obj}
                     if batch:
                         step_out["step_id"] = sid
@@ -425,36 +437,71 @@ class Automation:
         if post_opts.get("return_diff") and self.history.latest() is not None:
             baseline_entry = self.history.latest()
 
+        def _format_post_error(phase, err):
+            if isinstance(err, CommandError):
+                return error_result(err)
+            LOG.warning("Post-action %s failed after applied %s (%s)", phase, name, type(err).__name__)
+            return {
+                "code": "post_action_observation_failed",
+                "phase": phase,
+                "message": f"The {name} action was applied, but post-action {phase} failed ({type(err).__name__}).",
+            }
+
         def _run_inner():
             res = self.dispatch(name, clean_params)
             if not post_opts or not isinstance(res, dict):
                 return res
             out = dict(res)
+            post_errors = {}
             settle_mode = post_opts.get("settle")
             settled_snap = None
             if settle_mode and settle_mode != "off" and "tree.snapshot" in self.capabilities():
-                st = self._settle_ui(
-                    mode=settle_mode,
-                    quiet_ms=post_opts.get("settle_quiet_ms"),
-                    timeout_ms=post_opts.get("settle_timeout_ms"),
-                )
-                settled_snap = st.pop("snapshot", None)
-                out["settle"] = st
+                try:
+                    st = self._settle_ui(
+                        mode=settle_mode,
+                        quiet_ms=post_opts.get("settle_quiet_ms"),
+                        timeout_ms=post_opts.get("settle_timeout_ms"),
+                    )
+                    settled_snap = st.pop("snapshot", None)
+                    out["settle"] = st
+                except Exception as err:
+                    if not is_mutating:
+                        raise
+                    err_info = _format_post_error("settle", err)
+                    post_errors["settle"] = err_info
+                    out["settle_error"] = err_info
             if post_opts.get("return_diff") and "tree.snapshot" in self.capabilities():
-                out["diff"] = self._compute_diff(
-                    from_entry=baseline_entry,
-                    raw_snapshot=settled_snap,
-                )
+                try:
+                    out["diff"] = self._compute_diff(
+                        from_entry=baseline_entry,
+                        raw_snapshot=settled_snap,
+                    )
+                except Exception as err:
+                    if not is_mutating:
+                        raise
+                    err_info = _format_post_error("diff", err)
+                    post_errors["diff"] = err_info
+                    out["diff_error"] = err_info
             ret_snap = post_opts.get("return_snapshot")
             if ret_snap and ret_snap != "none" and "tree.snapshot" in self.capabilities():
-                if settled_snap is None:
-                    settled_snap = self.capture_tree(format=ret_snap)
-                    out["snapshot"] = settled_snap
-                elif ret_snap == "full":
-                    out["snapshot"] = settled_snap
-                else:
-                    compact = self._format_snapshot_output(settled_snap, fmt=ret_snap)
-                    out["snapshot"] = compact
+                try:
+                    if settled_snap is None:
+                        settled_snap = self.capture_tree(format=ret_snap)
+                        out["snapshot"] = settled_snap
+                    elif ret_snap == "full":
+                        out["snapshot"] = settled_snap
+                    else:
+                        compact = self._format_snapshot_output(settled_snap, fmt=ret_snap)
+                        out["snapshot"] = compact
+                except Exception as err:
+                    if not is_mutating:
+                        raise
+                    err_info = _format_post_error("snapshot", err)
+                    post_errors["snapshot"] = err_info
+                    out["snapshot_error"] = err_info
+            if post_errors:
+                out["mutation_applied"] = True
+                out["post_action_errors"] = post_errors
             return out
 
         if is_mutating:

@@ -909,6 +909,11 @@ class MacAccessibility:
         self.ax = ApplicationServices
         self.appkit = AppKit
         self.objc = objc
+        try:
+            import Quartz
+            self.quartz = Quartz
+        except Exception:
+            self.quartz = None
         self.known_windows = {}
         self.native = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
         self.native.AXValueGetValue.restype = ctypes.c_bool
@@ -1008,10 +1013,10 @@ class MacAccessibility:
 
         limit = max(1, min(int(limit or 600), 2500))
         with self.objc.autorelease_pool():
-            foreground = self.appkit.NSWorkspace.sharedWorkspace().frontmostApplication()
-            if foreground is None:
+            readings = self._frontmost_readings()
+            pid = readings["pid"]
+            if pid is None:
                 return {"nodes": [], "truncated": False}
-            pid = foreground.processIdentifier()
             app = self.app(pid)
             root = self.value(app, "AXFocusedWindow") or self.value(app, "AXMainWindow")
             if root is None:
@@ -1066,17 +1071,62 @@ class MacAccessibility:
                         child_idx += 1
             return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
+    def _cg_normal_window_pids(self):
+        """Return live on-screen normal-layer (layer 0) (pid, owner_name) pairs ordered front-to-back via WindowServer."""
+        cg = getattr(self, "quartz", None) or self.ax
+        fn = getattr(cg, "CGWindowListCopyWindowInfo", None)
+        if fn is None:
+            return []
+        try:
+            opts = (
+                getattr(cg, "kCGWindowListOptionOnScreenOnly", 1)
+                | getattr(cg, "kCGWindowListExcludeDesktopElements", 16)
+            )
+            win_list = fn(opts, getattr(cg, "kCGNullWindowID", 0)) or ()
+            out = []
+            for w in win_list:
+                layer = w.get("kCGWindowLayer", -1)
+                if layer != 0:
+                    continue
+                alpha = w.get("kCGWindowAlpha", 1.0)
+                if alpha is not None and float(alpha) <= 0.0:
+                    continue
+                b = w.get("kCGWindowBounds") or {}
+                if float(b.get("Width", 0) or 0) <= 1 or float(b.get("Height", 0) or 0) <= 1:
+                    continue
+                owner_pid = w.get("kCGWindowOwnerPID")
+                if isinstance(owner_pid, int) and owner_pid > 0:
+                    out.append((owner_pid, str(w.get("kCGWindowOwnerName") or "")))
+            return out
+        except Exception:
+            return []
+
     def windows(self):
         result = []
         self.known_windows.clear()
         deadline = time.monotonic() + 8
         with self.objc.autorelease_pool():
-            for program in self.appkit.NSWorkspace.sharedWorkspace().runningApplications():
-                if program.activationPolicy() != self.appkit.NSApplicationActivationPolicyRegular:
-                    continue
+            candidate_pids = []
+            seen_pids = set()
+            # Include live WindowServer normal-window PIDs first so newly launched apps are never
+            # missed when NSWorkspace.runningApplications() has not pumped an NSRunLoop.
+            for cg_pid, _ in self._cg_normal_window_pids():
+                if cg_pid not in seen_pids:
+                    seen_pids.add(cg_pid)
+                    candidate_pids.append(cg_pid)
+            try:
+                for program in self.appkit.NSWorkspace.sharedWorkspace().runningApplications():
+                    if program.activationPolicy() != self.appkit.NSApplicationActivationPolicyRegular:
+                        continue
+                    pid = int(program.processIdentifier())
+                    if pid not in seen_pids:
+                        seen_pids.add(pid)
+                        candidate_pids.append(pid)
+            except Exception:
+                pass
+            for pid in candidate_pids:
                 if time.monotonic() >= deadline or len(result) >= 100:
                     break
-                pid = program.processIdentifier()
                 for window in self.value(self.app(pid), "AXWindows") or ():
                     if time.monotonic() >= deadline or len(result) >= 100:
                         break
@@ -1105,29 +1155,107 @@ class MacAccessibility:
         if code != 0:
             raise OSError("macOS refused the window geometry")
 
-    def _frontmost_app(self):
-        ws = self.appkit.NSWorkspace.sharedWorkspace()
-        front = ws.frontmostApplication() if ws is not None else None
-        if front is None:
-            return None, ""
-        fpid = front.processIdentifier()
-        fname = ""
+    def _frontmost_readings(self):
+        """Read foreground process from live AX & WindowServer Mach IPC first, then AppKit NSWorkspace.
+
+        In non-RunLoop Python server threads, NSWorkspace.sharedWorkspace().frontmostApplication()
+        can remain frozen on an earlier process. Live AXFocusedApplication and CGWindowListCopyWindowInfo
+        query WindowServer directly without depending on main-thread NSRunLoop delivery.
+        """
+        ax_pid = None
+        ax_name = ""
+        cg_pid = None
+        cg_name = ""
+        ws_pid = None
+        ws_name = ""
+
+        # 1. Live Accessibility server IPC (AXUIElementCreateSystemWide -> AXFocusedApplication)
         try:
-            fname = str(front.localizedName() or "")
+            sys_fn = getattr(self.ax, "AXUIElementCreateSystemWide", None)
+            pid_fn = getattr(self.ax, "AXUIElementGetPid", None)
+            if sys_fn is not None and pid_fn is not None:
+                sys_wide = sys_fn()
+                focused_app = self.value(sys_wide, "AXFocusedApplication")
+                if focused_app is not None:
+                    res = pid_fn(focused_app, None)
+                    if isinstance(res, tuple) and len(res) == 2:
+                        err, pid_val = res
+                        if err == 0 and isinstance(pid_val, int) and pid_val > 0:
+                            ax_pid = pid_val
+                    elif isinstance(res, int) and res > 0:
+                        ax_pid = res
+                    if ax_pid is not None:
+                        ax_name = self.string(focused_app, "AXTitle", 256)
         except Exception:
             pass
-        return fpid, fname
+
+        # 2. Live WindowServer IPC (top visible normal-layer window)
+        cg_wins = self._cg_normal_window_pids()
+        if cg_wins:
+            cg_pid, cg_name = cg_wins[0]
+
+        # 3. AppKit NSWorkspace (diagnostic + fallback when AX/CG probes are unavailable)
+        try:
+            ws = self.appkit.NSWorkspace.sharedWorkspace()
+            front = ws.frontmostApplication() if ws is not None else None
+            if front is not None:
+                ws_pid = int(front.processIdentifier())
+                ws_name = str(front.localizedName() or "")
+        except Exception:
+            pass
+
+        resolved_pid = ax_pid if ax_pid is not None else (cg_pid if cg_pid is not None else ws_pid)
+        if resolved_pid is None:
+            resolved_name = ""
+            source = "none"
+        else:
+            resolved_name = (
+                (ax_name if ax_pid == resolved_pid and ax_name else "")
+                or (cg_name if cg_pid == resolved_pid and cg_name else "")
+                or (ws_name if ws_pid == resolved_pid and ws_name else "")
+            )
+            source = (
+                "ax_focused_app" if ax_pid == resolved_pid else
+                ("cg_window_list" if cg_pid == resolved_pid else "nsworkspace")
+            )
+        return {
+            "pid": resolved_pid,
+            "name": resolved_name,
+            "source": source,
+            "ax_focused_pid": ax_pid,
+            "ax_focused_name": ax_name,
+            "cg_top_window_pid": cg_pid,
+            "cg_top_window_name": cg_name,
+            "nsworkspace_pid": ws_pid,
+            "nsworkspace_name": ws_name,
+        }
+
+    def _frontmost_app(self):
+        readings = self._frontmost_readings()
+        return readings["pid"], readings["name"]
+
+    def _is_target_frontmost(self, target_pid, readings):
+        ax_pid = readings["ax_focused_pid"]
+        cg_pid = readings["cg_top_window_pid"]
+        ws_pid = readings["nsworkspace_pid"]
+        if ax_pid == target_pid:
+            return True
+        if cg_pid == target_pid and ax_pid in (None, target_pid):
+            return True
+        if ax_pid is None and cg_pid is None and ws_pid == target_pid:
+            return True
+        return False
 
     def _wait_frontmost(self, target_pid, timeout_s=0.6):
         deadline = time.monotonic() + timeout_s
-        last_pid, last_name = self._frontmost_app()
+        readings = self._frontmost_readings()
         while True:
-            if last_pid == target_pid:
-                return True, last_pid, last_name
+            if self._is_target_frontmost(target_pid, readings):
+                return True, target_pid, readings["name"], readings
             if time.monotonic() >= deadline:
-                return False, last_pid, last_name
+                return False, readings["pid"], readings["name"], readings
             time.sleep(0.04)
-            last_pid, last_name = self._frontmost_app()
+            readings = self._frontmost_readings()
 
     def _set_ax_bool(self, element, attr_name, flag):
         try:
@@ -1175,7 +1303,7 @@ class MacAccessibility:
                 self._set_ax_bool(app_ax, "AXFrontmost", True)
                 self._set_ax_bool(window, "AXMain", True)
                 code = self.ax.AXUIElementPerformAction(window, "AXRaise")
-                verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=0.6)
+                verified, front_pid, front_name, readings = self._wait_frontmost(pid, timeout_s=0.6)
                 method = "cocoa_ax"
 
                 # Tier 2: System Events AppleScript activation (handles macOS 14-26 cooperative activation blocks)
@@ -1188,7 +1316,7 @@ class MacAccessibility:
                         subprocess.run(["osascript", "-e", script], capture_output=True, timeout=6, check=False)
                         self._set_ax_bool(window, "AXMain", True)
                         code = self.ax.AXUIElementPerformAction(window, "AXRaise")
-                        verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=1.0)
+                        verified, front_pid, front_name, readings = self._wait_frontmost(pid, timeout_s=1.0)
                         if verified:
                             method = "system_events"
                     except (OSError, subprocess.SubprocessError):
@@ -1208,23 +1336,48 @@ class MacAccessibility:
                             subprocess.run(["open", "-a", bundle_path], capture_output=True, timeout=8, check=False)
                             self._set_ax_bool(window, "AXMain", True)
                             code = self.ax.AXUIElementPerformAction(window, "AXRaise")
-                            verified, front_pid, front_name = self._wait_frontmost(pid, timeout_s=1.2)
+                            verified, front_pid, front_name, readings = self._wait_frontmost(pid, timeout_s=1.2)
                             if verified:
                                 method = "launch_services"
                         except (OSError, subprocess.SubprocessError):
                             pass
 
                 if not verified:
+                    target_ax_front = None
+                    try:
+                        val = self.value(app_ax, "AXFrontmost")
+                        if val is not None:
+                            target_ax_front = bool(val)
+                    except Exception:
+                        pass
+                    observed_pids = {
+                        p for p in (
+                            readings["ax_focused_pid"],
+                            readings["cg_top_window_pid"],
+                            readings["nsworkspace_pid"],
+                        )
+                        if p is not None
+                    }
                     raise CommandError(
                         "window_focus_failed",
                         f"macOS window focus could not bring PID {pid} to the foreground; "
-                        f"frontmost process remains PID {front_pid} ({front_name or 'unknown'}).",
+                        f"frontmost process remains PID {front_pid} ({front_name or 'unknown'}) "
+                        f"via {readings['source']}.",
                         409,
                         details={
                             "window_id": params["id"],
                             "requested_pid": pid,
                             "frontmost_pid": front_pid,
                             "frontmost_app": front_name,
+                            "frontmost_source": readings["source"],
+                            "ax_focused_pid": readings["ax_focused_pid"],
+                            "ax_focused_app": readings["ax_focused_name"],
+                            "cg_top_window_pid": readings["cg_top_window_pid"],
+                            "cg_top_window_app": readings["cg_top_window_name"],
+                            "nsworkspace_pid": readings["nsworkspace_pid"],
+                            "nsworkspace_app": readings["nsworkspace_name"],
+                            "target_ax_frontmost": target_ax_front,
+                            "conflicting_probes": len(observed_pids) > 1 or bool(target_ax_front),
                             "verified": False,
                             "activate_returned": activated,
                             "ax_raise_code": int(code) if code is not None else None,
@@ -1239,6 +1392,10 @@ class MacAccessibility:
                     "window_id": params["id"],
                     "process_id": pid,
                     "frontmost_pid": front_pid,
+                    "frontmost_source": readings["source"],
+                    "ax_focused_pid": readings["ax_focused_pid"],
+                    "cg_top_window_pid": readings["cg_top_window_pid"],
+                    "nsworkspace_pid": readings["nsworkspace_pid"],
                     "method": method,
                 }
             elif command == "windows.close":

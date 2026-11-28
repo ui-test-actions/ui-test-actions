@@ -1,6 +1,6 @@
 # Quick Start & Developer Recipes
 
-This guide walks through starting a live `ui-test-actions` session (`v4.2.0`) and exercising every core capability across **GitHub Actions**, **Python SDK**, **TypeScript SDK**, **CLI**, **HTTP API**, and **MCP**.
+This guide walks through starting a live `ui-test-actions` session (`v4.2.1`) and exercising every core capability across **GitHub Actions**, **Python SDK**, **TypeScript SDK**, **CLI**, **HTTP API**, and **MCP**.
 
 ---
 
@@ -10,9 +10,9 @@ Choose the pinning strategy that fits your repository policy:
 
 | Pin | Example | When to use |
 |---|---|---|
-| **Exact release tag (recommended)** | `ui-test-actions/ui-test-actions@v4.2.0` | Predictable, reproducible CI runs pinned to a tested minor release |
+| **Exact release tag (recommended)** | `ui-test-actions/ui-test-actions@v4.2.1` | Predictable, reproducible CI runs pinned to a tested patch release |
 | **Floating major tag** | `ui-test-actions/ui-test-actions@v4` | Automatically receive compatible `v4.x` fixes and performance improvements |
-| **Full commit SHA** | `ui-test-actions/ui-test-actions@92b60e169c5a5b4919c57cc5f83b00e5992e9167` | Strict supply-chain immutability in regulated environments |
+| **Full commit SHA** | `ui-test-actions/ui-test-actions@<release-commit-sha>` | Strict supply-chain immutability in regulated environments (see [Releases](https://github.com/ui-test-actions/ui-test-actions/releases)) |
 
 Always run client scripts (`agent.py`, `ui.py`, `ui_sdk.py`, `mcp_server.py`, `sdk/typescript/index.ts`) from the same revision as the action.
 
@@ -46,7 +46,7 @@ jobs:
           python-version: '3.12'
       - name: Build app
         run: bash ci/build-desktop-app.sh
-      - uses: ui-test-actions/ui-test-actions@v4.2.0
+      - uses: ui-test-actions/ui-test-actions@v4.2.1
         with:
           target: linux
           token-sha256: ${{ inputs.token_sha256 }}

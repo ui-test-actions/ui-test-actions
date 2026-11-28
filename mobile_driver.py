@@ -1025,10 +1025,33 @@ class MobileDriver:
         return _run("xcrun", "simctl", command, self.device, *args, stdin=stdin, timeout=timeout)
 
     def _require_simulator_focus(self):
-        from AppKit import NSWorkspace
+        from AppKit import NSRunningApplication, NSWorkspace
 
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if not app or str(app.bundleIdentifier()).lower() != "com.apple.iphonesimulator":
+        bundle = ""
+        try:
+            import Quartz
+            opts = (
+                getattr(Quartz, "kCGWindowListOptionOnScreenOnly", 1)
+                | getattr(Quartz, "kCGWindowListExcludeDesktopElements", 16)
+            )
+            for w in Quartz.CGWindowListCopyWindowInfo(opts, getattr(Quartz, "kCGNullWindowID", 0)) or ():
+                if w.get("kCGWindowLayer", -1) != 0:
+                    continue
+                b = w.get("kCGWindowBounds") or {}
+                if float(b.get("Width", 0) or 0) <= 1 or float(b.get("Height", 0) or 0) <= 1:
+                    continue
+                pid = w.get("kCGWindowOwnerPID")
+                if isinstance(pid, int) and pid > 0:
+                    ra = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                    if ra is not None and ra.bundleIdentifier():
+                        bundle = str(ra.bundleIdentifier()).lower()
+                    break
+        except Exception:
+            bundle = ""
+        if not bundle:
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            bundle = str(app.bundleIdentifier()).lower() if app and app.bundleIdentifier() else ""
+        if bundle != "com.apple.iphonesimulator":
             raise CommandError("focus_required", "Click inside the iOS Simulator before sending text.", 409)
 
     def _clipboard(self, command, params):
