@@ -1,0 +1,150 @@
+{
+  "target": "ios-tablet",
+  "run_id": 46189716183,
+  "sha": "02a70c6a3fad629b5d00625e8f369b1e730b4b34",
+  "device": "iPad Air 13-inch (M3)",
+  "viewport": {
+    "width": 1024,
+    "height": 1366
+  },
+  "remote_perf": {
+    "compact_warm": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 467.6,
+        "p50": 673.92,
+        "p95": 883.08,
+        "p99": 974.58,
+        "max": 997.45,
+        "mean": 663.4,
+        "stddev": 154.19
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "max": 0.0,
+        "mean": 0.0,
+        "stddev": 0.0
+      },
+      "engines": []
+    },
+    "compact_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 367.91,
+        "p50": 437.83,
+        "p95": 885.73,
+        "p99": 1122.94,
+        "max": 1182.24,
+        "mean": 515.9,
+        "stddev": 238.83
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "max": 0.0,
+        "mean": 0.0,
+        "stddev": 0.0
+      },
+      "engines": []
+    },
+    "full_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 531.85,
+        "p50": 612.87,
+        "p95": 2062.76,
+        "p99": 2519.57,
+        "max": 2633.77,
+        "mean": 913.03,
+        "stddev": 653.17
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "max": 0.0,
+        "mean": 0.0,
+        "stddev": 0.0
+      },
+      "engines": []
+    }
+  },
+  "issue_5_scope": true,
+  "home_engine": null,
+  "home_extract_ms": 0.0,
+  "file_picker_nav_mode": "scroll_into_view",
+  "picker_engine": null,
+  "picker_escalated_from": null,
+  "picker_extract_ms": 0.0,
+  "picker_node_count": 171,
+  "picker_sample_labels": [
+    "NativeCmpKit",
+    "Files",
+    "dismiss popup",
+    "Cancel",
+    "Cancel",
+    "More",
+    "Back",
+    "Forward",
+    "Recents",
+    "Icons",
+    "Search",
+    "Recents",
+    "Shared",
+    "Locations",
+    "iCloud Drive",
+    "On My iPad",
+    "Tags",
+    "Red",
+    "Orange",
+    "Yellow",
+    "Green",
+    "Blue",
+    "Purple",
+    "Gray",
+    "Vertical scroll bar, 2 pages"
+  ],
+  "picker_nav_steps": [
+    "clicked:On My iPad",
+    "clicked_file:kira-fixture, txt, 9:09\u202fPM, 63 bytes"
+  ],
+  "after_labels": [
+    "NativeCmpKit",
+    "Back",
+    "File Picker",
+    "File selection using platform-native file pickers.",
+    "Dialog title",
+    "Initial directory",
+    "System default",
+    "Change",
+    "File type",
+    "Select multiple files?",
+    "Off",
+    "Pick Files",
+    "Pick Directory",
+    "Files picked (1):",
+    "kira-fixture.txt",
+    "file:///Users/runner/Library/Developer/CoreSimulator/Devices/D34886BC-2DC3-4857-B532-7FCC22886CC8/data/Containers/Data/Application/92E7AD6D-1485-4227-80E3-FD3B30F942A1/tmp/io.github.apdelrahman1911.nativecmpkit.sample-Inbox/kira-fixture.txt",
+    "63 bytes whole; 63 streamed in 64 KB chunks",
+    "Dialog title",
+    "Change",
+    "All",
+    "Image",
+    "Video",
+    "Audio",
+    "PDF",
+    "Document"
+  ],
+  "picker_selected_ok": true,
+  "screenshot_ok": true,
+  "pass": false
+}

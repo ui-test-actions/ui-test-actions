@@ -307,5 +307,117 @@ class TestDiffNullTrimming(unittest.TestCase):
         self.assertNotIn("occluded", added)
 
 
+class TestIssue13InitialCaptureRecovery(unittest.TestCase):
+    def test_initial_capture_retries_transient_timeout_and_succeeds(self):
+        import subprocess
+        import session as session_mod
+
+        fake_session = MagicMock()
+        fake_session.capture.side_effect = [
+            subprocess.TimeoutExpired(["xcrun", "simctl"], 45),
+            RuntimeError("CoreSimulator framebuffer temporarily busy"),
+            b"\x89PNG\r\n\x1a\nok",
+        ]
+        with patch("session.time.sleep", return_value=None):
+            res = session_mod._initial_capture(fake_session, 120, lambda: False)
+        self.assertEqual(res, b"\x89PNG\r\n\x1a\nok")
+        self.assertEqual(fake_session.capture.call_count, 3)
+
+    def test_initial_capture_raises_terminal_diagnostic_on_persistent_failure(self):
+        import subprocess
+        import session as session_mod
+
+        fake_session = MagicMock()
+        fake_session.capture.side_effect = subprocess.TimeoutExpired(["xcrun", "simctl"], 45)
+        with patch("session.time.sleep", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                session_mod._initial_capture(fake_session, 120, lambda: False)
+        self.assertIn("Initial screenshot capture failed after 4 attempt(s)", str(ctx.exception))
+        self.assertEqual(fake_session.capture.call_count, 4)
+
+    def test_initial_capture_stops_immediately_when_cancelled(self):
+        import session as session_mod
+
+        fake_session = MagicMock()
+        with self.assertRaises(RuntimeError) as ctx:
+            session_mod._initial_capture(fake_session, 120, lambda: True)
+        self.assertIn("cancelled", str(ctx.exception).lower())
+        fake_session.capture.assert_not_called()
+
+
+class TestIssue14IosBackgroundTransition(unittest.TestCase):
+    def _make_sim(self):
+        import os
+        from ios_axe import AxeSimulator
+
+        mobile = MagicMock()
+        mobile.device = "SIM-TEST-UDID"
+        mobile.app_ids = {"com.example.app"}
+        mobile._app_id.return_value = "com.example.app"
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, mobile)
+        sim.viewport = (402, 874)
+        return sim
+
+    def test_background_detects_stale_axe_serve_via_oneshot_and_resets_serve(self):
+        sim = self._make_sim()
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        sim._serve_proc = fake_proc
+        sim._last_engine = "axe_serve"
+
+        def fake_axe(*args, **kwargs):
+            if args == ("button", "home"):
+                return b"{}"
+            sim._last_engine = "axe_serve"
+            # Stale axe_serve keeps returning the old foreground app PID!
+            return json.dumps([{"pid": 4242, "frame": {"x": 0, "y": 0, "width": 402, "height": 874}}]).encode()
+
+        def fake_oneshot(*args, **kwargs):
+            sim._last_engine = "axe_oneshot"
+            # One-shot immediately sees SpringBoard (PID 999), not app PID 4242!
+            return json.dumps([{"pid": 999, "frame": {"x": 0, "y": 0, "width": 402, "height": 874}}]).encode()
+
+        sim.axe = MagicMock(side_effect=fake_axe)
+        sim._axe_oneshot = MagicMock(side_effect=fake_oneshot)
+        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+            res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1500})
+        self.assertTrue(res["backgrounded"])
+        self.assertEqual(res["state"], "background")
+        self.assertFalse(res["transition_pending"])
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["verification_source"], "axe_oneshot")
+        # Stale serve process was reset so subsequent calls start fresh on SpringBoard
+        self.assertIsNone(sim._serve_proc)
+        fake_proc.stdin.close.assert_called_once()
+
+    def test_background_reports_transition_pending_when_hierarchy_unavailable(self):
+        from automation import CommandError
+
+        sim = self._make_sim()
+        sim.axe = MagicMock(return_value=b"{}")
+        sim.observe = MagicMock(side_effect=CommandError("driver_not_ready", "AXe busy", 503))
+        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+            res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1000})
+        self.assertFalse(res["backgrounded"])
+        self.assertEqual(res["state"], "transition_pending")
+        self.assertTrue(res["transition_pending"])
+        self.assertFalse(res["verified"])
+
+    def test_background_reports_transition_pending_when_app_remains_foreground(self):
+        sim = self._make_sim()
+        sim.axe = MagicMock(return_value=b"{}")
+        sim.observe = MagicMock(return_value=[{"pid": 4242, "frame": {"x": 0, "y": 0, "width": 402, "height": 874}}])
+        sim._last_engine = "axe_oneshot"
+        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+            res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1000})
+        self.assertFalse(res["backgrounded"])
+        self.assertEqual(res["state"], "foreground")
+        self.assertTrue(res["transition_pending"])
+        self.assertFalse(res["verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

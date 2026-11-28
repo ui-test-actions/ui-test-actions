@@ -1611,10 +1611,22 @@ class MobileDriver:
         if command in ("app.background", "app.suspend"):
             before = self._android_app_status(identifier)
             self.shell("input", "keyevent", "KEYCODE_HOME")
-            time.sleep(0.35)
+            timeout_s = max(0.5, min(15.0, float(params.get("timeout_ms", 3000)) / 1000.0))
+            deadline = time.monotonic() + timeout_s
+            time.sleep(0.15)
             after = self._android_app_status(identifier)
-            return {"id": identifier, "pid": after.get("pid") or before.get("pid"),
-                    "state": after["state"], "backgrounded": not after["foreground"]}
+            while after["foreground"] and time.monotonic() < deadline:
+                time.sleep(0.15)
+                after = self._android_app_status(identifier)
+            bg_ok = not after["foreground"]
+            return {
+                "id": identifier,
+                "pid": after.get("pid") or before.get("pid"),
+                "state": after["state"],
+                "backgrounded": bg_ok,
+                "transition_pending": not bg_ok,
+                "verified": bg_ok,
+            }
         if command in ("app.foreground", "app.resume"):
             component = self._android_resolve_launcher(identifier)
             if b"Status: ok" not in self.shell("am", "start", "-W", "-n", component):

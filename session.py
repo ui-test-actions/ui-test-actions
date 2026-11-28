@@ -715,6 +715,39 @@ def load_driver(backend, target, *, checked_ios_device=None):
     return DesktopApps(DesktopDriver(backend, target), os.environ.get("UI_TEST_DESKTOP_APPS", "{}"))
 
 
+def _initial_capture(session, startup_timeout, cancelled):
+    """Capture the initial frame within the startup budget, retrying transient framebuffer errors."""
+    budget = max(15.0, min(float(startup_timeout), 180.0))
+    deadline = time.monotonic() + budget
+    max_attempts = 4
+    backoffs = (1.0, 2.0, 4.0)
+    last_error = None
+    for attempt in range(1, max_attempts + 1):
+        if cancelled():
+            raise RuntimeError("Session startup was cancelled.")
+        try:
+            return session.capture()
+        except (subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+            last_error = error
+            remaining = deadline - time.monotonic()
+            if attempt >= max_attempts or remaining <= 0.5:
+                raise RuntimeError(
+                    f"Initial screenshot capture failed after {attempt} attempt(s): {error}"
+                ) from error
+            delay = min(backoffs[min(attempt - 1, len(backoffs) - 1)], remaining)
+            print(
+                f"Initial screenshot capture attempt {attempt}/{max_attempts} failed ({error}); "
+                f"retrying in {delay:.1f}s within startup budget...",
+                flush=True,
+            )
+            sleep_until = time.monotonic() + delay
+            while time.monotonic() < sleep_until:
+                if cancelled():
+                    raise RuntimeError("Session startup was cancelled.")
+                time.sleep(min(0.25, max(0.0, sleep_until - time.monotonic())))
+    raise RuntimeError(f"Initial screenshot capture failed: {last_error}")
+
+
 def main(control):
     signal.signal(signal.SIGTERM, stop)
     target = os.environ["UI_TEST_TARGET"]
@@ -832,11 +865,11 @@ def main(control):
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease) as session:
                 session.startup = startup_observation
-                session.capture()
+                cancelled = (control / "stop").exists
+                _initial_capture(session, startup, cancelled)
                 serving = threading.Thread(target=session.serve_forever, daemon=True)
                 serving.start()
                 try:
-                    cancelled = (control / "stop").exists
                     address = transport.start(session, cancelled)
                     if cancelled():
                         raise RuntimeError("Session startup was cancelled.")

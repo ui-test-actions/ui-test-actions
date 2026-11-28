@@ -1,0 +1,94 @@
+{
+  "target": "android-tablet",
+  "run_id": 46184025794,
+  "sha": "d1a87b314ce94ca3ff55126b7470c62b62939efe",
+  "session_id": "1b87e624ea0390377c1f8f92",
+  "remote_perf": {
+    "compact_warm": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 164.14,
+        "p50": 182.27,
+        "p95": 228.4,
+        "p99": 229.85,
+        "max": 230.21,
+        "mean": 190.88,
+        "stddev": 25.23
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 284.0,
+        "p50": 284.0,
+        "p95": 284.0,
+        "p99": 284.0,
+        "max": 284.0,
+        "mean": 284.0,
+        "stddev": 0.0
+      },
+      "engines": [
+        "a11y_daemon"
+      ]
+    },
+    "compact_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 186.51,
+        "p50": 236.47,
+        "p95": 304.49,
+        "p99": 317.96,
+        "max": 321.33,
+        "mean": 236.56,
+        "stddev": 46.36
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 6.0,
+        "p50": 29.5,
+        "p95": 93.6,
+        "p99": 105.12,
+        "max": 108.0,
+        "mean": 35.7,
+        "stddev": 33.62
+      },
+      "engines": [
+        "a11y_daemon"
+      ]
+    },
+    "full_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 185.19,
+        "p50": 222.7,
+        "p95": 266.89,
+        "p99": 267.97,
+        "max": 268.25,
+        "mean": 225.61,
+        "stddev": 30.3
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 4.0,
+        "p50": 30.0,
+        "p95": 59.1,
+        "p99": 59.82,
+        "max": 60.0,
+        "mean": 31.4,
+        "stddev": 21.98
+      },
+      "engines": [
+        "a11y_daemon"
+      ]
+    }
+  },
+  "issue_5_scope": true,
+  "issue_6_dialog_nodes": 16,
+  "issue_6_labels": [
+    "Alert Dialog",
+    "This is a native alert dialog from Kira",
+    "Ok",
+    "Cancel"
+  ],
+  "swipe_method": "daemon_inject",
+  "engine": "a11y_daemon",
+  "pass": true
+}

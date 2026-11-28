@@ -1,0 +1,214 @@
+{
+  "benchmark": "desktop_windows_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T19:45:45Z",
+  "host": {
+    "os": "Windows",
+    "os_release": "2025Server",
+    "os_version": "10.0.26100",
+    "machine": "AMD64",
+    "python": "3.12.10",
+    "cpu_count": 4,
+    "node": "v22.23.5"
+  },
+  "target": "windows",
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "target": "windows",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1-5-gf0f5e71",
+      "commit": "f0f5e7192f444857495e7c12f987351985a74494",
+      "cold_startup_ms": 31945.18,
+      "warm_startup_ms": 146.4,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 7.26,
+        "p50": 9.27,
+        "p95": 19.19,
+        "p99": 34.64,
+        "max": 38.5,
+        "mean": 10.85,
+        "stddev": 7.73,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "native_extract_ms": {
+        "n": 15,
+        "min": 0.0,
+        "p50": 15.0,
+        "p95": 20.5,
+        "p99": 28.9,
+        "max": 31.0,
+        "mean": 9.47,
+        "stddev": 9.92
+      },
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 6.36,
+        "p50": 8.64,
+        "p95": 9.71,
+        "p99": 9.83,
+        "max": 9.86,
+        "mean": 8.33,
+        "stddev": 1.19,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_warm_ms": {
+        "n": 15,
+        "min": 6.52,
+        "p50": 6.66,
+        "p95": 6.91,
+        "p99": 7.0,
+        "max": 7.02,
+        "mean": 6.69,
+        "stddev": 0.13,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 6.17,
+        "p50": 6.59,
+        "p95": 7.61,
+        "p99": 7.95,
+        "max": 8.03,
+        "mean": 6.65,
+        "stddev": 0.51,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 6.02,
+        "p50": 6.12,
+        "p95": 6.47,
+        "p99": 6.67,
+        "max": 6.72,
+        "mean": 6.2,
+        "stddev": 0.17,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 1.16,
+        "p50": 1.24,
+        "p95": 13.16,
+        "p99": 20.9,
+        "max": 22.83,
+        "mean": 3.4,
+        "stddev": 6.83,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 62.3,
+        "p50": 62.94,
+        "p95": 63.46,
+        "p99": 63.48,
+        "max": 63.48,
+        "mean": 62.98,
+        "stddev": 0.48,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "settle_ms": {
+        "n": 5,
+        "min": 213.26,
+        "p50": 213.58,
+        "p95": 214.0,
+        "p99": 214.08,
+        "max": 214.09,
+        "mean": 213.6,
+        "stddev": 0.32,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 214.7,
+        "p50": 215.22,
+        "p95": 215.32,
+        "p99": 215.32,
+        "max": 215.32,
+        "mean": 215.14,
+        "stddev": 0.26,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 1221,
+          "chars": 1221,
+          "cl100k_base": 476,
+          "o200k_base": 476
+        },
+        "compact_snapshot": {
+          "bytes": 667,
+          "chars": 667,
+          "cl100k_base": 249,
+          "o200k_base": 249
+        },
+        "diff_snapshot": {
+          "bytes": 435,
+          "chars": 435,
+          "cl100k_base": 150,
+          "o200k_base": 150
+        }
+      },
+      "resources": {
+        "pids": [
+          7484
+        ],
+        "rss_mb": 48.98,
+        "cpu_pct": null
+      },
+      "network_total": {
+        "requests": 106,
+        "tx_bytes": 13286,
+        "rx_bytes": 61373
+      }
+    },
+    "agent-device": {
+      "tool": "agent-device",
+      "target": "windows",
+      "status": "unsupported",
+      "note": "agent-device does not support Windows desktop automation."
+    },
+    "maestro": {
+      "tool": "Maestro",
+      "target": "windows",
+      "status": "unsupported",
+      "note": "Maestro targets Android, iOS, and Web; desktop OS automation is unsupported."
+    }
+  }
+}

@@ -1,0 +1,290 @@
+{
+  "benchmark": "android_competitive_benchmark",
+  "timestamp_utc": "2026-11-28T20:01:34Z",
+  "host": {
+    "os": "Linux",
+    "os_release": "7.0.0-1018-aws",
+    "os_version": "#19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026",
+    "machine": "x86_64",
+    "python": "3.12.16",
+    "cpu_count": 4,
+    "node": "v22.23.5",
+    "ram_gb": 15.33
+  },
+  "device": {
+    "serial": "emulator-5554",
+    "model": "sdk_gphone64_x86_64",
+    "api_level": "35",
+    "wm_size": "Physical size: 1080x2400",
+    "wm_density": "Physical density: 420",
+    "app_id": "io.github.apdelrahman1911.nativecmpkit.sample"
+  },
+  "repetitions": {
+    "snapshots": 15,
+    "actions": 10,
+    "workflows": 3
+  },
+  "results": {
+    "ui-test-actions": {
+      "tool": "ui-test-actions",
+      "mode": "runner-local (transport=local, loopback HTTP)",
+      "version": "v4.1.1-6-gd1a87b3",
+      "commit": "d1a87b314ce94ca3ff55126b7470c62b62939efe",
+      "driver": "a11y_daemon (AndroidAccessibilityDaemon)",
+      "cold_startup_ms": 18435.08,
+      "warm_startup_ms": 77.95,
+      "full_snapshot_ms": {
+        "n": 15,
+        "min": 41.25,
+        "p50": 151.65,
+        "p95": 317.39,
+        "p99": 364.94,
+        "max": 376.83,
+        "mean": 174.12,
+        "stddev": 86.18,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "native_extract_ms": {
+        "n": 15,
+        "min": 14.0,
+        "p50": 96.0,
+        "p95": 251.7,
+        "p99": 290.34,
+        "max": 300.0,
+        "mean": 102.13,
+        "stddev": 82.06
+      },
+      "driver_engine": "a11y_daemon",
+      "compact_snapshot_fresh_ms": {
+        "n": 15,
+        "min": 43.58,
+        "p50": 110.66,
+        "p95": 262.61,
+        "p99": 355.06,
+        "max": 378.17,
+        "mean": 142.43,
+        "stddev": 80.13,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "compact_snapshot_warm_ms": {
+        "n": 15,
+        "min": 3.97,
+        "p50": 7.71,
+        "p95": 46.56,
+        "p99": 47.05,
+        "max": 47.17,
+        "mean": 14.68,
+        "stddev": 16.5,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "diff_ms": {
+        "n": 15,
+        "min": 8.56,
+        "p50": 48.15,
+        "p95": 49.0,
+        "p99": 49.04,
+        "max": 49.05,
+        "mean": 38.15,
+        "stddev": 17.45,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "lookup_ms": {
+        "n": 15,
+        "min": 5.02,
+        "p50": 46.83,
+        "p95": 48.95,
+        "p99": 49.3,
+        "max": 49.39,
+        "mean": 41.67,
+        "stddev": 14.83,
+        "attempts": 15,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "click_ms": {
+        "n": 10,
+        "min": 32.88,
+        "p50": 42.97,
+        "p95": 72.0,
+        "p99": 73.48,
+        "max": 73.85,
+        "mean": 47.09,
+        "stddev": 14.29,
+        "attempts": 10,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "scroll_ms": {
+        "n": 5,
+        "min": 339.21,
+        "p50": 747.33,
+        "p95": 892.87,
+        "p99": 900.0,
+        "max": 901.78,
+        "mean": 639.74,
+        "stddev": 273.86,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "screenshot_ms": {
+        "n": 5,
+        "min": 290.27,
+        "p50": 384.61,
+        "p95": 993.98,
+        "p99": 1111.86,
+        "max": 1141.33,
+        "mean": 509.16,
+        "stddev": 356.34,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "settle_ms": {
+        "n": 5,
+        "min": 86.06,
+        "p50": 121.62,
+        "p95": 187.72,
+        "p99": 197.06,
+        "max": 199.4,
+        "mean": 131.22,
+        "stddev": 43.06,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "action_to_stable_obs_ms": {
+        "n": 5,
+        "min": 122.1,
+        "p50": 161.47,
+        "p95": 218.9,
+        "p99": 226.45,
+        "max": 228.33,
+        "mean": 167.36,
+        "stddev": 40.46,
+        "attempts": 5,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "text_input_ms": {
+        "n": 0,
+        "error": "HTTP 404 (element_not_found)"
+      },
+      "workflow_6step_ms": {
+        "n": 0,
+        "min": null,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "max": null,
+        "mean": null,
+        "stddev": null,
+        "attempts": 3,
+        "failures": 3,
+        "retries": 0,
+        "failure_rate": 1.0,
+        "retry_rate": 0.0,
+        "last_error": "ClientError: HTTP 404 (target_not_found)"
+      },
+      "workflow_network": {
+        "requests_total": 10,
+        "requests_per_run": 3.3,
+        "tx_bytes_total": 1784,
+        "rx_bytes_total": 82395
+      },
+      "workflow_batch_ms": {
+        "n": 3,
+        "min": 6878.52,
+        "p50": 6903.12,
+        "p95": 8229.19,
+        "p99": 8347.06,
+        "max": 8376.53,
+        "mean": 7386.06,
+        "stddev": 857.86,
+        "attempts": 3,
+        "failures": 0,
+        "retries": 0,
+        "failure_rate": 0.0,
+        "retry_rate": 0.0
+      },
+      "tokens": {
+        "full_snapshot": {
+          "bytes": 70629,
+          "chars": 70623,
+          "cl100k_base": 21362,
+          "o200k_base": 21491
+        },
+        "compact_snapshot": {
+          "bytes": 4151,
+          "chars": 4123,
+          "cl100k_base": 1234,
+          "o200k_base": 1236
+        },
+        "diff_snapshot": {
+          "bytes": 436,
+          "chars": 436,
+          "cl100k_base": 148,
+          "o200k_base": 148
+        },
+        "repeated_5x_compact_plus_diffs": {
+          "bytes": 5895,
+          "chars": 5867,
+          "cl100k_base": 1826,
+          "o200k_base": 1828
+        },
+        "workflow_6step_compact_diff": {
+          "bytes": 4151,
+          "chars": 4123,
+          "cl100k_base": 1230,
+          "o200k_base": 1232
+        },
+        "workflow_6step_full_equivalent": {
+          "bytes": 70673,
+          "chars": 70667,
+          "cl100k_base": 21366,
+          "o200k_base": 21495
+        }
+      },
+      "resources": {
+        "pids": [
+          2734
+        ],
+        "rss_mb": 39.4,
+        "cpu_pct": 0.8
+      },
+      "network_total": {
+        "requests": 126,
+        "tx_bytes": 18691,
+        "rx_bytes": 1250727
+      }
+    }
+  }
+}

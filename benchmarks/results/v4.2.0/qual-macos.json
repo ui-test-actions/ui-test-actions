@@ -1,0 +1,98 @@
+{
+  "target": "macos",
+  "run_id": 46184025259,
+  "sha": "d1a87b314ce94ca3ff55126b7470c62b62939efe",
+  "session_id": "814ba26b1866d3f554952708",
+  "windows_count": 2,
+  "focus": {
+    "focused": true,
+    "verified": true,
+    "window_id": "mac:1266:636f6b01",
+    "process_id": 1266,
+    "frontmost_pid": 1266,
+    "method": "cocoa_ax"
+  },
+  "remote_perf": {
+    "compact_warm": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 166.12,
+        "p50": 182.09,
+        "p95": 212.55,
+        "p99": 217.14,
+        "max": 218.29,
+        "mean": 187.8,
+        "stddev": 16.07
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 14.11,
+        "p50": 22.33,
+        "p95": 38.52,
+        "p99": 38.54,
+        "max": 38.55,
+        "mean": 25.22,
+        "stddev": 10.25
+      },
+      "engines": [
+        "macos_ax"
+      ]
+    },
+    "compact_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 165.52,
+        "p50": 171.0,
+        "p95": 190.66,
+        "p99": 194.88,
+        "max": 195.94,
+        "mean": 175.17,
+        "stddev": 9.88
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 12.28,
+        "p50": 16.05,
+        "p95": 32.15,
+        "p99": 33.95,
+        "max": 34.4,
+        "mean": 18.93,
+        "stddev": 7.54
+      },
+      "engines": [
+        "macos_ax"
+      ]
+    },
+    "full_fresh": {
+      "client_e2e_ms": {
+        "n": 10,
+        "min": 166.27,
+        "p50": 173.1,
+        "p95": 252.81,
+        "p99": 292.68,
+        "max": 302.65,
+        "mean": 188.55,
+        "stddev": 41.27
+      },
+      "server_extract_ms": {
+        "n": 10,
+        "min": 9.83,
+        "p50": 16.93,
+        "p95": 93.66,
+        "p99": 138.78,
+        "max": 150.06,
+        "mean": 30.08,
+        "stddev": 42.44
+      },
+      "engines": [
+        "macos_ax"
+      ]
+    }
+  },
+  "issue_5_scope": true,
+  "engine": "macos_ax",
+  "extract_ms": 14.36,
+  "node_count": 7,
+  "has_parent_id": true,
+  "pass": true
+}
