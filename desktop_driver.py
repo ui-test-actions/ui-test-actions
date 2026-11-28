@@ -1071,8 +1071,25 @@ class MacAccessibility:
                         child_idx += 1
             return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
+    def _is_regular_app_pid(self, pid):
+        """Return True when pid belongs to a regular foreground-capable macOS application."""
+        try:
+            ra_cls = getattr(self.appkit, "NSRunningApplication", None)
+            reg_policy = getattr(self.appkit, "NSApplicationActivationPolicyRegular", 0)
+            if ra_cls is None:
+                return True
+            ra = ra_cls.runningApplicationWithProcessIdentifier_(pid)
+            if ra is None:
+                return False
+            policy_fn = getattr(ra, "activationPolicy", None)
+            if policy_fn is None:
+                return True
+            return policy_fn() == reg_policy
+        except Exception:
+            return True
+
     def _cg_normal_window_pids(self):
-        """Return live on-screen normal-layer (layer 0) (pid, owner_name) pairs ordered front-to-back via WindowServer."""
+        """Return live on-screen normal-layer (layer 0) regular-app (pid, owner_name) pairs ordered front-to-back."""
         cg = getattr(self, "quartz", None) or self.ax
         fn = getattr(cg, "CGWindowListCopyWindowInfo", None)
         if fn is None:
@@ -1095,7 +1112,7 @@ class MacAccessibility:
                 if float(b.get("Width", 0) or 0) <= 1 or float(b.get("Height", 0) or 0) <= 1:
                     continue
                 owner_pid = w.get("kCGWindowOwnerPID")
-                if isinstance(owner_pid, int) and owner_pid > 0:
+                if isinstance(owner_pid, int) and owner_pid > 0 and self._is_regular_app_pid(owner_pid):
                     out.append((owner_pid, str(w.get("kCGWindowOwnerName") or "")))
             return out
         except Exception:
@@ -1108,7 +1125,7 @@ class MacAccessibility:
         with self.objc.autorelease_pool():
             candidate_pids = []
             seen_pids = set()
-            # Include live WindowServer normal-window PIDs first so newly launched apps are never
+            # Include live WindowServer regular-app PIDs first so newly launched apps are never
             # missed when NSWorkspace.runningApplications() has not pumped an NSRunLoop.
             for cg_pid, _ in self._cg_normal_window_pids():
                 if cg_pid not in seen_pids:
@@ -1130,6 +1147,9 @@ class MacAccessibility:
                 for window in self.value(self.app(pid), "AXWindows") or ():
                     if time.monotonic() >= deadline or len(result) >= 100:
                         break
+                    role = self.value(window, "AXRole")
+                    if role is not None and role != "AXWindow":
+                        continue
                     identifier = f"mac:{pid}:{hash(window) & 0xffffffffffffffff:x}"
                     self.known_windows[identifier] = (pid, window)
                     result.append({
