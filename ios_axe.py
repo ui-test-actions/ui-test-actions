@@ -606,33 +606,88 @@ class AxeSimulator:
     def type_text(self, text):
         return self.execute("text.insert", {"text": text})
 
-    def keyboard_visible(self):
-        tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+    @staticmethod
+    def _detect_keyboard(tree, viewport):
         for node in tree["nodes"]:
             if node.get("role") == "keyboard" and node.get("visible"):
-                return {"visible": True, "bounds": node.get("bounds")}
-        return {"visible": False, "bounds": None}
+                return {"visible": True, "bounds": node.get("bounds"), "docked_offscreen": False}
+        qwerty = {"q", "w", "e", "r", "t", "y", "a", "s", "d", "f"}
+        visible_boxes = []
+        offscreen_found = False
+        matched_keys = set()
+        has_predictions = False
+        vh = viewport[1] if viewport else 0
+        for node in tree["nodes"]:
+            lbl = node.get("label") or ""
+            role = node.get("role")
+            if lbl == "Typing Predictions":
+                has_predictions = True
+                if node.get("visible") and node.get("bounds"):
+                    visible_boxes.append(node["bounds"])
+                elif node.get("raw_bounds") and vh and node["raw_bounds"]["y"] >= vh:
+                    offscreen_found = True
+            elif role == "button" and lbl in qwerty:
+                matched_keys.add(lbl)
+                if node.get("visible") and node.get("bounds"):
+                    visible_boxes.append(node["bounds"])
+                elif node.get("raw_bounds") and vh and node["raw_bounds"]["y"] >= vh:
+                    offscreen_found = True
+        if len(matched_keys) >= 4 or has_predictions:
+            if visible_boxes:
+                min_x = min(b["x"] for b in visible_boxes)
+                min_y = min(b["y"] for b in visible_boxes)
+                max_x = max(b["x"] + b["width"] for b in visible_boxes)
+                max_y = max(b["y"] + b["height"] for b in visible_boxes)
+                return {
+                    "visible": True,
+                    "bounds": {"x": min_x, "y": min_y, "width": max_x - min_x, "height": max_y - min_y},
+                    "docked_offscreen": False,
+                }
+            if offscreen_found:
+                return {"visible": False, "bounds": None, "docked_offscreen": True}
+        return {"visible": False, "bounds": None, "docked_offscreen": False}
+
+    def keyboard_visible(self):
+        tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+        info = self._detect_keyboard(tree, self.viewport)
+        out = {"visible": info["visible"], "bounds": info["bounds"]}
+        if info["docked_offscreen"]:
+            out["docked_offscreen"] = True
+        return out
 
     def dismiss_keyboard(self):
-        kb = self.keyboard_visible()
-        if not kb["visible"]:
-            return {"dismissed": True, "was_visible": False}
-        # First try tapping Done/Search/Return/Hide keyboard key if present, else press Return/Escape.
         tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
-        for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
-            for node in tree["nodes"]:
-                if node.get("visible") and node.get("label") == label and node.get("bounds"):
-                    b = node["bounds"]
-                    self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
-                    time.sleep(0.2)
-                    if not self.keyboard_visible()["visible"]:
-                        return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
-        try:
-            self.key(["escape"])
-        except (CommandError, RuntimeError):
-            pass
-        time.sleep(0.2)
-        return {"dismissed": not self.keyboard_visible()["visible"], "was_visible": True, "method": "escape"}
+        kb = self._detect_keyboard(tree, self.viewport)
+        if not kb["visible"] and not kb["docked_offscreen"]:
+            return {"dismissed": True, "was_visible": False}
+        # First try tapping visible Done/Hide keyboard/Search/Return key if present onscreen.
+        if kb["visible"]:
+            for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+                for node in tree["nodes"]:
+                    if node.get("visible") and node.get("label") == label and node.get("bounds"):
+                        b = node["bounds"]
+                        self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
+                        time.sleep(0.25)
+                        after = self._detect_keyboard(
+                            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+                        )
+                        if not after["visible"] and not after["docked_offscreen"]:
+                            return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+        for key_name in ("return", "escape"):
+            try:
+                self.key([key_name])
+            except (CommandError, RuntimeError):
+                continue
+            time.sleep(0.25)
+            after = self._detect_keyboard(
+                source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+            )
+            if not after["visible"] and not after["docked_offscreen"]:
+                return {"dismissed": True, "was_visible": kb["visible"], "method": key_name}
+        after = self._detect_keyboard(
+            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+        )
+        return {"dismissed": not after["visible"], "was_visible": kb["visible"], "method": "escape"}
 
     def adjust_slider(self, node, percent):
         """Try AXe native slider command when uniquely named/ID'd, else fall back to multi-step drag."""

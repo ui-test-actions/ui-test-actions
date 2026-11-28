@@ -47,6 +47,7 @@ class Client:
     def __init__(self, connection, token_file, access_file=None, *, timeout=38, retries=2):
         self.origin, self.opener = open_origin(connection)
         self.session_id = connection.get("session_id")
+        self._identified = None
         self.timeout = timeout
         self.default_retries = retries
         token = Path(token_file).read_text(encoding="utf-8").strip()
@@ -135,10 +136,13 @@ class Client:
                     ) from None
                 time.sleep(0.5 * (attempt + 1))
 
-    def identify(self):
+    def identify(self, *, force=False):
+        if not force and self._identified is not None:
+            return self._identified
         data = json.loads(self.fetch("/v1/session"))
         if self.session_id and data["id"] != self.session_id:
             raise ClientError("The endpoint returned a different session.")
+        self._identified = data
         return data
 
     def health(self):

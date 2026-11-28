@@ -126,6 +126,10 @@ def parse_android_windows(text):
     focus_match = re.search(r"mCurrentFocus=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}]+)\}", text)
     if focus_match:
         current_focus = focus_match[1].strip()
+    focused_app = ""
+    fapp_match = re.search(r"mFocusedApp=ActivityRecord\{[0-9a-fA-F]+\s+u\d+\s+([^\s}]+)", text)
+    if fapp_match:
+        focused_app = fapp_match[1].strip()
     blocks = re.split(r"(?m)^\s*Window #(\d+)\s+Window\{([0-9a-fA-F]+)\s+u\d+\s+([^}]+)\}:", text)
     # blocks: [prefix, num, handle, title, body, num, handle, title, body, ...]
     total = (len(blocks) - 1) // 4
@@ -140,7 +144,7 @@ def parse_android_windows(text):
         owner = pkg_match[1] if pkg_match else title.split("/", 1)[0]
         ty_match = re.search(r"\bty=([A-Z0-9_]+)", body)
         ty = ty_match[1] if ty_match else "APPLICATION"
-        frame_match = re.search(r"mFrame=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", body)
+        frame_match = re.search(r"(?:mFrame|frame|containing)=\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]", body)
         bounds = None
         if frame_match:
             x, y, r, b = map(int, frame_match.groups())
@@ -163,7 +167,11 @@ def parse_android_windows(text):
             wtype = "system_ui"
         else:
             wtype = "application"
-        focused = bool(current_focus and title == current_focus)
+        focused = bool(
+            (current_focus and title == current_focus)
+            or (focused_app and focused_app in title)
+            or "mHasFocus=true" in body
+        )
         modal = wtype == "dialog" or (focused and "permissioncontroller" in owner)
         windows.append({
             "id": f"android:win:{handle}",
@@ -178,6 +186,15 @@ def parse_android_windows(text):
             "dismissible": modal or wtype in ("dialog", "system_ui"),
         })
     windows.sort(key=lambda w: w["z_order"])
+    if windows and not any(w["active"] for w in windows):
+        # Fallback when dumpsys window windows omits mCurrentFocus (e.g. Android 15): mark topmost interactive window active.
+        for w in reversed(windows):
+            if w["type"] in ("application", "dialog") or (
+                w["type"] == "system_ui" and w["owner_app"] != "com.android.systemui"
+            ):
+                w["active"] = True
+                w["focused"] = True
+                break
     return windows
 
 
@@ -720,13 +737,19 @@ class MobileDriver:
     def _android_keyboard_visible(self):
         try:
             raw = self.shell("dumpsys", "input_method", timeout=5).decode("utf-8", errors="replace")
-            visible = "mInputShown=true" in raw
+            input_view_shown = "mIsInputViewShown=true" in raw
+            input_shown = "mInputShown=true" in raw
             bounds = None
-            if visible:
-                for win in self._android_windows():
-                    if win["type"] == "keyboard":
-                        bounds = win.get("bounds")
-                        break
+            for win in self._android_windows():
+                if win["type"] == "keyboard" and win.get("bounds") and win["bounds"].get("height", 0) > 0:
+                    bounds = win["bounds"]
+                    break
+            # SessionIme is headless (onEvaluateInputViewShown=false), so bare mInputShown=true
+            # without an actual visible InputMethod view/window must not be treated as a visible keyboard.
+            if self.ime and self.ime.active:
+                visible = bool(input_view_shown or bounds is not None)
+            else:
+                visible = bool(input_view_shown or (input_shown and bounds is not None))
             return {"visible": visible, "bounds": bounds}
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return {"visible": False, "bounds": None}
@@ -734,11 +757,24 @@ class MobileDriver:
     def _android_keyboard_dismiss(self):
         kb = self._android_keyboard_visible()
         if not kb["visible"]:
+            if self.ime and self.ime.active:
+                try:
+                    self.ime.execute("keyboard.dismiss")
+                except (CommandError, RuntimeError):
+                    pass
             return {"dismissed": True, "was_visible": False}
+        if self.ime and self.ime.active:
+            try:
+                self.ime.execute("keyboard.dismiss")
+            except (CommandError, RuntimeError):
+                pass
+            time.sleep(0.2)
+            after = self._android_keyboard_visible()
+            return {"dismissed": not after["visible"], "was_visible": True, "method": "session_ime"}
         self.shell("input", "keyevent", "KEYCODE_BACK")
         time.sleep(0.2)
         after = self._android_keyboard_visible()
-        return {"dismissed": not after["visible"], "was_visible": True}
+        return {"dismissed": not after["visible"], "was_visible": True, "method": "back_key"}
 
     def _snapshot(self, params=None):
         params = params or {}
@@ -748,8 +784,11 @@ class MobileDriver:
         window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
         include_hidden = params.get("include_hidden", True)
         try:
-            self.shell("uiautomator", "dump", path, timeout=14)
-            data = self.adb("exec-out", "cat", path, timeout=5)
+            script = (
+                f"uiautomator dump {quote(path)} >/dev/null 2>&1 && cat {quote(path)}; "
+                f"s=$?; rm -f {quote(path)}; exit $s"
+            )
+            data = self.adb("exec-out", "sh", "-c", script, timeout=16)
             return parse_android_tree(
                 data, windows=windows,
                 window_filter=None if scope == "all" else window_filter,
@@ -757,11 +796,6 @@ class MobileDriver:
             )
         except RuntimeError as error:
             raise CommandError("driver_not_ready", str(error), 503, retryable=True, retry_after_ms=400) from None
-        finally:
-            try:
-                self.shell("rm", "-f", path, timeout=3)
-            except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                pass
 
     def _android_current_rotation(self):
         try:
@@ -1050,7 +1084,11 @@ class MobileDriver:
                 self.shell("am", "force-stop", identifier)
             if command in {"app.launch", "app.restart"}:
                 component = self._android_resolve_launcher(identifier)
-                if b"Status: ok" not in self.shell("am", "start", "-W", "-n", component):
+                start_args = ["am", "start", "-W"]
+                if command == "app.restart":
+                    start_args.extend(("-f", "0x10008000"))
+                start_args.extend(("-n", component))
+                if b"Status: ok" not in self.shell(*start_args):
                     raise CommandError("app_launch_failed", "Android launcher activity did not start.", 502)
                 if params.get("wait_ready", False):
                     return self._android_wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))

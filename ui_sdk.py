@@ -22,8 +22,8 @@ class LiveUI:
                           Path(access_file) if access_file is not None else None,
                           timeout=timeout, retries=retries))
 
-    def identify(self):
-        return self.client.identify()
+    def identify(self, *, force: bool = False):
+        return self.client.identify(force=force)
 
     def health(self):
         return self.client.health()

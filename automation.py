@@ -516,7 +516,7 @@ class Automation:
         else:
             selector = params["selector"]
             current = self.capture_tree()
-            matched, _, _ = self._select_matches(current, selector)
+            matched, by_id, _ = self._select_matches(current, selector)
             if not matched:
                 raise CommandError("element_not_found", "No element matched the selector.", 404,
                                    details={"selector": selector, "snapshot_id": current["snapshot_id"],
@@ -528,22 +528,50 @@ class Automation:
                                        details={"selector": selector, "matched": len(matched), "index": index})
                 node = matched[index]
             elif len(matched) > 1:
-                actionable = [n for n in matched if is_actionable(n, self.session.size)]
-                if len(actionable) == 1:
-                    node = actionable[0]
-                elif require_actionable and not actionable:
-                    # All matching nodes are non-actionable (e.g. behind a modal, hidden, or disabled).
-                    node = matched[0]
+                # Collapse matches that belong to a single ancestor-descendant chain (e.g. a button
+                # and its inner text/image sharing the same label) while preserving ambiguity errors
+                # for genuinely distinct sibling controls.
+                matched_ids = {n["id"] for n in matched}
+                roots = []
+                for candidate in matched:
+                    cur_parent = candidate.get("parent_id")
+                    has_matched_ancestor = False
+                    seen = set()
+                    while cur_parent and cur_parent not in seen:
+                        seen.add(cur_parent)
+                        if cur_parent in matched_ids:
+                            has_matched_ancestor = True
+                            break
+                        parent_node = by_id.get(cur_parent)
+                        cur_parent = parent_node.get("parent_id") if parent_node else None
+                    if not has_matched_ancestor:
+                        roots.append(candidate)
+                if len(roots) == 1:
+                    interactive_roles = {"button", "switch", "checkbox", "radio", "tab", "menuitem",
+                                         "textbox", "slider", "combobox", "link", "chip"}
+                    preferred = [
+                        n for n in matched
+                        if (n.get("role") in interactive_roles or n.get("properties", {}).get("clickable"))
+                        and is_actionable(n, self.session.size)
+                    ]
+                    node = preferred[0] if preferred else roots[0]
                 else:
-                    raise CommandError(
-                        "ambiguous_selector",
-                        f"Selector matched {len(matched)} elements; narrow the selector or specify index.",
-                        409,
-                        details={"selector": selector, "matched": len(matched),
-                                 "snapshot_id": current["snapshot_id"],
-                                 "candidates": [{"id": n["id"], "role": n.get("role"), "label": n.get("label")}
-                                                for n in matched[:8]]},
-                    )
+                    actionable = [n for n in matched if is_actionable(n, self.session.size)]
+                    if len(actionable) == 1:
+                        node = actionable[0]
+                    elif require_actionable and not actionable:
+                        # All matching nodes are non-actionable (e.g. behind a modal, hidden, or disabled).
+                        node = matched[0]
+                    else:
+                        raise CommandError(
+                            "ambiguous_selector",
+                            f"Selector matched {len(matched)} elements; narrow the selector or specify index.",
+                            409,
+                            details={"selector": selector, "matched": len(matched),
+                                     "snapshot_id": current["snapshot_id"],
+                                     "candidates": [{"id": n["id"], "role": n.get("role"), "label": n.get("label")}
+                                                    for n in matched[:8]]},
+                        )
             else:
                 node = matched[0]
 
@@ -842,8 +870,8 @@ class Automation:
         node, _ = self._resolve_target_node(params, require_actionable=True)
         x, y, _ = self._clipped_center(node)
         self.dispatch("pointer.click", {"x": x, "y": y})
+        time.sleep(0.18)
         if params.get("verify_focus"):
-            time.sleep(0.1)
             tree = self.capture_tree()
             refreshed = next((n for n in tree["nodes"] if n.get("id") == node["id"]), None)
             if refreshed and refreshed.get("properties", {}).get("focused") is False:

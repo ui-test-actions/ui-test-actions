@@ -550,6 +550,116 @@ class LiveSessionV4Tests(unittest.TestCase):
         restarted = self.ui.action("app.launch", {"id": "io.test.showcase"})["result"]
         self.assertNotEqual(restarted["pid"], killed["previous_pid"])
 
+    def test_parent_child_same_label_disambiguates_while_siblings_remain_ambiguous(self):
+        # Add a button with a child text node sharing the exact same label ("Tap me")
+        orig_nodes = self.driver._nodes
+
+        def extended_nodes():
+            nodes = orig_nodes()
+            nodes.append({
+                "id": "tap_btn", "parent_id": "scroller", "role": "button", "native_role": "AXButton",
+                "name": "Tap me", "label": "Tap me", "text": "", "visible": True, "enabled": True,
+                "bounds": {"x": 20, "y": 360, "width": 200, "height": 44},
+                "window_id": "win:0", "properties": {"clickable": True}, "actions": ["click"],
+            })
+            nodes.append({
+                "id": "tap_btn.0", "parent_id": "tap_btn", "role": "text", "native_role": "AXStaticText",
+                "name": "Tap me", "label": "Tap me", "text": "Tap me", "visible": True, "enabled": True,
+                "bounds": {"x": 40, "y": 366, "width": 160, "height": 32},
+                "window_id": "win:0", "properties": {}, "actions": [],
+            })
+            return nodes
+
+        self.driver._nodes = extended_nodes
+        # Parent-child same-label resolves cleanly to tap_btn without 409
+        res = self.ui.click({"label": "Tap me"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.driver.clicks, 1)
+        # Distinct sibling switches still raise 409 ambiguous_selector
+        with self.assertRaises(ClientError) as err:
+            self.ui.click({"role": "switch"})
+        self.assertEqual(err.exception.status, 409)
+        self.assertEqual(err.exception.code, "ambiguous_selector")
+
+    def test_android_headless_session_ime_keyboard_dismiss_does_not_press_back(self):
+        legacy = Mock()
+        legacy.adb = ("adb", "-s", "emulator-5554")
+        with patch.dict(os.environ, {"UI_TEST_ANDROID_IME": "0", "UI_TEST_ANDROID_TOUCH": "0"}, clear=True):
+            drv = MobileDriver(legacy, "android")
+        drv.ime = Mock()
+        drv.ime.active = True
+        drv.ime.execute.return_value = ""
+        drv.shell = Mock(side_effect=[
+            b"mInputShown=true mIsInputViewShown=false",
+            b"Window #0 Window{111 u0 io.test/Main}: mViewVisibility=0x0 mHasSurface=true package=io.test ty=APPLICATION frame=[0,0][1080,2400]",
+        ])
+        vis = drv._android_keyboard_visible()
+        self.assertFalse(vis["visible"])
+        drv.shell = Mock(side_effect=[
+            b"mInputShown=true mIsInputViewShown=false",
+            b"Window #0 Window{111 u0 io.test/Main}: mViewVisibility=0x0 mHasSurface=true package=io.test ty=APPLICATION frame=[0,0][1080,2400]",
+        ])
+        res = drv._android_keyboard_dismiss()
+        self.assertTrue(res["dismissed"])
+        self.assertFalse(res["was_visible"])
+        for c in drv.shell.call_args_list:
+            self.assertNotIn("KEYCODE_BACK", c.args)
+
+    def test_ios_keyboard_detection_handles_onscreen_and_docked_offscreen_keys(self):
+        onscreen_tree = {
+            "nodes": [
+                {"id": "0.2.0", "role": "group", "label": "Typing Predictions", "visible": True,
+                 "bounds": {"x": 0, "y": 540, "width": 402, "height": 44}},
+                {"id": "0.2.1", "role": "button", "label": "q", "visible": True,
+                 "bounds": {"x": 5, "y": 590, "width": 39, "height": 54}},
+                {"id": "0.2.2", "role": "button", "label": "w", "visible": True,
+                 "bounds": {"x": 44, "y": 590, "width": 40, "height": 54}},
+                {"id": "0.2.3", "role": "button", "label": "e", "visible": True,
+                 "bounds": {"x": 84, "y": 590, "width": 39, "height": 54}},
+                {"id": "0.2.4", "role": "button", "label": "r", "visible": True,
+                 "bounds": {"x": 123, "y": 590, "width": 40, "height": 54}},
+            ]
+        }
+        on = AxeSimulator._detect_keyboard(onscreen_tree, (402, 874))
+        self.assertTrue(on["visible"])
+        self.assertEqual(on["bounds"]["y"], 540)
+        offscreen_tree = {
+            "nodes": [
+                {"id": "0.2.0", "role": "group", "label": "Typing Predictions", "visible": False,
+                 "raw_bounds": {"x": 0, "y": 874, "width": 402, "height": 44}},
+                {"id": "0.2.1", "role": "button", "label": "q", "visible": False,
+                 "raw_bounds": {"x": 5, "y": 959, "width": 39, "height": 54}},
+                {"id": "0.2.2", "role": "button", "label": "w", "visible": False,
+                 "raw_bounds": {"x": 44, "y": 959, "width": 40, "height": 54}},
+                {"id": "0.2.3", "role": "button", "label": "e", "visible": False,
+                 "raw_bounds": {"x": 84, "y": 959, "width": 39, "height": 54}},
+                {"id": "0.2.4", "role": "button", "label": "r", "visible": False,
+                 "raw_bounds": {"x": 123, "y": 959, "width": 40, "height": 54}},
+            ]
+        }
+        off = AxeSimulator._detect_keyboard(offscreen_tree, (402, 874))
+        self.assertFalse(off["visible"])
+        self.assertTrue(off["docked_offscreen"])
+
+    def test_client_identify_is_cached_across_actions(self):
+        # Reset identify cache and count /v1/session requests
+        self.ui.client._identified = None
+        orig_fetch = self.ui.client.fetch
+        session_calls = []
+
+        def counting_fetch(path, *args, **kwargs):
+            if path == "/v1/session":
+                session_calls.append(path)
+            return orig_fetch(path, *args, **kwargs)
+
+        self.ui.client.fetch = counting_fetch
+        self.ui.action("device.info", {})
+        self.ui.action("device.info", {})
+        self.ui.action("device.info", {})
+        self.assertEqual(len(session_calls), 1)
+        self.ui.identify(force=True)
+        self.assertEqual(len(session_calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
