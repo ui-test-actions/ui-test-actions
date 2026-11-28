@@ -667,7 +667,7 @@ def main(control):
     duration = duration_setting("UI_TEST_DURATION", 1, 180)
     startup = duration_setting("UI_TEST_STARTUP_TIMEOUT", 1, 1800)
     processes = []
-    driver = transport = network = isolation_store = isolation_lease = None
+    driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
     with tempfile.TemporaryDirectory(prefix="live-ui-") as directory:
         work = Path(directory)
         try:
@@ -676,12 +676,13 @@ def main(control):
             webdriver_url = os.environ.get("UI_TEST_WEBDRIVER_URL")
             axe_path = os.environ.get("UI_TEST_IOS_AXE")
             xctest_url = os.environ.get("UI_TEST_IOS_XCTEST_URL")
+            xctest_run = os.environ.get("UI_TEST_IOS_XCTEST_RUN")
             xctest_token = os.environ.get("UI_TEST_IOS_XCTEST_TOKEN", "")
             if axe_path and (target != "ios" or webdriver_url):
                 raise ValueError("ios-axe-path requires an iOS Simulator without Appium.")
-            if xctest_url and target != "ios":
-                raise ValueError("ios-xctest-url requires an iOS target.")
-            native_ios = target == "ios" and bool(webdriver_url or axe_path or xctest_url)
+            if (xctest_url or xctest_run) and target != "ios":
+                raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
+            native_ios = target == "ios" and bool(webdriver_url or axe_path or xctest_url or xctest_run)
             checked_ios_device = None
             if target != "android" and not native_ios:
                 setup_desktop(target, processes)
@@ -726,7 +727,28 @@ def main(control):
             elif axe_path:
                 from ios_axe import AxeSimulator
                 xctest_client = None
-                if xctest_url:
+                if xctest_run:
+                    from ios_xctest import XCTestRunnerProcess
+                    first_app = next(iter(sorted(driver.app_ids)), "") if getattr(driver, "app_ids", None) else ""
+                    xctest_proc = XCTestRunnerProcess(
+                        driver.device,
+                        is_physical=getattr(driver, "is_physical_ios", False),
+                        bundle_id=first_app,
+                    )
+                    try:
+                        xctest_client = xctest_proc.start(xctestrun_path=xctest_run)
+                        print(f"UitaXCTestRunner started inside session on 127.0.0.1:{xctest_proc.port}", flush=True)
+                        if first_app and not getattr(driver, "is_physical_ios", False):
+                            try:
+                                driver.simctl("launch", first_app, timeout=15)
+                                time.sleep(0.5)
+                            except (OSError, RuntimeError, subprocess.SubprocessError):
+                                pass
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as xc_err:
+                        print(f"UitaXCTestRunner unavailable (continuing with AXe only): {xc_err}", flush=True)
+                        xctest_proc.close()
+                        xctest_proc = None
+                elif xctest_url:
                     from ios_xctest import XCTestClient
                     xctest_client = XCTestClient(xctest_url, token=xctest_token)
                 driver = backend = AxeSimulator(axe_path, driver, xctest=xctest_client)
@@ -789,6 +811,11 @@ def main(control):
                     session.automation.recording.stop.set()
                     session.shutdown()
         finally:
+            if xctest_proc is not None:
+                try:
+                    xctest_proc.close()
+                except Exception:
+                    pass
             if isolation_store is not None and isolation_lease is not None:
                 try:
                     isolation_store.release(

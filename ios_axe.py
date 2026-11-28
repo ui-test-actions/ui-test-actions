@@ -846,15 +846,11 @@ class AxeSimulator:
                             include_remote=True,
                             max_depth=params.get("max_depth", 48),
                         )
-                        if len(xc_tree.get("nodes") or ()) >= len(tree.get("nodes") or ()) or any(
-                            "documents" in str(n.get("owner_app") or "").lower()
-                            or (n.get("native") or {}).get("is_remote")
-                            for n in (xc_tree.get("nodes") or ())
-                        ):
+                        if xc_tree.get("nodes"):
                             xc_tree["performance"]["escalated_from"] = self._last_engine
                             return xc_tree
-                    except (OSError, RuntimeError, ValueError):
-                        pass
+                    except (OSError, RuntimeError, ValueError) as xc_err:
+                        print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
             return tree
         if command == "ui.windows":
             tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
@@ -982,8 +978,11 @@ class AxeSimulator:
             identifier = self.mobile._app_id(params)
             before = self._app_status(identifier)
             self.axe("button", "home")
-            time.sleep(0.35)
+            deadline = time.monotonic() + 2.0
             after = self._app_status(identifier)
+            while after["foreground"] and time.monotonic() < deadline:
+                time.sleep(0.25)
+                after = self._app_status(identifier)
             return {"id": identifier, "pid": after.get("pid") or before.get("pid"),
                     "state": after["state"], "backgrounded": not after["foreground"]}
         elif command in ("app.foreground", "app.resume"):

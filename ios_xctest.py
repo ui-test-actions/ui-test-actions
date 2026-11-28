@@ -158,35 +158,40 @@ class XCTestRunnerProcess:
         self.proc = None
         self.client = XCTestClient(f"http://127.0.0.1:{self.port}", token=self.token)
 
-    def start(self, *, build_timeout: int = 180, ready_timeout: int = 45) -> XCTestClient:
-        proj = Path(__file__).resolve().parent / "ios_xctest" / "UitaXCTestRunner.xcodeproj"
-        if not proj.is_dir():
-            raise RuntimeError("ios_xctest/UitaXCTestRunner.xcodeproj is missing")
+    def start(self, *, build_timeout: int = 180, ready_timeout: int = 50, xctestrun_path: str | None = None) -> XCTestClient:
         destination = f"id={self.udid}"
-        build_cmd = [
-            "xcodebuild", "build-for-testing",
-            "-project", str(proj),
-            "-scheme", "UitaRunnerUITests",
-            "-configuration", "Release",
-            "-destination", destination,
-            "-derivedDataPath", str(self.derived_data),
-        ]
-        if not self.is_physical:
-            build_cmd.extend(["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"])
+        if xctestrun_path and Path(xctestrun_path).is_file():
+            xctestrun_file = Path(xctestrun_path)
         else:
-            team = os.environ.get("UI_TEST_IOS_DEVELOPMENT_TEAM") or os.environ.get("DEVELOPMENT_TEAM") or ""
-            if team:
-                build_cmd.append(f"DEVELOPMENT_TEAM={team}")
-            build_cmd.append("-allowProvisioningUpdates")
+            proj = Path(__file__).resolve().parent / "ios_xctest" / "UitaXCTestRunner.xcodeproj"
+            if not proj.is_dir():
+                raise RuntimeError("ios_xctest/UitaXCTestRunner.xcodeproj is missing")
+            build_cmd = [
+                "xcodebuild", "build-for-testing",
+                "-project", str(proj),
+                "-scheme", "UitaRunnerUITests",
+                "-configuration", "Release",
+                "-destination", destination,
+                "-derivedDataPath", str(self.derived_data),
+                "ONLY_ACTIVE_ARCH=YES",
+            ]
+            if not self.is_physical:
+                build_cmd.extend(["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"])
+            else:
+                team = os.environ.get("UI_TEST_IOS_DEVELOPMENT_TEAM") or os.environ.get("DEVELOPMENT_TEAM") or ""
+                if team:
+                    build_cmd.append(f"DEVELOPMENT_TEAM={team}")
+                build_cmd.append("-allowProvisioningUpdates")
 
-        build_res = subprocess.run(build_cmd, capture_output=True, text=True, timeout=build_timeout)
-        if build_res.returncode != 0:
-            tail = (build_res.stderr or build_res.stdout or "")[-600:]
-            raise RuntimeError(f"xcodebuild build-for-testing failed (rc={build_res.returncode}): {tail}")
+            build_res = subprocess.run(build_cmd, capture_output=True, text=True, timeout=build_timeout)
+            if build_res.returncode != 0:
+                tail = (build_res.stderr or build_res.stdout or "")[-600:]
+                raise RuntimeError(f"xcodebuild build-for-testing failed (rc={build_res.returncode}): {tail}")
 
-        xctestruns = sorted(self.derived_data.glob("Build/Products/*.xctestrun"))
-        if not xctestruns:
-            raise RuntimeError("xcodebuild did not produce an .xctestrun file")
+            xctestruns = sorted(self.derived_data.glob("Build/Products/*.xctestrun"))
+            if not xctestruns:
+                raise RuntimeError("xcodebuild did not produce an .xctestrun file")
+            xctestrun_file = xctestruns[-1]
 
         env = {
             **os.environ,
@@ -196,7 +201,7 @@ class XCTestRunnerProcess:
         }
         run_cmd = [
             "xcodebuild", "test-without-building",
-            "-xctestrun", str(xctestruns[-1]),
+            "-xctestrun", str(xctestrun_file),
             "-destination", destination,
             "-only-testing:UitaRunnerUITests/UitaXCTestRunner/testServeForever",
         ]
@@ -248,6 +253,8 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
         return True
     has_browse_tab = False
     has_recents_tab = False
+    has_dismiss_popup = False
+    has_cancel = False
     has_remote_marker = False
     has_file_cells = False
     for n in nodes:
@@ -260,12 +267,18 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
             has_browse_tab = True
         if role in ("tab", "button") and lbl == "recents":
             has_recents_tab = True
+        if lbl == "dismiss popup":
+            has_dismiss_popup = True
+        if lbl == "cancel":
+            has_cancel = True
         if "documentsapp" in str(n.get("owner_app") or "").lower() or "documentmanager" in str(n.get("owner_app") or "").lower():
             has_remote_marker = True
         if role in ("listitem", "button", "text") and ("." in lbl and any(lbl.endswith(ext) for ext in (".txt", ".pdf", ".png", ".jpg", ".json", ".csv"))):
             has_file_cells = True
-    # Classic UIDocumentPickerViewController signature: AXe sees Browse/Recents chrome or remote host but no file rows
+    # Classic UIDocumentPickerViewController signature on iPhone (Browse/Recents tabs) or iPad (dismiss popup + Cancel)
     if (has_browse_tab and has_recents_tab and not has_file_cells) or (has_remote_marker and not has_file_cells):
+        return True
+    if has_dismiss_popup and has_cancel and not has_file_cells:
         return True
     return False
 
