@@ -60,12 +60,16 @@ def bench_uita_desktop(target: str, launch_cmd: str, ready_cmd: str, n_snap: int
             "UI_TEST_TARGET": target,
             "UI_TEST_TRANSPORT": "local",
             "UI_TEST_TOKEN_SHA256": digest,
-            "UI_TEST_DURATION_MINUTES": "15",
-            "UI_TEST_STARTUP_TIMEOUT_SECONDS": "180",
+            "UI_TEST_DURATION": "15",
+            "UI_TEST_STARTUP_TIMEOUT": "180",
             "UI_TEST_LAUNCH": launch_cmd,
             "UI_TEST_READY": ready_cmd,
             "PYTHONUNBUFFERED": "1",
         })
+        if target == "windows" and not env.get("UI_TEST_BASH"):
+            bash_path = shutil.which("bash")
+            if bash_path:
+                env["UI_TEST_BASH"] = bash_path
         t_cold = time.perf_counter()
         proc, conn_file, stop_lease = start_local_session(ROOT, control_dir, env, timeout_s=180.0)
 
