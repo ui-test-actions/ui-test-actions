@@ -2,22 +2,250 @@
 """Small standard-library client for an existing agent's host."""
 
 import argparse
-from http.client import HTTPException, HTTPResponse, IncompleteRead
+import gzip
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead, RemoteDisconnected
+import io
 from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
 import re
+import select
+import socket
 import ssl
 import sys
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 import uuid
 
 
 HTTP_USER_AGENT = "ui-test-actions/2"
 MAX_DOWNLOAD = 24 * 1024 * 1024
+
+
+class _KeepAlivePool:
+    """Thread-safe single-origin persistent HTTP/1.1 connection pool with TCP_NODELAY and stale-socket check."""
+
+    def __init__(self, scheme, host, port, ssl_context=None):
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.ssl_context = ssl_context
+        self._lock = threading.Lock()
+        self._idle = []
+
+    @staticmethod
+    def _is_stale(conn):
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return True
+        try:
+            r, _, _ = select.select([sock], [], [], 0)
+            if not r:
+                return False
+            # Readable while idle means either EOF (peer closed) or unexpected bytes; discard cleanly.
+            return True
+        except (OSError, ValueError):
+            return True
+
+    def acquire(self, timeout):
+        with self._lock:
+            while self._idle:
+                conn = self._idle.pop()
+                if not self._is_stale(conn):
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        try:
+                            conn.sock.settimeout(timeout)
+                        except OSError:
+                            self._close_quietly(conn)
+                            continue
+                    return conn, True
+                self._close_quietly(conn)
+        return self._new_connection(timeout), False
+
+    def _new_connection(self, timeout):
+        if self.scheme == "https":
+            conn = HTTPSConnection(self.host, self.port, timeout=timeout, context=self.ssl_context)
+        else:
+            conn = HTTPConnection(self.host, self.port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+        return conn
+
+    def release(self, conn):
+        if conn is None or getattr(conn, "sock", None) is None:
+            return
+        with self._lock:
+            if len(self._idle) < 4:
+                self._idle.append(conn)
+                return
+        self._close_quietly(conn)
+
+    def close(self):
+        with self._lock:
+            conns = list(self._idle)
+            self._idle.clear()
+        for conn in conns:
+            self._close_quietly(conn)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _close_quietly(conn):
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+class _PooledResponse:
+    """Context-manager wrapper around HTTPResponse that returns clean keep-alive connections to the pool."""
+
+    def __init__(self, pool, conn, resp, url=""):
+        self._pool = pool
+        self._conn = conn
+        self._resp = resp
+        self.headers = resp.headers
+        self.status = resp.status
+        self.code = resp.status
+        self.reason = resp.reason
+        self.msg = resp.reason
+        self.url = url
+        self._reusable = False
+
+    def info(self):
+        return self.headers
+
+    def geturl(self):
+        return self.url
+
+    def getcode(self):
+        return self.code
+
+    @property
+    def length(self):
+        return self._resp.length
+
+    def read(self, amt=None):
+        data = self._resp.read(amt)
+        conn_hdr = (self._resp.getheader("Connection") or "").lower()
+        if not self._resp.will_close and "close" not in conn_hdr and self._resp.isclosed():
+            self._reusable = True
+        return data
+
+    def close(self):
+        if self._conn is None:
+            return
+        conn = self._conn
+        self._conn = None
+        if self._reusable:
+            self._pool.release(conn)
+        else:
+            self._pool._close_quietly(conn)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+
+class _KeepAliveHandlerMixin:
+    def __init__(self, pool):
+        self._pool = pool
+
+    def _pooled_open(self, req):
+        parsed = urlsplit(req.full_url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        method = req.get_method()
+        body = req.data
+        headers = {}
+        for k, v in req.header_items():
+            low = k.lower()
+            if low in ("content-length", "host", "connection"):
+                continue
+            headers[k] = v
+        headers["Connection"] = "keep-alive"
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        timeout = getattr(req, "timeout", None) or 38
+
+        try:
+            conn, reused = self._pool.acquire(timeout)
+            sent_body = False
+            try:
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                    sent_body = True
+                except (BrokenPipeError, ConnectionResetError, RemoteDisconnected, OSError):
+                    self._pool._close_quietly(conn)
+                    if reused and (body is None or not sent_body):
+                        conn = self._pool._new_connection(timeout)
+                        conn.request(method, path, body=body, headers=headers)
+                    else:
+                        raise
+                resp = conn.getresponse()
+            except Exception:
+                self._pool._close_quietly(conn)
+                raise
+        except (TimeoutError, HTTPException, ConnectionError):
+            raise
+        except OSError as err:
+            raise URLError(err) from None
+
+        if resp.status >= 300:
+            raw = resp.read(512 * 1024)
+            conn_hdr = (resp.getheader("Connection") or "").lower()
+            if not resp.will_close and "close" not in conn_hdr and resp.isclosed():
+                self._pool.release(conn)
+            else:
+                self._pool._close_quietly(conn)
+            raise HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
+
+        return _PooledResponse(self._pool, conn, resp, url=req.full_url)
+
+
+class KeepAliveHTTPHandler(_KeepAliveHandlerMixin, HTTPHandler):
+    def __init__(self, pool):
+        HTTPHandler.__init__(self)
+        _KeepAliveHandlerMixin.__init__(self, pool)
+
+    def http_open(self, req):
+        return self._pooled_open(req)
+
+
+class KeepAliveHTTPSHandler(_KeepAliveHandlerMixin, HTTPSHandler):
+    def __init__(self, pool):
+        HTTPSHandler.__init__(self, context=pool.ssl_context)
+        _KeepAliveHandlerMixin.__init__(self, pool)
+
+    def https_open(self, req):
+        return self._pooled_open(req)
+
+
+def _decompress_bounded(data, limit):
+    """Decompress gzip response while enforcing MAX_DOWNLOAD against gzip bombs."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        out = gz.read(limit + 1)
+    if len(out) > limit:
+        raise ClientError("The response exceeds the client download limit.")
+    return out
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -53,7 +281,12 @@ class Client:
         token = Path(token_file).read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[0-9a-f]{64}", token):
             raise ClientError("The private token file must contain one 64-digit hexadecimal token.")
-        self.headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        self.headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept-Encoding": "gzip",
+            "Connection": "keep-alive",
+        }
         if connection.get("transport") == "cloudflare-named" or access_file:
             self.headers["User-Agent"] = HTTP_USER_AGENT
         if self.session_id:
@@ -84,10 +317,19 @@ class Client:
                 request = Request(self.origin + path, data=payload, headers=self.headers)
                 with self.opener.open(request, timeout=timeout) as response:
                     data = response.read(MAX_DOWNLOAD + 1)
-                    if len(data) <= MAX_DOWNLOAD and isinstance(response, HTTPResponse) and response.length:
+                    if len(data) <= MAX_DOWNLOAD and isinstance(response, (HTTPResponse, _PooledResponse)) and response.length:
                         raise IncompleteRead(b"", response.length)
+                    content_encoding = ""
+                    hdrs = getattr(response, "headers", None)
+                    if hdrs is not None and hasattr(hdrs, "get"):
+                        content_encoding = (hdrs.get("Content-Encoding") or "").lower()
                 if len(data) > MAX_DOWNLOAD:
                     raise ClientError("The response exceeds the client download limit.")
+                if content_encoding == "gzip":
+                    try:
+                        data = _decompress_bounded(data, MAX_DOWNLOAD)
+                    except OSError:
+                        raise ClientError("The server returned a malformed gzip response.") from None
                 return data
             except HTTPError as error:
                 try:
@@ -135,6 +377,18 @@ class Client:
                                                         "message": "The session could not be reached."}},
                     ) from None
                 time.sleep(0.5 * (attempt + 1))
+
+    def close(self):
+        pool = getattr(self.opener, "_uita_pool", None)
+        if pool is not None:
+            pool.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
 
     def identify(self, *, force=False):
         if not force and self._identified is not None:
@@ -211,6 +465,10 @@ class Client:
         return result
 
 
+def _has_https_proxy():
+    return any(os.environ.get(k) for k in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"))
+
+
 def open_origin(connection):
     kind = connection.get("transport")
     try:
@@ -221,7 +479,10 @@ def open_origin(connection):
                 or "\\" in url or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
             raise ValueError()
         if kind == "local" and parsed.scheme == "http" and port and parsed.netloc == f"127.0.0.1:{port}":
-            return parsed.geturl().rstrip("/"), build_opener(NoRedirect(), ProxyHandler({}))
+            pool = _KeepAlivePool("http", "127.0.0.1", port)
+            opener = build_opener(NoRedirect(), ProxyHandler({}), KeepAliveHTTPHandler(pool))
+            opener._uita_pool = pool
+            return parsed.geturl().rstrip("/"), opener
         if parsed.scheme == "https" and kind == "private" and port:
             if parsed.netloc != f"{IPv4Address(parsed.hostname)}:{port}":
                 raise ValueError()
@@ -231,9 +492,19 @@ def open_origin(connection):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_verify_locations(cadata=certificate)
-            return parsed.geturl().rstrip("/"), build_opener(NoRedirect(), ProxyHandler({}), HTTPSHandler(context=context))
+            pool = _KeepAlivePool("https", parsed.hostname, port, ssl_context=context)
+            opener = build_opener(NoRedirect(), ProxyHandler({}), KeepAliveHTTPSHandler(pool))
+            opener._uita_pool = pool
+            return parsed.geturl().rstrip("/"), opener
         if parsed.scheme == "https" and kind in (None, "cloudflare-quick", "cloudflare-named"):
-            return parsed.geturl().rstrip("/"), build_opener(NoRedirect())
+            if _has_https_proxy():
+                return parsed.geturl().rstrip("/"), build_opener(NoRedirect())
+            context = ssl.create_default_context()
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            pool = _KeepAlivePool("https", parsed.hostname, port or 443, ssl_context=context)
+            opener = build_opener(NoRedirect(), KeepAliveHTTPSHandler(pool))
+            opener._uita_pool = pool
+            return parsed.geturl().rstrip("/"), opener
     except (ValueError, KeyError, TypeError, ssl.SSLError):
         pass
     raise ClientError("Invalid transport or origin. Use the connection artifact from your trusted run.")

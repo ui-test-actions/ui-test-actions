@@ -35,7 +35,20 @@ class LiveUI:
         return self.client.extend(minutes)
 
     def close_session(self):
-        return self.client.close_session()
+        try:
+            return self.client.close_session()
+        finally:
+            self.client.close()
+
+    def close(self):
+        self.client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
 
     def action_status(self, request_id: str):
         return self.client.action_status(request_id)

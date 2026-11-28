@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from contract import CommandError
+from ios_sim_bridge import IosSimulatorSnapshotBridge
 from mobile_driver import _run
 from semantics import (
     annotate_modal_occlusion,
@@ -297,6 +298,7 @@ class AxeSimulator:
         self._last_engine = "axe_oneshot"
         self._active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
         self._use_serve = os.environ.get("UI_TEST_AXE_SERVE", "1") != "0"
+        self.sim_bridge = IosSimulatorSnapshotBridge(mobile.device)
 
     def capabilities(self):
         return set(self.mobile.capabilities()) | {
@@ -490,9 +492,9 @@ class AxeSimulator:
                         raise RuntimeError("The iOS screen and AXe viewport are out of alignment.")
                     self.viewport = (width, height)
                     self.capture_size = image.size
-                scaled = image.resize(self.viewport, Image.Resampling.LANCZOS)
+                scaled = image.resize(self.viewport, Image.Resampling.BILINEAR)
                 output = BytesIO()
-                scaled.save(output, "PNG")
+                scaled.save(output, "PNG", compress_level=1)
                 return output.getvalue()
 
     def current_orientation(self):
@@ -844,8 +846,21 @@ class AxeSimulator:
             window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
             include_hidden = params.get("include_hidden", True)
             limit = params.get("limit", 2500)
+            max_depth = params.get("max_depth", 48)
             t0 = time.monotonic()
-            roots = self.observe()
+            roots = None
+            engine = None
+            bridge_has_remote = False
+            if scope != "all" and self.sim_bridge is not None and self.sim_bridge.enabled:
+                bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
+                if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
+                    roots = bresp["roots"]
+                    bridge_has_remote = bool(bresp.get("hasRemote"))
+                    engine = "ios_sim_bridge"
+                    self._last_engine = engine
+            if roots is None:
+                roots = self.observe()
+                engine = self._last_engine
             t1 = time.monotonic()
             tree = source_tree(
                 roots, self.viewport, limit=limit,
@@ -854,7 +869,7 @@ class AxeSimulator:
             )
             t2 = time.monotonic()
             tree["performance"] = {
-                "engine": self._last_engine,
+                "engine": engine,
                 "extract_ms": round((t1 - t0) * 1000, 2),
                 "normalize_ms": round((t2 - t1) * 1000, 2),
                 "total_ms": round((t2 - t0) * 1000, 2),
@@ -864,7 +879,7 @@ class AxeSimulator:
             # is detected or scope == "all" so file picker rows inside com.apple.DocumentsApp are observable!
             if self.xctest is not None:
                 from ios_xctest import looks_like_remote_ios_sheet
-                if scope == "all" or looks_like_remote_ios_sheet(tree):
+                if scope == "all" or bridge_has_remote or looks_like_remote_ios_sheet(tree):
                     try:
                         # Determine foreground bundle id if available
                         fg_bundle = self._active_bundle_id
@@ -879,11 +894,11 @@ class AxeSimulator:
                             limit=limit,
                             include_hidden=include_hidden,
                             include_remote=True,
-                            max_depth=params.get("max_depth", 48),
+                            max_depth=max_depth,
                             extra_bundles=extra_bundles,
                         )
                         if xc_tree.get("nodes"):
-                            xc_tree["performance"]["escalated_from"] = self._last_engine
+                            xc_tree["performance"]["escalated_from"] = engine
                             xc_tree["performance"]["extra_bundles"] = extra_bundles
                             return xc_tree
                     except (OSError, RuntimeError, ValueError) as xc_err:
@@ -1079,6 +1094,11 @@ class AxeSimulator:
         return {}
 
     def close(self):
+        if getattr(self, "sim_bridge", None) is not None:
+            try:
+                self.sim_bridge.close()
+            except Exception:
+                pass
         if self._serve_proc and self._serve_proc.poll() is None:
             try:
                 self._serve_proc.stdin.close()

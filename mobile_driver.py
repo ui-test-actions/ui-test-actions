@@ -658,6 +658,34 @@ class AndroidAccessibilityDaemon:
         except (OSError, RuntimeError, ValueError):
             return None
 
+    def tap(self, x, y, *, hold_ms=0, count=1, interval_ms=80):
+        parts = ["tap", f"x={int(x)}", f"y={int(y)}"]
+        if hold_ms:
+            parts.append(f"hold={int(hold_ms)}")
+        if count != 1:
+            parts.append(f"count={int(count)}")
+            parts.append(f"interval={int(interval_ms)}")
+        return self._send(" ".join(parts), timeout=max(5.0, (hold_ms + count * interval_ms) / 1000.0 + 4.0))
+
+    def swipe(self, x1, y1, x2, y2, *, duration_ms=250, steps=16, hold_ms=0, end_hold_ms=0):
+        parts = [
+            "swipe",
+            f"x1={int(x1)}", f"y1={int(y1)}",
+            f"x2={int(x2)}", f"y2={int(y2)}",
+            f"duration={int(duration_ms)}", f"steps={int(steps)}",
+        ]
+        if hold_ms:
+            parts.append(f"hold={int(hold_ms)}")
+        if end_hold_ms:
+            parts.append(f"end_hold={int(end_hold_ms)}")
+        return self._send(" ".join(parts), timeout=max(6.0, (duration_ms + hold_ms + end_hold_ms) / 1000.0 + 4.0))
+
+    def key(self, key_name, *, meta=0):
+        parts = ["key", f"name={key_name}"]
+        if meta:
+            parts.append(f"meta={int(meta)}")
+        return self._send(" ".join(parts), timeout=4.0)
+
     def close(self):
         try:
             if self._sock is not None:
@@ -1087,6 +1115,11 @@ class MobileDriver:
         interval = params.get("interval_ms", 80)
         if hold and count != 1:
             raise ValueError("Android touch cannot combine a hold with repeated taps")
+        if self.a11y_daemon is not None:
+            try:
+                return self.a11y_daemon.tap(x, y, hold_ms=hold, count=count, interval_ms=interval)
+            except (OSError, RuntimeError, ValueError):
+                pass
         if self.touch and (count > 1 or hold > 0):
             try:
                 self.touch.tap(x, y, count=count, interval_ms=interval, hold_ms=hold if hold else 40)
@@ -1110,6 +1143,14 @@ class MobileDriver:
         steps = params.get("steps", max(12, min(60, duration_ms // 12)))
         hold_ms = params.get("hold_ms", 0)
         end_hold_ms = params.get("end_hold_ms", 0)
+        if self.a11y_daemon is not None and not params.get("points"):
+            try:
+                return self.a11y_daemon.swipe(
+                    params["x"], params["y"], params["end_x"], params["end_y"],
+                    duration_ms=duration_ms, steps=steps, hold_ms=hold_ms, end_hold_ms=end_hold_ms,
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
         if self.touch:
             try:
                 if params.get("points"):
@@ -1127,6 +1168,14 @@ class MobileDriver:
 
     def _swipe(self, params):
         duration_ms = params.get("duration_ms", 350)
+        if self.a11y_daemon is not None:
+            try:
+                return self.a11y_daemon.swipe(
+                    params["x"], params["y"], params["end_x"], params["end_y"],
+                    duration_ms=duration_ms, steps=params.get("steps", 16),
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
         if self.touch:
             try:
                 self.touch.path(
@@ -1148,6 +1197,12 @@ class MobileDriver:
         end_y = min(height - 1, max(0, y - params.get("dy", 0) * 24))
         if (x, y) == (end_x, end_y):
             raise ValueError("Scroll starts too close to the screen edge or has no distance")
+        if self.a11y_daemon is not None:
+            try:
+                self.a11y_daemon.swipe(x, y, end_x, end_y, duration_ms=300, steps=16)
+                return {"end_x": end_x, "end_y": end_y, "method": "daemon_inject"}
+            except (OSError, RuntimeError, ValueError):
+                pass
         self.shell("input", "swipe", str(x), str(y), str(end_x), str(end_y), "330")
         return {"end_x": end_x, "end_y": end_y}
 
@@ -1157,6 +1212,11 @@ class MobileDriver:
             modifiers = {"KEYCODE_CTRL_LEFT", "KEYCODE_ALT_LEFT", "KEYCODE_SHIFT_LEFT", "KEYCODE_META_LEFT"}
             if any(key not in modifiers for key in keys[:-1]) or len(keys) != len(set(keys)):
                 raise ValueError("A keyboard chord requires distinct modifiers followed by one key")
+        if self.a11y_daemon is not None and len(keys) == 1:
+            try:
+                return self.a11y_daemon.key(keys[0])
+            except (OSError, RuntimeError, ValueError):
+                pass
         self.shell("input", "keyevent" if len(keys) == 1 else "keycombination", *keys)
         return {}
 

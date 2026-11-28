@@ -204,17 +204,17 @@ def bench_uita(udid: str, app_path: str, axe_path: str, xctest_run: str | None,
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(s1, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.scroll_into_view({"label_contains": "Alert Dialog", "visible": True}, max_scrolls=10)
-            r2 = ui.click({"label_contains": "Alert Dialog", "visible": True, "index": 0}, settle="fast", return_diff=True)["result"]
+            ui.scroll_into_view({"label_contains": "Adaptive Alert Dialog", "visible": True}, max_scrolls=10)
+            r2 = ui.click({"label_contains": "Adaptive Alert Dialog", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r2.get("diff") or r2, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            r3 = ui.click({"label_contains": "Show", "visible": True, "index": 0}, settle="fast", return_diff=True)["result"]
+            r3 = ui.click({"label_contains": "Show", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r3.get("diff") or r3, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
-            ui.action("element.assert", {"selector": {"label": "Ok", "visible": True}, "expect": {"exists": True}})
-            r4 = ui.click({"label": "Ok", "visible": True}, settle="fast", return_diff=True)["result"]
+            ui.assert_element({"label": "Ok", "visible": True}, exists=True)
+            r4 = ui.click({"label": "Ok", "visible": True}, index=0, settle="fast", return_diff=True)["result"]
             if idx == 0:
                 wf_obs_payloads.append(json.dumps(r4.get("diff") or r4, ensure_ascii=False))
                 wf_full_obs_payloads.append(json.dumps(ui.inspect(format="full")["result"], ensure_ascii=False))
@@ -288,7 +288,7 @@ def bench_agent_device(udid: str, n_snap: int, n_act: int, n_wf: int) -> dict[st
         except Exception:
             pass
         t_cold = time.perf_counter()
-        run_ad(["open", BUNDLE_ID], timeout=90)
+        run_ad(["open", BUNDLE_ID], timeout=240)
         run_ad(["snapshot", "-i"], timeout=60)
         res["cold_startup_ms"] = round((time.perf_counter() - t_cold) * 1000.0, 2)
 
