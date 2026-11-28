@@ -78,7 +78,10 @@ class LiveUI:
         self.identify()
         return self.client.command(command, params if params is not None else {}, request_id=request_id, timeout=timeout)
 
-    def inspect(self, limit=200, *, window_id=None, scope=None, include_hidden=True):
+    def inspect(self, limit=200, *, window_id=None, scope=None, include_hidden=True,
+                format="full", interactive_only=False, visible_only=False, max_depth=None,
+                scope_selector=None, properties=None, max_text_len=None, ref_all=False,
+                force_refresh=False, wait_idle_ms=None):
         params = {"limit": limit}
         if window_id is not None:
             params["window_id"] = window_id
@@ -86,7 +89,97 @@ class LiveUI:
             params["scope"] = scope
         if not include_hidden:
             params["include_hidden"] = False
+        if format != "full":
+            params["format"] = format
+        if interactive_only:
+            params["interactive_only"] = True
+        if visible_only:
+            params["visible_only"] = True
+        if max_depth is not None:
+            params["max_depth"] = max_depth
+        if scope_selector is not None:
+            params["scope_selector"] = scope_selector
+        if properties is not None:
+            params["properties"] = list(properties)
+        if max_text_len is not None:
+            params["max_text_len"] = max_text_len
+        if ref_all:
+            params["ref_all"] = True
+        if force_refresh:
+            params["force_refresh"] = True
+        if wait_idle_ms is not None:
+            params["wait_idle_ms"] = wait_idle_ms
         return self.action("tree.snapshot", params)
+
+    def diff(self, *, from_generation=None, from_snapshot_id=None, format="compact",
+             bounds_tolerance=2, full_recovery_ratio=0.65, force_refresh=False):
+        params = {"format": format, "bounds_tolerance": bounds_tolerance,
+                  "full_recovery_ratio": full_recovery_ratio}
+        if from_generation is not None:
+            params["from_generation"] = from_generation
+        if from_snapshot_id is not None:
+            params["from_snapshot_id"] = from_snapshot_id
+        if force_refresh:
+            params["force_refresh"] = True
+        return self.action("tree.diff", params)
+
+    def settle(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None,
+               return_format="none"):
+        params = {"mode": mode, "return_format": return_format}
+        if quiet_ms is not None:
+            params["quiet_ms"] = quiet_ms
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        if target_selector is not None:
+            params["target_selector"] = target_selector
+        return self.action("ui.settle", params)
+
+    def devices(self, *, platform="all", probe=True):
+        return self.action("device.list", {"platform": platform, "probe": probe})
+
+    def device_readiness(self, device_id=None):
+        return self.action("device.readiness", {"device_id": device_id} if device_id else {})
+
+    def reserve_device(self, *, device_key=None, agent_id=None, ttl_ms=60000, wait_ms=0):
+        params = {"ttl_ms": ttl_ms, "wait_ms": wait_ms}
+        if device_key is not None:
+            params["device_key"] = device_key
+        if agent_id is not None:
+            params["agent_id"] = agent_id
+        return self.action("device.reserve", params)
+
+    def heartbeat_device(self, *, device_key=None, lease_id=None, fence_token=None):
+        params = {k: v for k, v in (("device_key", device_key), ("lease_id", lease_id),
+                                    ("fence_token", fence_token)) if v is not None}
+        return self.action("device.heartbeat", params)
+
+    def release_device(self, *, device_key=None, lease_id=None, fence_token=None):
+        params = {k: v for k, v in (("device_key", device_key), ("lease_id", lease_id),
+                                    ("fence_token", fence_token)) if v is not None}
+        return self.action("device.release", params)
+
+    def transfer_device(self, to_agent_id, *, device_key=None, from_lease_id=None, to_session_id=None, ttl_ms=60000):
+        params = {"to_agent_id": to_agent_id, "ttl_ms": ttl_ms}
+        if device_key is not None:
+            params["device_key"] = device_key
+        if from_lease_id is not None:
+            params["from_lease_id"] = from_lease_id
+        if to_session_id is not None:
+            params["to_session_id"] = to_session_id
+        return self.action("device.transfer", params)
+
+    def reservations(self):
+        return self.action("device.reservations", {})
+
+    def takeover_start(self, *, reason="Human operator takeover", ttl_ms=60000, drain_timeout_ms=5000):
+        return self.action("takeover.start", {"reason": reason, "ttl_ms": ttl_ms,
+                                              "drain_timeout_ms": drain_timeout_ms})
+
+    def takeover_release(self, *, hold_id=None):
+        return self.action("takeover.release", {"hold_id": hold_id} if hold_id else {})
+
+    def takeover_status(self):
+        return self.action("takeover.status", {})
 
     def windows(self):
         return self.action("ui.windows", {})
@@ -137,7 +230,8 @@ class LiveUI:
             params["expected"] = expected
         return self.action("element.assert", params)
 
-    def click(self, selector=None, *, id=None, snapshot_id=None, index=None, count=1, hold_ms=0):
+    def click(self, selector=None, *, id=None, snapshot_id=None, ref=None, index=None, count=1, hold_ms=0,
+              settle=None, return_diff=False, return_snapshot=None):
         params = {}
         if selector is not None:
             params["selector"] = selector
@@ -145,15 +239,24 @@ class LiveUI:
             params["id"] = id
         if snapshot_id is not None:
             params["snapshot_id"] = snapshot_id
+        if ref is not None:
+            params["ref"] = ref
         if index is not None:
             params["index"] = index
         if count != 1:
             params["count"] = count
         if hold_ms:
             params["hold_ms"] = hold_ms
+        if settle is not None:
+            params["settle"] = settle
+        if return_diff:
+            params["return_diff"] = True
+        if return_snapshot is not None:
+            params["return_snapshot"] = return_snapshot
         return self.action("element.click", params)
 
-    def toggle(self, selector=None, *, id=None, snapshot_id=None, target_state=None):
+    def toggle(self, selector=None, *, id=None, snapshot_id=None, ref=None, target_state=None,
+               settle=None, return_diff=False):
         params = {}
         if selector is not None:
             params["selector"] = selector
@@ -161,11 +264,18 @@ class LiveUI:
             params["id"] = id
         if snapshot_id is not None:
             params["snapshot_id"] = snapshot_id
+        if ref is not None:
+            params["ref"] = ref
         if target_state is not None:
             params["target_state"] = target_state
+        if settle is not None:
+            params["settle"] = settle
+        if return_diff:
+            params["return_diff"] = True
         return self.action("element.toggle", params)
 
-    def adjust(self, selector=None, *, id=None, snapshot_id=None, value=None, percent=None, direction=None):
+    def adjust(self, selector=None, *, id=None, snapshot_id=None, ref=None, value=None, percent=None, direction=None,
+               settle=None, return_diff=False):
         params = {}
         if selector is not None:
             params["selector"] = selector
@@ -173,12 +283,18 @@ class LiveUI:
             params["id"] = id
         if snapshot_id is not None:
             params["snapshot_id"] = snapshot_id
+        if ref is not None:
+            params["ref"] = ref
         if value is not None:
             params["value"] = value
         if percent is not None:
             params["percent"] = percent
         if direction is not None:
             params["direction"] = direction
+        if settle is not None:
+            params["settle"] = settle
+        if return_diff:
+            params["return_diff"] = True
         return self.action("element.adjust", params)
 
     def scroll_into_view(self, selector, *, container_selector=None, direction="auto", max_scrolls=12):

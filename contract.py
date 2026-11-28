@@ -139,38 +139,56 @@ TOUCH_POINT = obj(("x", "y", "duration_ms"), **XY, duration_ms=TIME)
 PATH_POINT = obj(("x", "y"), **XY)
 TRACK = {"type": "array", "minItems": 2, "maxItems": 24, "items": TOUCH_POINT}
 
+ELEMENT_REF = string(32, 2, r"^@?e\d+(?:-s\d+)?$")
+SETTLE_MODE = choice("off", "fast", "normal", "strict", "target")
+OBSERVATION_FORMAT = choice("full", "compact", "summary")
+
+POST_ACTION_FIELDS = {
+    "settle": SETTLE_MODE,
+    "settle_quiet_ms": integer(50, 3000),
+    "settle_timeout_ms": integer(100, 30000),
+    "return_diff": BOOLEAN,
+    "return_snapshot": choice("none", "compact", "summary", "full"),
+}
+
 ELEMENT_TARGET_FIELDS = {
     "id": IDENTIFIER,
     "snapshot_id": IDENTIFIER,
+    "ref": ELEMENT_REF,
     "selector": SELECTOR,
     "index": integer(0, 2499),
 }
 
 COMMANDS = {
     # Pointer & gestures
-    "pointer.pinch": obj(("x", "y", "end_x", "end_y"), **XY, **END, duration_ms=TIME),
-    "pointer.gesture": obj(("tracks",), tracks={"type": "array", "minItems": 1, "maxItems": 5, "items": TRACK}),
+    "pointer.pinch": obj(("x", "y", "end_x", "end_y"), **XY, **END, duration_ms=TIME, **POST_ACTION_FIELDS),
+    "pointer.gesture": obj(("tracks",), tracks={"type": "array", "minItems": 1, "maxItems": 5, "items": TRACK},
+                           **POST_ACTION_FIELDS),
     "pointer.move": obj(("x", "y"), **XY, duration_ms=TIME),
     "pointer.click": obj(("x", "y"), **XY, button=BUTTON, count=integer(1, 3), hold_ms=TIME,
-                         interval_ms=integer(10, 500)),
-    "pointer.double_tap": obj(("x", "y"), **XY, interval_ms=integer(10, 400), hold_ms=integer(0, 300)),
-    "pointer.long_press": obj(("x", "y"), **XY, duration_ms=integer(100, 5000)),
+                         interval_ms=integer(10, 500), **POST_ACTION_FIELDS),
+    "pointer.double_tap": obj(("x", "y"), **XY, interval_ms=integer(10, 400), hold_ms=integer(0, 300),
+                              **POST_ACTION_FIELDS),
+    "pointer.long_press": obj(("x", "y"), **XY, duration_ms=integer(100, 5000), **POST_ACTION_FIELDS),
     "pointer.drag": obj(("x", "y", "end_x", "end_y"), **XY, **END, button=BUTTON, duration_ms=TIME,
                         steps=integer(1, 200), hold_ms=TIME, end_hold_ms=TIME,
-                        points={"type": "array", "minItems": 2, "maxItems": 100, "items": PATH_POINT}),
+                        points={"type": "array", "minItems": 2, "maxItems": 100, "items": PATH_POINT},
+                        **POST_ACTION_FIELDS),
     "pointer.swipe": obj(("x", "y", "end_x", "end_y"), **XY, **END, duration_ms=integer(50, 5000),
-                         steps=integer(1, 200)),
-    "pointer.scroll": obj(("x", "y"), **XY, dx=integer(-30, 30), dy=integer(-30, 30)),
+                         steps=integer(1, 200), **POST_ACTION_FIELDS),
+    "pointer.scroll": obj(("x", "y"), **XY, dx=integer(-30, 30), dy=integer(-30, 30), **POST_ACTION_FIELDS),
 
     # Keyboard & text
     "keyboard.press": obj(("keys",), keys={"type": "array", "minItems": 1, "maxItems": 5,
-                                          "items": string(24, 1, r"^[a-zA-Z0-9_+-]+$")}),
-    "keyboard.dismiss": obj(),
+                                          "items": string(24, 1, r"^[a-zA-Z0-9_+-]+$")},
+                          **POST_ACTION_FIELDS),
+    "keyboard.dismiss": obj(**POST_ACTION_FIELDS),
     "keyboard.visible": obj(),
     "text.insert": obj(("text",), text=TEXT, replace=BOOLEAN, method=TEXT_METHOD,
-                       verify_focus=BOOLEAN, **ELEMENT_TARGET_FIELDS),
-    "text.replace": obj(("text",), text=TEXT, method=TEXT_METHOD, verify_focus=BOOLEAN, **ELEMENT_TARGET_FIELDS),
-    "text.clear": obj(**ELEMENT_TARGET_FIELDS),
+                       verify_focus=BOOLEAN, **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "text.replace": obj(("text",), text=TEXT, method=TEXT_METHOD, verify_focus=BOOLEAN,
+                        **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "text.clear": obj(**ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
     "clipboard.get": obj(),
     "clipboard.set": obj(("text",), text=TEXT),
 
@@ -189,30 +207,47 @@ COMMANDS = {
     "ui.target": obj(window_id=IDENTIFIER, owner_app=string(255), scope=SCOPE),
     "ui.active_window": obj(),
     "ui.active_application": obj(),
+    "ui.settle": obj(mode=SETTLE_MODE, quiet_ms=integer(50, 5000), timeout_ms=integer(100, 30000),
+                     target_selector=SELECTOR,
+                     return_format=choice("none", "compact", "summary", "diff", "full")),
     "alert.present": obj(),
-    "alert.accept": obj(label=string(256), timeout_ms=integer(100, 15000)),
-    "alert.deny": obj(label=string(256), timeout_ms=integer(100, 15000)),
-    "alert.dismiss": obj(timeout_ms=integer(100, 15000)),
+    "alert.accept": obj(label=string(256), timeout_ms=integer(100, 15000), **POST_ACTION_FIELDS),
+    "alert.deny": obj(label=string(256), timeout_ms=integer(100, 15000), **POST_ACTION_FIELDS),
+    "alert.dismiss": obj(timeout_ms=integer(100, 15000), **POST_ACTION_FIELDS),
 
-    # Accessibility tree & element control / assertions / scrolling
-    "tree.snapshot": obj(limit=integer(1, 2500), window_id=IDENTIFIER, scope=SCOPE, include_hidden=BOOLEAN),
+    # Accessibility tree, diffs & element control / assertions / scrolling
+    "tree.snapshot": obj(
+        limit=integer(1, 2500), window_id=IDENTIFIER, scope=SCOPE, include_hidden=BOOLEAN,
+        format=OBSERVATION_FORMAT, interactive_only=BOOLEAN, visible_only=BOOLEAN,
+        max_depth=integer(1, 64), scope_selector=SELECTOR,
+        properties={"type": "array", "minItems": 1, "maxItems": 32, "items": IDENTIFIER},
+        max_text_len=integer(16, 2048), ref_all=BOOLEAN, force_refresh=BOOLEAN,
+        wait_idle_ms=integer(0, 5000),
+    ),
+    "tree.diff": obj(
+        from_generation=integer(1, 2147483647), from_snapshot_id=IDENTIFIER,
+        format=OBSERVATION_FORMAT, bounds_tolerance=integer(0, 50),
+        full_recovery_ratio=number(0.1, 1.0), force_refresh=BOOLEAN,
+        window_id=IDENTIFIER, scope=SCOPE, include_hidden=BOOLEAN,
+    ),
     "element.find": obj(("selector",), selector=SELECTOR, window_id=IDENTIFIER, scope=SCOPE, include_hidden=BOOLEAN),
     "element.click": obj(button=BUTTON, count=integer(1, 3), hold_ms=TIME, interval_ms=integer(10, 500),
-                         **ELEMENT_TARGET_FIELDS),
-    "element.toggle": obj(target_state=BOOLEAN, **ELEMENT_TARGET_FIELDS),
+                         **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "element.toggle": obj(target_state=BOOLEAN, **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
     "element.adjust": obj(value=number(-1e9, 1e9), percent=number(0.0, 100.0),
                           direction=choice("increment", "decrement"), steps=integer(1, 50),
-                          **ELEMENT_TARGET_FIELDS),
-    "element.set_value": obj(("value",), value=TEXT, replace=BOOLEAN, **ELEMENT_TARGET_FIELDS),
-    "element.focus": obj(**ELEMENT_TARGET_FIELDS),
-    "element.perform_action": obj(("action",), action=string(128), args={"type": "object"}, **ELEMENT_TARGET_FIELDS),
-    "element.assert": obj(selector=SELECTOR, id=IDENTIFIER, snapshot_id=IDENTIFIER, index=integer(0, 2499),
-                          state=ASSERT_STATE, expected=ELEMENT_EXPECTATION),
-    "element.wait": obj(selector=SELECTOR, id=IDENTIFIER, snapshot_id=IDENTIFIER, index=integer(0, 2499),
-                        state=ASSERT_STATE, expected=ELEMENT_EXPECTATION,
+                          **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "element.set_value": obj(("value",), value=TEXT, replace=BOOLEAN, **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "element.focus": obj(**ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "element.perform_action": obj(("action",), action=string(128), args={"type": "object"},
+                                  **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "element.assert": obj(selector=SELECTOR, id=IDENTIFIER, snapshot_id=IDENTIFIER, ref=ELEMENT_REF,
+                          index=integer(0, 2499), state=ASSERT_STATE, expected=ELEMENT_EXPECTATION),
+    "element.wait": obj(selector=SELECTOR, id=IDENTIFIER, snapshot_id=IDENTIFIER, ref=ELEMENT_REF,
+                        index=integer(0, 2499), state=ASSERT_STATE, expected=ELEMENT_EXPECTATION,
                         timeout_ms=integer(100, 30000), interval_ms=integer(50, 2000)),
     "element.scroll": obj(("direction",), direction=DIRECTION, distance=number(0.05, 1.0),
-                          duration_ms=integer(100, 3000), **ELEMENT_TARGET_FIELDS),
+                          duration_ms=integer(100, 3000), **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
     "element.scroll_into_view": obj(("selector",), selector=SELECTOR, container_selector=SELECTOR,
                                     direction=choice("auto", "down", "up", "left", "right"),
                                     max_scrolls=integer(1, 30), step_distance=number(0.1, 0.95)),
@@ -220,10 +255,10 @@ COMMANDS = {
                                    **ELEMENT_TARGET_FIELDS),
     "element.scroll_to_end": obj(direction=choice("vertical", "horizontal"), max_scrolls=integer(1, 30),
                                  **ELEMENT_TARGET_FIELDS),
-    "element.drag": obj(target_id=IDENTIFIER, target_selector=SELECTOR,
+    "element.drag": obj(target_id=IDENTIFIER, target_selector=SELECTOR, target_ref=ELEMENT_REF,
                         dx=integer(-16383, 16383), dy=integer(-16383, 16383),
                         end_x=COORD, end_y=COORD, duration_ms=TIME, steps=integer(1, 200), hold_ms=TIME,
-                        **ELEMENT_TARGET_FIELDS),
+                        **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
 
     # Screenshots, visual, recording, tracing, performance, network, diagnostics
     "screenshot.capture": obj(wait_stable_ms=integer(0, 5000), timeout_ms=integer(100, 15000),
@@ -266,8 +301,25 @@ COMMANDS = {
     "app.install": obj(("id",), id=APP_ID),
     "app.deeplink": obj(("url",), id=APP_ID, url=string(4096)),
 
-    # Device metadata, orientation & configuration
+    # Device metadata, discovery, physical connectivity, orientation & isolation
     "device.info": obj(),
+    "device.list": obj(platform=choice("android", "ios", "all"), probe=BOOLEAN),
+    "device.readiness": obj(device_id=IDENTIFIER),
+    "device.connect": obj(("address",), address=string(256)),
+    "device.pair": obj(("address", "code"), address=string(256), code=string(32)),
+    "device.reconnect": obj(device_id=IDENTIFIER),
+    "device.reserve": obj(device_key=IDENTIFIER, agent_id=IDENTIFIER,
+                          ttl_ms=integer(5000, 3600000), wait_ms=integer(0, 60000)),
+    "device.heartbeat": obj(device_key=IDENTIFIER, lease_id=IDENTIFIER, fence_token=integer(1, 2147483647)),
+    "device.release": obj(device_key=IDENTIFIER, lease_id=IDENTIFIER, fence_token=integer(1, 2147483647)),
+    "device.transfer": obj(("to_agent_id",), device_key=IDENTIFIER, from_lease_id=IDENTIFIER,
+                           to_agent_id=IDENTIFIER, to_session_id=IDENTIFIER,
+                           ttl_ms=integer(5000, 3600000)),
+    "device.reservations": obj(),
+    "takeover.start": obj(reason=string(512), ttl_ms=integer(5000, 3600000),
+                          drain_timeout_ms=integer(100, 30000)),
+    "takeover.release": obj(hold_id=IDENTIFIER),
+    "takeover.status": obj(),
     "device.rotate": obj(("direction",), direction=choice("left", "right"), wait_settled_ms=integer(0, 10000)),
     "device.orientation": obj(("orientation",), orientation=ORIENTATION, wait_settled_ms=integer(0, 10000)),
     "device.configure": obj(appearance=choice("light", "dark"), font_scale=number(0.5, 3.0), orientation=ORIENTATION),
@@ -357,20 +409,20 @@ def validate_operation(operation, commands):
                                details={"field": f"params.{sel_key}", "reason": "empty_selector"})
     if command in ("element.click", "element.toggle", "element.adjust", "element.set_value",
                    "element.focus", "element.perform_action", "element.drag"):
-        has_ref = "id" in params or "snapshot_id" in params
-        if has_ref and not ("id" in params and "snapshot_id" in params):
+        has_pair = "id" in params or "snapshot_id" in params
+        if has_pair and not ("id" in params and "snapshot_id" in params):
             raise CommandError("invalid_arguments", "Provide both id and snapshot_id when targeting by reference.",
                                details={"field": "params.id", "reason": "incomplete_reference"})
-        if not has_ref and "selector" not in params:
-            raise CommandError("invalid_arguments", "Provide either selector or id + snapshot_id.",
+        if not has_pair and "selector" not in params and "ref" not in params:
+            raise CommandError("invalid_arguments", "Provide selector, ref (@eN), or id + snapshot_id.",
                                details={"field": "params.selector", "reason": "missing_target"})
     if command in ("element.assert", "element.wait"):
-        has_ref = "id" in params or "snapshot_id" in params
-        if has_ref and not ("id" in params and "snapshot_id" in params):
+        has_pair = "id" in params or "snapshot_id" in params
+        if has_pair and not ("id" in params and "snapshot_id" in params):
             raise CommandError("invalid_arguments", "Provide both id and snapshot_id when targeting by reference.",
                                details={"field": "params.id", "reason": "incomplete_reference"})
-        if not has_ref and "selector" not in params:
-            raise CommandError("invalid_arguments", "Provide either selector or id + snapshot_id.",
+        if not has_pair and "selector" not in params and "ref" not in params:
+            raise CommandError("invalid_arguments", "Provide selector, ref (@eN), or id + snapshot_id.",
                                details={"field": "params.selector", "reason": "missing_target"})
         if "state" not in params and "expected" not in params:
             raise CommandError("invalid_arguments", "Provide state or expected for element assertion.",
@@ -380,7 +432,7 @@ def validate_operation(operation, commands):
             raise CommandError("invalid_arguments", "Provide value, percent, or direction for element.adjust.",
                                details={"field": "params.value", "reason": "missing_adjustment"})
     if command == "element.drag":
-        has_target = "target_id" in params or "target_selector" in params
+        has_target = "target_id" in params or "target_selector" in params or "target_ref" in params
         has_end = "end_x" in params or "end_y" in params
         has_delta = "dx" in params or "dy" in params
         if has_end and not ("end_x" in params and "end_y" in params):

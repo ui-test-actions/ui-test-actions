@@ -16,6 +16,8 @@ Use [multi-device orchestration](multi-device.md) to synchronize workflows and s
 
 Use [performance measurements](performance.md) to collect startup, action timing, and native app process data.
 
+Use [physical Android & iOS device support](physical-devices.md) for USB/wireless device discovery, CoreDevice readiness, multi-device fail-closed selection, and self-hosted runner setup.
+
 Download the current job's `connection.json` and keep the private session token in a file on the agent host. Its URL is an HTTPS origin and its session ID identifies the intended runner. The command-line client checks that ID before making a request and refuses HTTP redirects.
 
 ```bash
@@ -96,6 +98,14 @@ Structured error codes distinguish `invalid_arguments` (400, with rejected field
 ```
 
 Use the correct platform modifier, such as `command` on macOS and the visible iOS Simulator. An absence assertion fails when a truncated tree cannot establish absence. A batch validates every command and argument shape before applying any step. If an action then fails during execution, the batch stops and reports the completed count. Earlier steps remain applied. Capture fresh state before deciding how to recover. The wait timeout covers polling and may be exceeded by an individual native observation already in progress.
+
+### Compact observations, snapshot diffs, automatic UI settling, and device isolation (v4.1+)
+
+- **Token-efficient observations (`tree.snapshot`)**: Pass `format: "compact"` or `format: "summary"` alongside optional `interactive_only`, `visible_only`, `max_depth`, `scope_selector`, `properties`, `max_text_len`, `ref_all`, and `force_refresh`. Compact snapshots fold redundant containers, promote labels onto unlabeled Compose/UIKit buttons, strip invisible BiDi formatting marks while preserving Arabic/Unicode/RTL and grapheme clusters, and mint short stable element references (`@e1`, `@e2`, or generation-pinned `@e1-s1024`) usable directly via `ref` on `element.*` and `text.*` commands. Omitting `format` (or `format: "full"`) preserves the complete diagnostic snapshot schema.
+- **Keyed structural snapshot diffs (`tree.diff`)**: Pass optional `from_generation` or `from_snapshot_id` to receive incremental `added`, `removed`, `modified` (with field deltas), `reordered`, `focus_changed`, and `window_changed` entries plus compact text diff output. Stable `@eN` refs carry forward on the same screen; screen/app/viewport swaps or high churn (>65%) automatically recover with `mode: "full_recovery"`.
+- **Automatic UI settling (`ui.settle` & post-action options)**: Settle UI automatically via `ui.settle` (`mode`: `off`, `fast`, `normal`, `strict`, `target`) or inline on mutating commands via `settle`, `settle_quiet_ms`, `settle_timeout_ms`, `return_diff: true`, or `return_snapshot: "compact"`. Combines native event-sequence idle signals (from the persistent Android Accessibility daemon) with adaptive tree stability and **volatile-widget quarantine** so continuous animations, clocks, and progress spinners do not block settling.
+- **Persistent Android Accessibility daemon & hybrid iOS XCTest runner**: On Android, `android-a11y-daemon: '1'` replaces repeated `uiautomator dump` XML subprocesses with an unrooted persistent `Instrumentation` daemon communicating direct UTF-8 JSON over an authenticated abstract Unix socket, with automatic fallback to `uiautomator dump`. On iOS, `ios-xctest-url` connects `UitaXCTestRunner` for cross-process `AXRemoteElement` sheets (`UIDocumentPickerViewController`, `com.apple.DocumentsApp`) and physical iOS devices.
+- **Decentralized device isolation & Human Takeover**: Use `device.reserve`, `device.heartbeat`, `device.release`, `device.transfer`, `device.reservations` and `takeover.start`, `takeover.release`, `takeover.status` (or `POST /v1/takeover/start`, `/v1/takeover/release`, `GET /v1/takeover/status`). Zero central daemon required: short-lived kernel file locks + atomic `state.json` enforce strictly monotonic fencing tokens, automatic dead-PID recovery, and safe Human Takeover pausing (`423 human_takeover_active`) without dropping the agent's lease.
 
 ### Visual evidence
 

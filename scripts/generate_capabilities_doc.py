@@ -13,17 +13,20 @@ from automation import Automation
 from contract import COMMANDS
 from desktop_driver import DesktopDriver
 from ios_axe import AxeSimulator
+from ios_xctest import IosXCTestDriver
 from mobile_driver import MobileDriver
 from webdriver_driver import WebDriverMobile
 
 
 def _driver_caps():
-    # Android ADB (with IME + TouchInjector + app-ids + environment + deeplinks)
+    # Android ADB (Emulator/Physical with Daemon + IME + TouchInjector + app-ids + environment + deeplinks)
     android_adb = object.__new__(MobileDriver)
     android_adb.target = "android"
     android_adb.legacy = Mock()
     android_adb.ime = Mock()
     android_adb.touch = Mock()
+    android_adb.a11y_daemon = Mock()
+    android_adb.is_physical_ios = False
     android_adb.app_ids = frozenset({"dev.example.app"})
     android_adb.install_paths = {"dev.example.app": "/tmp/app.apk"}
     android_adb.url_schemes = frozenset({"example"})
@@ -34,12 +37,14 @@ def _driver_caps():
     android_wd.mobile = android_adb
     android_wd.target = "android"
 
-    # iOS AXe
+    # iOS Simulator (AXe)
     ios_mobile = object.__new__(MobileDriver)
     ios_mobile.target = "ios"
     ios_mobile.legacy = None
     ios_mobile.ime = None
     ios_mobile.touch = None
+    ios_mobile.a11y_daemon = None
+    ios_mobile.is_physical_ios = False
     ios_mobile.app_ids = frozenset({"dev.example.app"})
     ios_mobile.install_paths = {"dev.example.app": "/tmp/App.app"}
     ios_mobile.url_schemes = frozenset({"example"})
@@ -47,6 +52,22 @@ def _driver_caps():
 
     ios_axe = object.__new__(AxeSimulator)
     ios_axe.mobile = ios_mobile
+
+    # iOS Physical (XCTest + devicectl)
+    ios_phys_mobile = object.__new__(MobileDriver)
+    ios_phys_mobile.target = "ios"
+    ios_phys_mobile.legacy = None
+    ios_phys_mobile.ime = None
+    ios_phys_mobile.touch = None
+    ios_phys_mobile.a11y_daemon = None
+    ios_phys_mobile.is_physical_ios = True
+    ios_phys_mobile.app_ids = frozenset({"dev.example.app"})
+    ios_phys_mobile.install_paths = {"dev.example.app": "/tmp/App.app"}
+    ios_phys_mobile.url_schemes = frozenset({"example"})
+    ios_phys_mobile.environment = Mock(capabilities=lambda: ())
+
+    ios_xctest = object.__new__(IosXCTestDriver)
+    ios_xctest.mobile = ios_phys_mobile
 
     # iOS Appium
     ios_wd = object.__new__(WebDriverMobile)
@@ -68,9 +89,10 @@ def _driver_caps():
         return apps
 
     drivers = {
-        "Android (ADB)": android_adb,
+        "Android (ADB/Daemon)": android_adb,
         "Android (Appium)": android_wd,
-        "iOS (AXe)": ios_axe,
+        "iOS Sim (AXe)": ios_axe,
+        "iOS Phys (XCTest)": ios_xctest,
         "iOS (Appium)": ios_wd,
         "Linux": desktop_caps("linux"),
         "macOS": desktop_caps("macos"),

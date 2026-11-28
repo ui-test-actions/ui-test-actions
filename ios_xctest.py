@@ -1,0 +1,377 @@
+"""Clean-room loopback client and launcher for the persistent iOS XCTest runner.
+
+Enables:
+- Cross-process accessibility traversal of iOS remote XPC sheets (`UIDocumentPickerViewController`,
+  `PHPickerViewController`, `com.apple.DocumentsApp`, `com.apple.DocumentManagerUICore`) on both
+  iPhone and iPad Simulators AND physical iOS devices.
+- Direct XCTest interaction & screenshots on physical iOS devices (iOS 17+) without Appium.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from contract import CommandError
+from ios_axe import source_tree
+
+
+MAX_XCTEST_RESPONSE = 12 * 1024 * 1024
+
+
+def _allocate_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class XCTestClient:
+    """Loopback HTTP client for `UitaXCTestRunner`."""
+
+    def __init__(self, endpoint: str, *, token: str = ""):
+        parsed = urlsplit(endpoint)
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            or parsed.port is None
+            or not 1024 <= parsed.port <= 65535
+        ):
+            raise ValueError("ios-xctest-url must be an explicit loopback HTTP URL with a port.")
+        self.host = parsed.hostname
+        self.port = parsed.port
+        self.token = token
+
+    def _request(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 15.0):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        headers = {}
+        if self.token:
+            headers["X-UITA-Token"] = self.token
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(MAX_XCTEST_RESPONSE + 1)
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"XCTest runner request failed: {exc}") from None
+        finally:
+            conn.close()
+        if len(raw) > MAX_XCTEST_RESPONSE or resp.status >= 300:
+            raise RuntimeError(f"XCTest runner returned HTTP {resp.status}")
+        return resp.getheader("Content-Type", ""), raw
+
+    def health(self, timeout: float = 3.0) -> dict:
+        _, raw = self._request("GET", "/health", timeout=timeout)
+        return json.loads(raw.decode("utf-8"))
+
+    def snapshot_raw(self, *, bundle_id: str = "", include_remote: bool = True, max_depth: int = 48) -> dict:
+        q = f"/snapshot?include_remote={'1' if include_remote else '0'}&max_depth={int(max_depth)}"
+        if bundle_id:
+            from urllib.parse import quote
+            q += f"&bundle_id={quote(bundle_id)}"
+        t0 = time.monotonic()
+        _, raw = self._request("GET", q, timeout=18.0)
+        rt_ms = round((time.monotonic() - t0) * 1000, 2)
+        data = json.loads(raw.decode("utf-8"))
+        data["_host_roundtrip_ms"] = rt_ms
+        return data
+
+    def snapshot(self, viewport, *, bundle_id: str = "", limit: int = 2500, include_hidden: bool = True,
+                 include_remote: bool = True, max_depth: int = 48) -> dict:
+        t0 = time.monotonic()
+        raw = self.snapshot_raw(bundle_id=bundle_id, include_remote=include_remote, max_depth=max_depth)
+        roots = raw.get("roots") or []
+        vp = viewport
+        if not vp:
+            rv = raw.get("viewport") or {}
+            if rv.get("width") and rv.get("height"):
+                vp = (int(rv["width"]), int(rv["height"]))
+        t_norm0 = time.monotonic()
+        tree = source_tree(roots, vp, limit=limit, include_hidden=include_hidden)
+        t_done = time.monotonic()
+        tree["performance"] = {
+            "engine": "ios_xctest",
+            "extract_ms": float(raw.get("extract_ms", 0)),
+            "normalize_ms": round((t_done - t_norm0) * 1000, 2),
+            "total_ms": round((t_done - t0) * 1000, 2),
+            "cache_hit": False,
+            "probed_bundles": raw.get("probed_bundles") or [],
+        }
+        return tree
+
+    def tap(self, x: float, y: float, *, duration: float = 0.0, count: int = 1) -> dict:
+        _, raw = self._request("POST", "/tap", {"x": x, "y": y, "duration": duration, "count": count})
+        return json.loads(raw.decode("utf-8"))
+
+    def drag(self, x: float, y: float, end_x: float, end_y: float, *, hold: float = 0.05) -> dict:
+        _, raw = self._request("POST", "/drag", {"x": x, "y": y, "end_x": end_x, "end_y": end_y, "hold": hold})
+        return json.loads(raw.decode("utf-8"))
+
+    def type_text(self, text: str, *, bundle_id: str = "") -> dict:
+        _, raw = self._request("POST", "/type", {"text": text, "bundle_id": bundle_id})
+        return json.loads(raw.decode("utf-8"))
+
+    def button(self, name: str) -> dict:
+        _, raw = self._request("POST", "/button", {"name": name})
+        return json.loads(raw.decode("utf-8"))
+
+    def orientation(self, orientation: str) -> dict:
+        _, raw = self._request("POST", "/orientation", {"orientation": orientation})
+        return json.loads(raw.decode("utf-8"))
+
+    def screenshot(self) -> bytes:
+        _, raw = self._request("GET", "/screenshot", timeout=15.0)
+        return raw
+
+    def shutdown(self):
+        try:
+            self._request("POST", "/shutdown", {}, timeout=2.0)
+        except (OSError, RuntimeError):
+            pass
+
+
+class XCTestRunnerProcess:
+    """Builds and runs `UitaXCTestRunner.xcodeproj` for an iOS Simulator or physical device."""
+
+    def __init__(self, udid: str, *, is_physical: bool = False, bundle_id: str = "", derived_data: Path | None = None):
+        self.udid = udid
+        self.is_physical = is_physical
+        self.bundle_id = bundle_id
+        self.port = _allocate_port()
+        self.token = secrets.token_hex(16)
+        self._tmp_dd = None
+        if derived_data is None:
+            self._tmp_dd = tempfile.TemporaryDirectory(prefix="uita-xctest-dd-")
+            self.derived_data = Path(self._tmp_dd.name)
+        else:
+            self.derived_data = Path(derived_data)
+        self.proc = None
+        self.client = XCTestClient(f"http://127.0.0.1:{self.port}", token=self.token)
+
+    def start(self, *, build_timeout: int = 180, ready_timeout: int = 45) -> XCTestClient:
+        proj = Path(__file__).resolve().parent / "ios_xctest" / "UitaXCTestRunner.xcodeproj"
+        if not proj.is_dir():
+            raise RuntimeError("ios_xctest/UitaXCTestRunner.xcodeproj is missing")
+        destination = f"id={self.udid}"
+        build_cmd = [
+            "xcodebuild", "build-for-testing",
+            "-project", str(proj),
+            "-scheme", "UitaRunnerUITests",
+            "-configuration", "Release",
+            "-destination", destination,
+            "-derivedDataPath", str(self.derived_data),
+        ]
+        if not self.is_physical:
+            build_cmd.extend(["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"])
+        else:
+            team = os.environ.get("UI_TEST_IOS_DEVELOPMENT_TEAM") or os.environ.get("DEVELOPMENT_TEAM") or ""
+            if team:
+                build_cmd.append(f"DEVELOPMENT_TEAM={team}")
+            build_cmd.append("-allowProvisioningUpdates")
+
+        build_res = subprocess.run(build_cmd, capture_output=True, text=True, timeout=build_timeout)
+        if build_res.returncode != 0:
+            tail = (build_res.stderr or build_res.stdout or "")[-600:]
+            raise RuntimeError(f"xcodebuild build-for-testing failed (rc={build_res.returncode}): {tail}")
+
+        xctestruns = sorted(self.derived_data.glob("Build/Products/*.xctestrun"))
+        if not xctestruns:
+            raise RuntimeError("xcodebuild did not produce an .xctestrun file")
+
+        env = {
+            **os.environ,
+            "TEST_RUNNER_UITA_XCTEST_PORT": str(self.port),
+            "TEST_RUNNER_UITA_XCTEST_TOKEN": self.token,
+            "TEST_RUNNER_UITA_TARGET_BUNDLE_ID": self.bundle_id,
+        }
+        run_cmd = [
+            "xcodebuild", "test-without-building",
+            "-xctestrun", str(xctestruns[-1]),
+            "-destination", destination,
+            "-only-testing:UitaRunnerUITests/UitaXCTestRunner/testServeForever",
+        ]
+        self.proc = subprocess.Popen(run_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        deadline = time.monotonic() + ready_timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                out = ""
+                try:
+                    out = (self.proc.stdout.read() or b"").decode("utf-8", errors="replace")[-600:]
+                except OSError:
+                    pass
+                raise RuntimeError(f"XCTest runner exited prematurely (rc={self.proc.returncode}): {out}")
+            try:
+                if self.client.health(timeout=1.5).get("ok"):
+                    return self.client
+            except (OSError, RuntimeError, ValueError):
+                time.sleep(0.35)
+        self.close()
+        raise RuntimeError(f"XCTest runner did not become ready on port {self.port} within {ready_timeout}s")
+
+    def close(self):
+        try:
+            self.client.shutdown()
+        except (OSError, RuntimeError):
+            pass
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=4)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        if self._tmp_dd is not None:
+            try:
+                self._tmp_dd.cleanup()
+            except OSError:
+                pass
+            self._tmp_dd = None
+
+
+def looks_like_remote_ios_sheet(tree: dict) -> bool:
+    """Detect whether an AXe tree contains a cross-process iOS sheet/picker whose inner content is hidden."""
+    nodes = tree.get("nodes") or []
+    if not nodes:
+        return True
+    has_browse_tab = False
+    has_recents_tab = False
+    has_remote_marker = False
+    has_file_cells = False
+    for n in nodes:
+        lbl = (n.get("label") or n.get("name") or "").strip().lower()
+        role = n.get("role") or ""
+        native = n.get("native") or {}
+        if native.get("is_remote") or "remote" in str(n.get("native_role") or "").lower():
+            has_remote_marker = True
+        if role in ("tab", "button") and lbl == "browse":
+            has_browse_tab = True
+        if role in ("tab", "button") and lbl == "recents":
+            has_recents_tab = True
+        if "documentsapp" in str(n.get("owner_app") or "").lower() or "documentmanager" in str(n.get("owner_app") or "").lower():
+            has_remote_marker = True
+        if role in ("listitem", "button", "text") and ("." in lbl and any(lbl.endswith(ext) for ext in (".txt", ".pdf", ".png", ".jpg", ".json", ".csv"))):
+            has_file_cells = True
+    # Classic UIDocumentPickerViewController signature: AXe sees Browse/Recents chrome or remote host but no file rows
+    if (has_browse_tab and has_recents_tab and not has_file_cells) or (has_remote_marker and not has_file_cells):
+        return True
+    return False
+
+
+class IosXCTestDriver:
+    """Standalone iOS driver backed by `UitaXCTestRunner` (supports physical iOS devices & Simulators)."""
+
+    def __init__(self, endpoint: str, mobile, *, token: str = ""):
+        self.client = XCTestClient(endpoint, token=token)
+        self.mobile = mobile
+        self.viewport = None
+        self.active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
+
+    def capabilities(self):
+        return set(self.mobile.capabilities()) | {
+            "tree.snapshot", "pointer.click", "pointer.double_tap", "pointer.long_press",
+            "pointer.drag", "pointer.swipe", "text.insert", "device.info", "device.orientation",
+            "ui.windows", "ui.active_window", "ui.active_application",
+            "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
+        }
+
+    def capture(self):
+        from io import BytesIO
+        from PIL import Image
+
+        if getattr(self.mobile, "is_physical_ios", False):
+            try:
+                from physical_devices import ios_physical_screenshot
+                raw = ios_physical_screenshot(self.mobile.device)
+            except (OSError, RuntimeError):
+                raw = self.client.screenshot()
+        else:
+            raw = self.client.screenshot()
+        with Image.open(BytesIO(raw)) as img:
+            if self.viewport is None:
+                snap = self.client.snapshot_raw(bundle_id=self.active_bundle_id, include_remote=False, max_depth=4)
+                rv = snap.get("viewport") or {}
+                if rv.get("width") and rv.get("height"):
+                    self.viewport = (int(rv["width"]), int(rv["height"]))
+                else:
+                    self.viewport = img.size
+            if img.size != self.viewport:
+                img = img.resize(self.viewport, Image.Resampling.LANCZOS)
+            out = BytesIO()
+            img.save(out, "PNG")
+            return out.getvalue()
+
+    def pointer(self, kind, points, duration):
+        x, y = points[0]
+        if kind == "click":
+            return self.execute("pointer.click", {"x": x, "y": y})
+        ex, ey = points[1]
+        return self.execute("pointer.drag", {"x": x, "y": y, "end_x": ex, "end_y": ey,
+                                             "duration_ms": round(duration * 1000)})
+
+    def type_text(self, text):
+        return self.execute("text.insert", {"text": text})
+
+    def execute(self, command, params):
+        if command == "tree.snapshot":
+            return self.client.snapshot(
+                self.viewport,
+                bundle_id=self.active_bundle_id,
+                limit=params.get("limit", 2500),
+                include_hidden=params.get("include_hidden", True),
+                include_remote=True,
+                max_depth=params.get("max_depth", 48),
+            )
+        if command == "pointer.click":
+            hold_s = params.get("hold_ms", 0) / 1000.0
+            return self.client.tap(params["x"], params["y"], duration=hold_s, count=params.get("count", 1))
+        if command == "pointer.double_tap":
+            return self.client.tap(params["x"], params["y"], count=2)
+        if command == "pointer.long_press":
+            return self.client.tap(params["x"], params["y"], duration=max(0.2, params.get("duration_ms", 800) / 1000.0))
+        if command in ("pointer.drag", "pointer.swipe"):
+            hold_s = max(0.05, params.get("hold_ms", 50) / 1000.0)
+            return self.client.drag(params["x"], params["y"], params["end_x"], params["end_y"], hold=hold_s)
+        if command == "text.insert":
+            return self.client.type_text(params["text"], bundle_id=self.active_bundle_id)
+        if command == "device.orientation":
+            return self.client.orientation(params["orientation"])
+        if command == "device.info":
+            from physical_devices import check_usbmuxd_available, ios_signing_readiness, probe_ios_physical_device
+            is_phys = getattr(self.mobile, "is_physical_ios", False)
+            details = probe_ios_physical_device(self.mobile.device) if is_phys else {}
+            vp = self.viewport or (0, 0)
+            return {
+                "platform": "ios",
+                "model": details.get("model") or ("iOS Physical Device" if is_phys else "iOS Simulator"),
+                "device_id": self.mobile.device,
+                "os_version": details.get("os_version", ""),
+                "api_level": None,
+                "form_factor_hardware": "physical" if is_phys else "simulator",
+                "transport": "usb" if (is_phys and check_usbmuxd_available()) else ("wireless" if is_phys else "simulator"),
+                "viewport": {"width": vp[0], "height": vp[1]},
+                "driver": {"name": "ios_xctest", "version": "4.1"},
+                "readiness": details if is_phys else {"ready_for_build": True},
+                "signing": ios_signing_readiness() if is_phys else None,
+                "capabilities": sorted(self.capabilities()),
+            }
+        if command in ("app.launch", "app.restart", "app.foreground", "app.resume"):
+            if params.get("id"):
+                self.active_bundle_id = params["id"]
+        return self.mobile.execute(command, params)
+
+    def close(self):
+        self.mobile.close()
+

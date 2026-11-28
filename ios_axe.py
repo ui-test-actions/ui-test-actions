@@ -4,6 +4,7 @@ from collections import deque
 from io import BytesIO
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import platform
 import re
@@ -274,12 +275,13 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
 
 
 class AxeSimulator:
-    def __init__(self, binary, mobile):
+    def __init__(self, binary, mobile, *, xctest=None):
         path = Path(binary)
         if not path.is_absolute() or not path.is_file():
             raise ValueError("ios-axe-path must name a runner-local AXe executable by absolute path.")
         self.binary = str(path)
         self.mobile = mobile
+        self.xctest = xctest
         self.viewport = None
         self.capture_size = None
         self.target_scope = {"scope": "active"}
@@ -287,6 +289,9 @@ class AxeSimulator:
         self._serve_failed = False
         self._pid_cache = (0.0, {})
         self._device_meta_cache = None
+        self._last_engine = "axe_oneshot"
+        self._active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
+        self._use_serve = os.environ.get("UI_TEST_AXE_SERVE", "1") != "0"
 
     def capabilities(self):
         return set(self.mobile.capabilities()) | {
@@ -337,6 +342,12 @@ class AxeSimulator:
             return None
 
     def axe(self, *args, timeout=20, stdin=None):
+        if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
+            served = self._axe_serve(*args)
+            if served is not None:
+                self._last_engine = "axe_serve"
+                return served
+        self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
 
     def _pid_map(self):
@@ -756,11 +767,53 @@ class AxeSimulator:
             scope = params.get("scope") or self.target_scope.get("scope", "active")
             window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
             include_hidden = params.get("include_hidden", True)
-            return source_tree(
-                self.observe(), self.viewport, limit=params.get("limit", 2500),
+            limit = params.get("limit", 2500)
+            t0 = time.monotonic()
+            roots = self.observe()
+            t1 = time.monotonic()
+            tree = source_tree(
+                roots, self.viewport, limit=limit,
                 pid_map=self._pid_map(), include_hidden=include_hidden,
                 window_filter=None if scope == "all" else window_filter,
             )
+            t2 = time.monotonic()
+            tree["performance"] = {
+                "engine": self._last_engine,
+                "extract_ms": round((t1 - t0) * 1000, 2),
+                "normalize_ms": round((t2 - t1) * 1000, 2),
+                "total_ms": round((t2 - t0) * 1000, 2),
+                "cache_hit": False,
+            }
+            # Escalate to XCTest cross-process runner when a remote XPC sheet (e.g. UIDocumentPickerViewController)
+            # is detected or scope == "all" so file picker rows inside com.apple.DocumentsApp are observable!
+            if self.xctest is not None:
+                from ios_xctest import looks_like_remote_ios_sheet
+                if scope == "all" or looks_like_remote_ios_sheet(tree):
+                    try:
+                        # Determine foreground bundle id if available
+                        fg_bundle = self._active_bundle_id
+                        for w in reversed(tree.get("windows") or ()):
+                            if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
+                                fg_bundle = w["owner_app"]
+                                break
+                        xc_tree = self.xctest.snapshot(
+                            self.viewport,
+                            bundle_id=fg_bundle,
+                            limit=limit,
+                            include_hidden=include_hidden,
+                            include_remote=True,
+                            max_depth=params.get("max_depth", 48),
+                        )
+                        if len(xc_tree.get("nodes") or ()) >= len(tree.get("nodes") or ()) or any(
+                            "documents" in str(n.get("owner_app") or "").lower()
+                            or (n.get("native") or {}).get("is_remote")
+                            for n in (xc_tree.get("nodes") or ())
+                        ):
+                            xc_tree["performance"]["escalated_from"] = self._last_engine
+                            return xc_tree
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            return tree
         if command == "ui.windows":
             tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
             return {"windows": tree["windows"]}

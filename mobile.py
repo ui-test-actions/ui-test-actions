@@ -22,8 +22,19 @@ def select_device(requested, available, kind):
 
 class Android:
     def __init__(self, device):
-        listing = output("adb", "devices").decode().splitlines()[1:]
-        online = [line.split()[0] for line in listing if line.split()[1:] == ["device"]]
+        listing_raw = output("adb", "devices", "-l").decode("utf-8", errors="replace")
+        from physical_devices import parse_adb_devices_long
+        parsed = parse_adb_devices_long(listing_raw)
+        if device:
+            match = next((d for d in parsed if d["id"] == device), None)
+            if match and not match["ready"]:
+                raise RuntimeError(
+                    f"Android device '{device}' is {match['state']}: {match.get('hint', 'reconnect or authorize')}"
+                )
+        online = [d["id"] for d in parsed if d["ready"]]
+        if not online and parsed:
+            states = ", ".join(f"{d['id']}={d['state']}" for d in parsed)
+            raise RuntimeError(f"No ready Android ADB devices ({states}); authorize USB debugging or reconnect.")
         self.adb = ("adb", "-s", select_device(device, online, "online ADB device"))
 
     def capture(self):

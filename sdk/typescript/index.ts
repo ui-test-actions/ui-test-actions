@@ -151,8 +151,73 @@ export class UiTestClient {
     return Buffer.from(image.data, "base64")
   }
 
-  async inspect(device: string, limit = 200): Promise<Result> {
-    return (await this.tool("ui_inspect", { device, limit })).structuredContent as Result
+  async inspect(
+    device: string,
+    limitOrOptions:
+      | number
+      | {
+          limit?: number
+          format?: "full" | "compact" | "summary"
+          interactive_only?: boolean
+          visible_only?: boolean
+          max_depth?: number
+          force_refresh?: boolean
+          ref_all?: boolean
+        } = 200,
+  ): Promise<Result> {
+    const args: Record<string, unknown> =
+      typeof limitOrOptions === "number" ? { device, limit: limitOrOptions } : { device, ...limitOrOptions }
+    return (await this.tool("ui_inspect", args)).structuredContent as Result
+  }
+
+  async diff(
+    device: string,
+    options: {
+      from_generation?: number
+      from_snapshot_id?: string
+      format?: "full" | "compact" | "summary"
+      force_refresh?: boolean
+    } = {},
+  ): Promise<Result> {
+    return (await this.tool("ui_diff", { device, ...options })).structuredContent as Result
+  }
+
+  async settle(
+    device: string,
+    options: {
+      mode?: "off" | "fast" | "normal" | "strict" | "target"
+      quiet_ms?: number
+      timeout_ms?: number
+      return_format?: "none" | "compact" | "summary" | "diff" | "full"
+    } = {},
+  ): Promise<Result> {
+    return (await this.tool("ui_settle", { device, ...options })).structuredContent as Result
+  }
+
+  async devices(device: string, platform: "all" | "android" | "ios" = "all", probe = true): Promise<Result> {
+    return (await this.tool("ui_devices", { device, platform, probe })).structuredContent as Result
+  }
+
+  async reserveDevice(
+    device: string,
+    options: { device_key?: string; agent_id?: string; ttl_ms?: number; wait_ms?: number } = {},
+  ): Promise<Result> {
+    return (await this.tool("ui_reserve_device", { device, ...options })).structuredContent as Result
+  }
+
+  async releaseDevice(
+    device: string,
+    options: { device_key?: string; lease_id?: string; fence_token?: number } = {},
+  ): Promise<Result> {
+    return (await this.tool("ui_release_device", { device, ...options })).structuredContent as Result
+  }
+
+  async takeover(
+    device: string,
+    action: "start" | "release" | "status",
+    options: { reason?: string; hold_id?: string } = {},
+  ): Promise<Result> {
+    return (await this.tool("ui_takeover", { device, action, ...options })).structuredContent as Result
   }
 
   async action(device: string, command: string, params: Params = {}, requestId?: string): Promise<Result> {

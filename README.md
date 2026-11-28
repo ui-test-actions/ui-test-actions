@@ -39,12 +39,15 @@ Declare a required string `workflow_dispatch` input named `token_sha256` and set
 | `desktop-apps` | JSON map of approved desktop app IDs to workflow-defined executable arguments and an optional working directory. Enables process commands. |
 | `app-ids`, `app-installs`, `deeplink-schemes` | Approved mobile lifecycle IDs, package paths, and URL schemes. |
 | `android-ime` | Enables the test-only Android Unicode input method by default. Set `'0'` to disable it. |
+| `android-a11y-daemon` | Enables the persistent on-device Android Accessibility daemon (`'1'` by default) for sub-second UI queries with automatic fallback to `uiautomator dump`. |
 | `file-exchange` | Set `'1'` to enable bounded desktop file staging and retrieval. |
 | `webdriver-url`, `webdriver-capabilities` | Optional runner-local Appium server and JSON capabilities. See backend verification status before adoption. |
 | `ios-axe-path` | Optional path to a runner-installed AXe executable for native Simulator elements. The setup and tested ref are in the automation guide. |
+| `ios-xctest-url` | Optional runner-local clean-room XCTest HTTP runner URL (`UitaXCTestRunner`) for cross-process iOS sheets/file pickers (`UIDocumentPickerViewController`) and physical iOS devices. |
+| `device-isolation`, `agent-id` | Set `device-isolation: '1'` on shared or self-hosted runners for zero-daemon exclusive per-device locking, monotonic fencing tokens, and Human Takeover support. |
 | `transport`, `transport-fallback` | Select the connection method and optional startup fallback. See the [transport guide](docs/transports.md) for provider inputs and copy-paste examples. |
 
-[Automation API, platform limits, and optional inputs](docs/automation.md) · [Code-generated capability matrix (83 commands)](docs/capabilities-matrix.md) · [Python SDK, TypeScript SDK & MCP guide](docs/clients.md)
+[Automation API, platform limits, and optional inputs](docs/automation.md) · [Physical Android & iOS devices](docs/physical-devices.md) · [Code-generated capability matrix (98 commands)](docs/capabilities-matrix.md) · [Python SDK, TypeScript SDK & MCP guide](docs/clients.md)
 
 ## Connect and hand the session to an agent
 

@@ -1,0 +1,913 @@
+"""Token-efficient compact snapshots, stable element refs, and keyed structural snapshot diffs."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import copy
+import re
+import secrets
+import unicodedata
+
+from semantics import build_index, match_node, unified_label
+
+
+# Invisible BiDi & zero-width formatting characters injected by OS pickers/RTL renderers
+_INVISIBLE_FORMAT_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WS_RE = re.compile(r"\s+")
+_GENERIC_RES_ID_RE = re.compile(r"^[A-Za-z0-9_.]+:id/[A-Za-z0-9_.-]+$")
+
+INTERACTIVE_ROLES = frozenset({
+    "button", "switch", "checkbox", "radio", "slider", "tab", "textbox",
+    "menuitem", "combobox", "link", "chip",
+})
+SCROLL_ROLES = frozenset({"scrollarea", "list", "webview"})
+STRUCTURAL_CONTAINER_ROLES = frozenset({
+    "view", "group", "framelayout", "linearlayout", "relativelayout",
+    "constraintlayout", "composeview", "viewgroup", "panel", "window",
+})
+SEMANTIC_TEXT_ROLES = frozenset({"text", "heading", "alert", "dialog", "sheet", "popover", "progress"})
+
+REF_PATTERN = re.compile(r"^@?e(\d+)(?:-s(\d+))?$")
+
+
+def clean_text(value: str | None) -> str:
+    """NFC-normalize and strip invisible BiDi/control marks while preserving visible Arabic/Unicode/RTL."""
+    if not isinstance(value, str) or not value:
+        return ""
+    text = unicodedata.normalize("NFC", value)
+    text = _INVISIBLE_FORMAT_RE.sub("", text)
+    text = _CTRL_RE.sub(" ", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def truncate_graphemes(text: str, max_clusters: int) -> str:
+    """Truncate text without splitting combining marks (Arabic harakat/accents) or surrogate/ZWJ clusters."""
+    if max_clusters <= 0 or not text:
+        return ""
+    if len(text) <= max_clusters:
+        return text
+    clusters = []
+    current = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        is_ext = cat in ("Mn", "Mc", "Me") or ch in ("\u200d", "\ufe0f", "\ufe0e")
+        if current and (is_ext or current[-1] == "\u200d"):
+            current.append(ch)
+        else:
+            if current:
+                clusters.append("".join(current))
+                if len(clusters) >= max_clusters:
+                    break
+            current = [ch]
+    if current and len(clusters) < max_clusters:
+        clusters.append("".join(current))
+    if len(clusters) < max_clusters:
+        return "".join(clusters)
+    joined = "".join(clusters)
+    if len(joined) < len(text):
+        return joined.rstrip() + "…"
+    return joined
+
+
+def parse_ref(ref_str: str) -> tuple[str, int | None]:
+    """Parse `@e12` or `@e12-s42` into (`@e12`, generation_or_None)."""
+    if not isinstance(ref_str, str):
+        raise ValueError("Element ref must be a string.")
+    m = REF_PATTERN.fullmatch(ref_str.strip())
+    if not m:
+        raise ValueError(f"Invalid element ref '{ref_str}'; expected '@e<N>' or '@e<N>-s<G>'.")
+    body = f"@e{int(m[1])}"
+    gen = int(m[2]) if m[2] is not None else None
+    return body, gen
+
+
+def _is_interactive(node: dict) -> bool:
+    props = node.get("properties") or {}
+    role = node.get("role") or ""
+    return bool(
+        role in INTERACTIVE_ROLES
+        or props.get("clickable")
+        or props.get("editable")
+        or props.get("checkable")
+        or props.get("adjustable")
+        or props.get("focusable") and role not in STRUCTURAL_CONTAINER_ROLES
+    )
+
+
+def _is_ref_eligible(node: dict, ref_all: bool = False) -> bool:
+    if ref_all:
+        return True
+    props = node.get("properties") or {}
+    role = node.get("role") or ""
+    return bool(
+        _is_interactive(node)
+        or role in SCROLL_ROLES
+        or props.get("scrollable")
+        or props.get("focused")
+    )
+
+
+def _node_label_cleaned(node: dict) -> str:
+    raw = unified_label(node.get("label"), node.get("name"), node.get("text"))
+    return clean_text(raw)
+
+
+def _collect_descendant_labels(node_id: str, children_by_id: dict) -> list[str]:
+    out = []
+    stack = list(reversed(children_by_id.get(node_id, ())))
+    seen = set()
+    while stack:
+        cur = stack.pop()
+        cid = cur["id"]
+        if cid in seen:
+            continue
+        seen.add(cid)
+        lbl = _node_label_cleaned(cur)
+        if lbl and not _GENERIC_RES_ID_RE.fullmatch(lbl):
+            out.append(lbl)
+        stack.extend(reversed(children_by_id.get(cid, ())))
+    return out
+
+
+def _in_viewport(bounds: dict | None, viewport: tuple[int, int] | None) -> str:
+    """Return 'visible', 'above', 'below', 'left', 'right', or 'none'."""
+    if not bounds or bounds.get("width", 0) <= 0 or bounds.get("height", 0) <= 0:
+        return "none"
+    if not viewport or viewport[0] <= 0 or viewport[1] <= 0:
+        return "visible"
+    vw, vh = viewport
+    x, y, w, h = bounds["x"], bounds["y"], bounds["width"], bounds["height"]
+    if y + h <= 0:
+        return "above"
+    if y >= vh:
+        return "below"
+    if x + w <= 0:
+        return "left"
+    if x >= vw:
+        return "right"
+    return "visible"
+
+
+def _compute_depths(nodes: list[dict]) -> dict[str, int]:
+    by_id = {n["id"]: n for n in nodes}
+    depths: dict[str, int] = {}
+    for n in nodes:
+        nid = n["id"]
+        d = 0
+        cur = n.get("parent_id")
+        seen = {nid}
+        while cur and cur in by_id and cur not in seen:
+            seen.add(cur)
+            d += 1
+            cur = by_id[cur].get("parent_id")
+        depths[nid] = d
+    return depths
+
+
+def _structural_identity_key(node: dict, by_id: dict, parent_keys: dict[str, str], ordinal_map: dict[str, int]) -> str:
+    """Build a stable semantic identity key for cross-snapshot diff matching."""
+    win = node.get("window_id") or ""
+    role = node.get("role") or "view"
+    aid = clean_text(node.get("accessibility_id") or node.get("resource_id") or "")
+    lbl = _node_label_cleaned(node)
+    if aid and not _GENERIC_RES_ID_RE.fullmatch(aid):
+        return f"aid:{win}:{role}:{aid}"
+    pid = node.get("parent_id")
+    p_anchor = parent_keys.get(pid, "root") if pid else "root"
+    if lbl:
+        return f"lbl:{win}:{role}:{truncate_graphemes(lbl, 64)}#{ordinal_map.get(node['id'], 0)}"
+    return f"pos:{p_anchor}/{role}#{ordinal_map.get(node['id'], 0)}"
+
+
+def build_compact_snapshot(
+    snapshot: dict,
+    *,
+    mode: str = "compact",
+    interactive_only: bool = False,
+    visible_only: bool = True,
+    max_depth: int | None = None,
+    scope_selector: dict | None = None,
+    window_id: str | None = None,
+    properties_allowlist: list[str] | None = None,
+    max_text_len: int = 140,
+    ref_all: bool = False,
+    generation: int | None = None,
+    prior_ref_map: dict[str, str] | None = None,
+    next_ref_counter: int = 1,
+    viewport: tuple[int, int] | None = None,
+    target: str = "",
+) -> dict:
+    """Produce a token-optimized compact/summary representation + internal ref table."""
+    raw_nodes = snapshot.get("nodes") or []
+    by_id, children_by_id = build_index(raw_nodes)
+
+    # 1. Optional subtree scope & window filter
+    scoped_ids: set[str] | None = None
+    if scope_selector:
+        matched = [n for n in raw_nodes if match_node(n, scope_selector, by_id, children_by_id)]
+        if matched:
+            scoped_ids = set()
+            queue = [matched[0]]
+            while queue:
+                cur = queue.pop(0)
+                if cur["id"] in scoped_ids:
+                    continue
+                scoped_ids.add(cur["id"])
+                queue.extend(children_by_id.get(cur["id"], ()))
+
+    nodes_pool = []
+    for n in raw_nodes:
+        if scoped_ids is not None and n["id"] not in scoped_ids:
+            continue
+        if window_id and n.get("window_id") != window_id and n.get("owner_app") != window_id:
+            continue
+        nodes_pool.append(n)
+
+    depths = _compute_depths(nodes_pool)
+    base_depth = min(depths.values()) if depths else 0
+
+    # 2. Compose / UIKit folding:
+    # Fold unlabeled clickable containers (e.g. Compose Button wrapping a single TextView)
+    # and skip redundant same-label child text/image nodes directly inside an interactive parent.
+    folded_label: dict[str, str] = {}
+    absorbed_ids: set[str] = set()
+    for n in nodes_pool:
+        nid = n["id"]
+        if nid in absorbed_ids:
+            continue
+        role = n.get("role") or ""
+        props = n.get("properties") or {}
+        if role in INTERACTIVE_ROLES or props.get("clickable"):
+            own_lbl = _node_label_cleaned(n)
+            kids = children_by_id.get(nid, [])
+            if not own_lbl and kids:
+                # Promote child text labels onto the interactive parent & absorb non-interactive label children
+                desc_labels = _collect_descendant_labels(nid, children_by_id)
+                if desc_labels:
+                    promoted = " · ".join(dict.fromkeys(desc_labels))
+                    folded_label[nid] = promoted
+                    for k in kids:
+                        if not _is_interactive(k) and k.get("role") in ("text", "image", "view"):
+                            absorbed_ids.add(k["id"])
+            elif own_lbl and kids:
+                # Absorb direct non-interactive child text/image with identical label
+                for k in kids:
+                    if not _is_interactive(k) and k.get("role") in ("text", "image"):
+                        if _node_label_cleaned(k) == own_lbl:
+                            absorbed_ids.add(k["id"])
+
+    # 3. Visibility & pruning + offscreen summary counts
+    offscreen_counts = {"above": 0, "below": 0, "left": 0, "right": 0}
+    kept_nodes = []
+    kept_ids: set[str] = set()
+    effective_interactive_only = interactive_only or (mode == "summary")
+
+    for n in nodes_pool:
+        nid = n["id"]
+        if nid in absorbed_ids:
+            continue
+        rel_depth = depths.get(nid, 0) - base_depth
+        if max_depth is not None and rel_depth > max_depth:
+            continue
+        role = n.get("role") or "view"
+        props = n.get("properties") or {}
+        lbl = folded_label.get(nid) or _node_label_cleaned(n)
+        val = clean_text(str(n["value"])) if n.get("value") is not None else ""
+        interactive = _is_interactive(n)
+        scrollable = role in SCROLL_ROLES or bool(props.get("scrollable"))
+
+        vp_pos = _in_viewport(n.get("bounds") or n.get("raw_bounds"), viewport)
+        is_vis = bool(n.get("visible", True)) and vp_pos == "visible"
+        if visible_only and not is_vis:
+            if interactive and vp_pos in offscreen_counts:
+                offscreen_counts[vp_pos] += 1
+            continue
+
+        # Drop empty structural containers
+        if role in STRUCTURAL_CONTAINER_ROLES and not interactive and not scrollable and not lbl and not val:
+            continue
+        if effective_interactive_only and not interactive and not scrollable:
+            # In summary/interactive_only mode, keep short headings/alerts/dialog titles for context
+            if role not in ("heading", "alert", "dialog", "sheet", "popover") or not lbl:
+                continue
+
+        # Deduplicate repeated label identical to kept nearest ancestor
+        parent_lbl = ""
+        cur_p = n.get("parent_id")
+        seen_p = set()
+        while cur_p and cur_p not in seen_p:
+            seen_p.add(cur_p)
+            if cur_p in kept_ids:
+                pnode = by_id.get(cur_p)
+                if pnode:
+                    parent_lbl = folded_label.get(cur_p) or _node_label_cleaned(pnode)
+                break
+            pnode = by_id.get(cur_p)
+            cur_p = pnode.get("parent_id") if pnode else None
+
+        if not interactive and lbl and parent_lbl and lbl == parent_lbl:
+            continue
+
+        kept_nodes.append((n, rel_depth, lbl, val, interactive, scrollable))
+        kept_ids.add(nid)
+
+    # 4. Recompute compacted display depths and assign stable/dense @eN refs
+    display_depths: dict[str, int] = {}
+    for n, _, _, _, _, _ in kept_nodes:
+        nid = n["id"]
+        d = 0
+        cur = n.get("parent_id")
+        seen = {nid}
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in kept_ids:
+                d += 1
+            pnode = by_id.get(cur)
+            cur = pnode.get("parent_id") if pnode else None
+        display_depths[nid] = d
+
+    # Compute structural keys for ref carry-forward
+    ordinal_counters: dict[tuple, int] = {}
+    ordinal_map: dict[str, int] = {}
+    parent_keys: dict[str, str] = {}
+    for n, _, lbl, _, _, _ in kept_nodes:
+        pid = n.get("parent_id") or "root"
+        key_tuple = (pid, n.get("role") or "view", lbl)
+        idx = ordinal_counters.get(key_tuple, 0)
+        ordinal_counters[key_tuple] = idx + 1
+        ordinal_map[n["id"]] = idx
+
+    compact_items = []
+    ref_to_node_id: dict[str, str] = {}
+    node_id_to_ref: dict[str, str] = {}
+    identity_to_ref: dict[str, str] = {}
+    used_refs: set[str] = set()
+    ref_counter = next_ref_counter
+
+    prior_ref_map = prior_ref_map or {}
+    lines = []
+    owner_apps = sorted({n.get("owner_app") for n in raw_nodes if n.get("owner_app")})
+    vp_str = f"{viewport[0]}x{viewport[1]}" if viewport else ""
+    gen_tag = f"s{generation}" if generation is not None else snapshot.get("snapshot_id", "")[:8]
+    header_parts = [f"# {gen_tag}"]
+    if target:
+        header_parts.append(target)
+    if vp_str:
+        header_parts.append(vp_str)
+    if owner_apps:
+        header_parts.append(owner_apps[0])
+    lines.append(" ".join(header_parts))
+
+    if offscreen_counts["above"] > 0:
+        lines.append(f"[offscreen above: {offscreen_counts['above']} interactive]")
+
+    for n, _, lbl, val, interactive, scrollable in kept_nodes:
+        nid = n["id"]
+        role = n.get("role") or "view"
+        props = n.get("properties") or {}
+        skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map)
+        parent_keys[nid] = skey
+
+        ref = None
+        if _is_ref_eligible(n, ref_all=ref_all):
+            prior_ref = prior_ref_map.get(skey)
+            if prior_ref and prior_ref not in used_refs:
+                ref = prior_ref
+            else:
+                while f"@e{ref_counter}" in used_refs:
+                    ref_counter += 1
+                ref = f"@e{ref_counter}"
+                ref_counter += 1
+            used_refs.add(ref)
+            ref_to_node_id[ref] = nid
+            node_id_to_ref[nid] = ref
+            identity_to_ref[skey] = ref
+
+        short_lbl = truncate_graphemes(lbl, max_text_len)
+        short_val = truncate_graphemes(val, max_text_len)
+
+        # Compact non-default state flags only (omit enabled=true, visible=true, password=false)
+        states = []
+        if n.get("enabled") is False:
+            states.append("disabled")
+        if props.get("checked") is True:
+            states.append("checked")
+        elif props.get("checked") is False and props.get("checkable"):
+            states.append("unchecked")
+        if props.get("selected") is True:
+            states.append("selected")
+        if props.get("focused") is True:
+            states.append("focused")
+        if props.get("expanded") is True:
+            states.append("expanded")
+        elif props.get("expanded") is False:
+            states.append("collapsed")
+        if props.get("editable") is True and role != "textbox":
+            states.append("editable")
+        if props.get("password") is True:
+            states.append("password")
+        if n.get("occluded") is True:
+            states.append("occluded")
+
+        d = 0 if effective_interactive_only else min(display_depths.get(nid, 0), 8)
+        indent = " " * d
+        parts = []
+        if ref:
+            parts.append(ref)
+        parts.append(role)
+        if short_lbl:
+            parts.append(f'"{short_lbl}"')
+        if short_val and short_val != short_lbl and not (role in ("switch", "checkbox") and short_val in ("0", "1")):
+            parts.append(f'val="{short_val}"')
+        if states:
+            parts.append("[" + ",".join(states) + "]")
+        lines.append(indent + " ".join(parts))
+
+        item = {
+            "id": nid,
+            "role": role,
+        }
+        if ref:
+            item["ref"] = ref
+            if generation is not None:
+                item["pinned_ref"] = f"{ref}-s{generation}"
+        if short_lbl:
+            item["label"] = short_lbl
+        if short_val and short_val != short_lbl:
+            item["value"] = short_val
+        if n.get("numeric_value") is not None:
+            item["numeric_value"] = n["numeric_value"]
+        if states:
+            item["states"] = states
+        if properties_allowlist:
+            sel_props = {k: props[k] for k in properties_allowlist if k in props}
+            if sel_props:
+                item["properties"] = sel_props
+        compact_items.append(item)
+
+    if offscreen_counts["below"] > 0:
+        lines.append(f"[offscreen below: {offscreen_counts['below']} interactive]")
+
+    out = {
+        "snapshot_id": snapshot.get("snapshot_id"),
+        "generation": generation,
+        "format": mode,
+        "text": "\n".join(lines),
+        "nodes": compact_items,
+        "node_count": len(compact_items),
+        "raw_node_count": len(raw_nodes),
+        "truncated": bool(snapshot.get("truncated")),
+        "offscreen": {k: v for k, v in offscreen_counts.items() if v > 0},
+        "_ref_to_node_id": ref_to_node_id,
+        "_node_id_to_ref": node_id_to_ref,
+        "_identity_to_ref": identity_to_ref,
+        "_next_ref_counter": ref_counter,
+    }
+    if snapshot.get("focused_element_id"):
+        fid = snapshot["focused_element_id"]
+        out["focused_ref"] = node_id_to_ref.get(fid)
+        out["focused_element_id"] = fid
+    if snapshot.get("windows"):
+        out["windows"] = [
+            {"id": w.get("id"), "owner_app": w.get("owner_app"), "type": w.get("type"), "active": w.get("active")}
+            for w in snapshot["windows"]
+            if w.get("active") or w.get("modal") or w.get("type") in ("application", "dialog", "alert", "popover", "sheet", "system_ui")
+        ]
+    return out
+
+
+def _semantic_node_signature(node: dict) -> dict:
+    """Extract normalized comparable semantic attributes for keyed diffing & reconstruction."""
+    props = node.get("properties") or {}
+    bounds = node.get("bounds")
+    q_bounds = None
+    if isinstance(bounds, dict):
+        q_bounds = {
+            "x": int(bounds.get("x", 0)),
+            "y": int(bounds.get("y", 0)),
+            "width": int(bounds.get("width", 0)),
+            "height": int(bounds.get("height", 0)),
+        }
+    return {
+        "role": node.get("role") or "view",
+        "label": _node_label_cleaned(node),
+        "text": clean_text(node.get("text")),
+        "value": clean_text(str(node["value"])) if node.get("value") is not None else None,
+        "numeric_value": node.get("numeric_value"),
+        "enabled": node.get("enabled", True),
+        "visible": node.get("visible", True),
+        "occluded": bool(node.get("occluded", False)),
+        "checked": props.get("checked"),
+        "selected": props.get("selected"),
+        "focused": props.get("focused"),
+        "expanded": props.get("expanded"),
+        "bounds": q_bounds,
+        "parent_id": node.get("parent_id"),
+        "window_id": node.get("window_id"),
+        "accessibility_id": clean_text(node.get("accessibility_id") or node.get("resource_id") or ""),
+    }
+
+
+def _bounds_changed(b1: dict | None, b2: dict | None, tolerance: int = 2) -> bool:
+    if b1 is None and b2 is None:
+        return False
+    if b1 is None or b2 is None:
+        return True
+    return any(abs(b1.get(k, 0) - b2.get(k, 0)) > tolerance for k in ("x", "y", "width", "height"))
+
+
+def _index_for_diff(snapshot: dict) -> tuple[OrderedDict[str, dict], dict[str, int]]:
+    """Index nodes by unique structural key plus sibling order."""
+    nodes = snapshot.get("nodes") or []
+    by_id, _ = build_index(nodes)
+    sibling_order: dict[str, int] = {}
+    sib_counts: dict[str, int] = {}
+    key_counts: dict[str, int] = {}
+    parent_keys: dict[str, str] = {}
+    indexed: OrderedDict[str, dict] = OrderedDict()
+
+    for n in nodes:
+        pid = n.get("parent_id") or "__root__"
+        sib_idx = sib_counts.get(pid, 0)
+        sib_counts[pid] = sib_idx + 1
+        sibling_order[n["id"]] = sib_idx
+
+    ord_counts: dict[tuple, int] = {}
+    ord_map: dict[str, int] = {}
+    for n in nodes:
+        pid = n.get("parent_id") or "__root__"
+        role = n.get("role") or "view"
+        lbl = _node_label_cleaned(n)
+        t = (pid, role, lbl)
+        ord_map[n["id"]] = ord_counts.get(t, 0)
+        ord_counts[t] = ord_map[n["id"]] + 1
+
+    for n in nodes:
+        base_key = _structural_identity_key(n, by_id, parent_keys, ord_map)
+        seen = key_counts.get(base_key, 0)
+        key_counts[base_key] = seen + 1
+        unique_key = base_key if seen == 0 else f"{base_key}@{seen}"
+        parent_keys[n["id"]] = unique_key
+        sig = _semantic_node_signature(n)
+        sig["id"] = n["id"]
+        sig["sibling_index"] = sibling_order[n["id"]]
+        sig["key"] = unique_key
+        indexed[unique_key] = sig
+    return indexed, sibling_order
+
+
+def _snapshot_app_signature(snapshot: dict) -> tuple[str, tuple]:
+    nodes = snapshot.get("nodes") or []
+    wins = snapshot.get("windows") or []
+    active_win = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
+    owner = (active_win.get("owner_app") if active_win else "") or next(
+        (n.get("owner_app") for n in nodes if n.get("owner_app")), ""
+    )
+    win_sig = tuple((w.get("owner_app"), w.get("type"), bool(w.get("active")), bool(w.get("modal"))) for w in wins)
+    return owner, win_sig
+
+
+def diff_snapshots(
+    prev_entry: dict | None,
+    curr_snapshot: dict,
+    *,
+    curr_generation: int,
+    curr_viewport: tuple[int, int] | None = None,
+    format_mode: str = "compact",
+    bounds_tolerance: int = 2,
+    full_recovery_ratio: float = 0.65,
+    target: str = "",
+) -> dict:
+    """Compute a keyed structural diff between prev_entry and curr_snapshot with automatic full-snapshot recovery."""
+    if prev_entry is None:
+        compact = build_compact_snapshot(
+            curr_snapshot, mode=format_mode if format_mode != "full" else "compact",
+            generation=curr_generation, viewport=curr_viewport, target=target,
+        )
+        return {
+            "mode": "full_recovery",
+            "recovery_reason": "no_baseline",
+            "from_generation": None,
+            "to_generation": curr_generation,
+            "snapshot_id": curr_snapshot["snapshot_id"],
+            "snapshot": compact,
+        }
+
+    prev_snap = prev_entry["raw"]
+    prev_gen = prev_entry["generation"]
+    prev_vp = prev_entry.get("viewport")
+    prev_owner, prev_wins = _snapshot_app_signature(prev_snap)
+    curr_owner, curr_wins = _snapshot_app_signature(curr_snapshot)
+
+    recovery_reason = None
+    if prev_vp and curr_viewport and prev_vp != curr_viewport:
+        recovery_reason = "viewport_changed"
+    elif prev_owner and curr_owner and prev_owner != curr_owner:
+        recovery_reason = "app_changed"
+
+    prev_idx, _ = _index_for_diff(prev_snap)
+    curr_idx, _ = _index_for_diff(curr_snapshot)
+
+    prev_keys = list(prev_idx.keys())
+    curr_keys = list(curr_idx.keys())
+    prev_set = set(prev_keys)
+    curr_set = set(curr_keys)
+
+    added_keys = [k for k in curr_keys if k not in prev_set]
+    removed_keys = [k for k in prev_keys if k not in curr_set]
+    common_keys = [k for k in curr_keys if k in prev_set]
+
+    # Secondary positional pairing: pair removed+added nodes that represent the same
+    # dynamic widget (e.g. Compose Text("Clicks: 0") -> Text("Clicks: 1") without resource_id)
+    # sharing (window_id, parent_id, role) and same sibling_index or near-identical bounds.
+    paired_updates: list[tuple[str, str]] = []
+    if added_keys and removed_keys:
+        matched_added = set()
+        matched_removed = set()
+        for rk in removed_keys:
+            p = prev_idx[rk]
+            for ak in added_keys:
+                if ak in matched_added:
+                    continue
+                c = curr_idx[ak]
+                if (
+                    p.get("role") == c.get("role")
+                    and p.get("parent_id") == c.get("parent_id")
+                    and p.get("window_id") == c.get("window_id")
+                    and (
+                        p.get("sibling_index") == c.get("sibling_index")
+                        or not _bounds_changed(p.get("bounds"), c.get("bounds"), tolerance=max(8, bounds_tolerance))
+                    )
+                ):
+                    paired_updates.append((rk, ak))
+                    matched_removed.add(rk)
+                    matched_added.add(ak)
+                    break
+        if paired_updates:
+            removed_keys = [k for k in removed_keys if k not in matched_removed]
+            added_keys = [k for k in added_keys if k not in matched_added]
+
+    denom = max(1, len(prev_keys), len(curr_keys))
+    edit_ratio = (len(added_keys) + len(removed_keys)) / float(denom)
+    if recovery_reason is None and edit_ratio > full_recovery_ratio and len(curr_keys) >= 6:
+        recovery_reason = "edit_ratio_exceeded"
+
+    if recovery_reason is not None:
+        compact = build_compact_snapshot(
+            curr_snapshot, mode=format_mode if format_mode != "full" else "compact",
+            generation=curr_generation, viewport=curr_viewport, target=target,
+        )
+        return {
+            "mode": "full_recovery",
+            "recovery_reason": recovery_reason,
+            "edit_ratio": round(edit_ratio, 3),
+            "from_generation": prev_gen,
+            "to_generation": curr_generation,
+            "snapshot_id": curr_snapshot["snapshot_id"],
+            "window_changed": prev_wins != curr_wins,
+            "snapshot": compact,
+        }
+
+    # Build compact snapshot carrying forward stable @eN refs from prev_entry!
+    compact = build_compact_snapshot(
+        curr_snapshot,
+        mode=format_mode if format_mode != "full" else "compact",
+        generation=curr_generation,
+        prior_ref_map=prev_entry.get("identity_to_ref"),
+        next_ref_counter=prev_entry.get("next_ref_counter", 1),
+        viewport=curr_viewport,
+        target=target,
+    )
+    curr_id_to_ref = compact["_node_id_to_ref"]
+    prev_id_to_ref = prev_entry.get("node_id_to_ref") or {}
+
+    added = []
+    for k in added_keys:
+        c = curr_idx[k]
+        item = {
+            "key": k,
+            "id": c["id"],
+            "role": c["role"],
+            "label": c["label"],
+            "text": c["text"],
+            "value": c["value"],
+            "numeric_value": c["numeric_value"],
+            "enabled": c["enabled"],
+            "visible": c["visible"],
+            "occluded": c["occluded"],
+            "checked": c["checked"],
+            "selected": c["selected"],
+            "focused": c["focused"],
+            "expanded": c["expanded"],
+            "bounds": c["bounds"],
+            "parent_id": c["parent_id"],
+            "window_id": c["window_id"],
+            "sibling_index": c["sibling_index"],
+            "accessibility_id": c["accessibility_id"],
+        }
+        if c["id"] in curr_id_to_ref:
+            item["ref"] = curr_id_to_ref[c["id"]]
+        added.append(item)
+
+    removed = []
+    for k in removed_keys:
+        p = prev_idx[k]
+        item = {"key": k, "id": p["id"], "role": p["role"], "label": p["label"]}
+        if p["id"] in prev_id_to_ref:
+            item["ref"] = prev_id_to_ref[p["id"]]
+        removed.append(item)
+
+    modified = []
+    reordered = []
+    scalar_fields = (
+        "role", "label", "text", "value", "numeric_value",
+        "enabled", "visible", "occluded", "checked", "selected", "focused", "expanded",
+        "parent_id", "window_id",
+    )
+    comparison_pairs = [(k, k) for k in common_keys] + paired_updates
+    for pk, ck in comparison_pairs:
+        p = prev_idx[pk]
+        c = curr_idx[ck]
+        changes = {}
+        for f in scalar_fields:
+            if p.get(f) != c.get(f):
+                changes[f] = {"before": p.get(f), "after": c.get(f)}
+        if _bounds_changed(p.get("bounds"), c.get("bounds"), tolerance=bounds_tolerance):
+            changes["bounds"] = {"before": p.get("bounds"), "after": c.get("bounds")}
+        if p.get("sibling_index") != c.get("sibling_index"):
+            reordered.append({
+                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
+                "ref": curr_id_to_ref.get(c["id"]),
+                "before_index": p.get("sibling_index"), "after_index": c.get("sibling_index"),
+            })
+            changes["sibling_index"] = {"before": p.get("sibling_index"), "after": c.get("sibling_index")}
+        if changes:
+            entry = {
+                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
+                "changes": changes,
+            }
+            if pk != ck:
+                entry["prev_key"] = pk
+            if c["id"] in curr_id_to_ref:
+                entry["ref"] = curr_id_to_ref[c["id"]]
+            modified.append(entry)
+
+    prev_focus = prev_snap.get("focused_element_id")
+    curr_focus = curr_snapshot.get("focused_element_id")
+    focus_changed = prev_focus != curr_focus
+    window_changed = prev_wins != curr_wins
+
+    # Compact human/LLM readable diff lines
+    diff_lines = [f"# diff s{prev_gen} -> s{curr_generation} ({curr_snapshot['snapshot_id'][:8]})"]
+    if window_changed:
+        diff_lines.append("! window_changed")
+    if focus_changed:
+        diff_lines.append(f"! focus: {prev_id_to_ref.get(prev_focus, prev_focus)} -> {curr_id_to_ref.get(curr_focus, curr_focus)}")
+    for r in removed:
+        prefix = f"- {r['ref']} " if r.get("ref") else "- "
+        diff_lines.append(f"{prefix}{r['role']} \"{truncate_graphemes(r['label'], 80)}\"")
+    for a in added:
+        prefix = f"+ {a['ref']} " if a.get("ref") else "+ "
+        val_s = f" val=\"{truncate_graphemes(a['value'], 60)}\"" if a.get("value") else ""
+        diff_lines.append(f"{prefix}{a['role']} \"{truncate_graphemes(a['label'], 80)}\"{val_s}")
+    for m in modified:
+        prefix = f"~ {m['ref']} " if m.get("ref") else "~ "
+        ch_desc = ", ".join(
+            f"{k}:{v['before']}->{v['after']}"
+            for k, v in m["changes"].items()
+            if k != "bounds"
+        )
+        if "bounds" in m["changes"]:
+            ch_desc = (ch_desc + ", " if ch_desc else "") + "bounds_moved"
+        diff_lines.append(f"{prefix}{m['role']} \"{truncate_graphemes(m['label'], 60)}\" ({ch_desc})")
+
+    unchanged = not (added or removed or modified or focus_changed or window_changed)
+    if unchanged:
+        diff_lines.append("= unchanged")
+
+    return {
+        "mode": "diff",
+        "unchanged": unchanged,
+        "from_generation": prev_gen,
+        "to_generation": curr_generation,
+        "snapshot_id": curr_snapshot["snapshot_id"],
+        "window_changed": window_changed,
+        "focus_changed": focus_changed,
+        "focused_element_id": curr_focus,
+        "focused_ref": curr_id_to_ref.get(curr_focus) if curr_focus else None,
+        "added": added,
+        "removed": removed,
+        "modified": modified,
+        "reordered": reordered,
+        "counts": {
+            "added": len(added),
+            "removed": len(removed),
+            "modified": len(modified),
+            "reordered": len(reordered),
+            "unchanged": len(common_keys) - len(modified),
+        },
+        "text": "\n".join(diff_lines),
+        "_compact_internal": compact,
+    }
+
+
+def apply_snapshot_diff(prev_snapshot: dict, diff: dict) -> dict:
+    """Apply an incremental diff to prev_snapshot to reconstruct an equivalent semantic state."""
+    if diff.get("mode") == "full_recovery":
+        return copy.deepcopy(diff["snapshot"])
+    state, _ = _index_for_diff(prev_snapshot)
+    for rem in diff.get("removed", ()):
+        state.pop(rem["key"], None)
+    for mod in diff.get("modified", ()):
+        src_key = mod.get("prev_key", mod["key"])
+        dst_key = mod["key"]
+        if src_key in state:
+            item = state.pop(src_key)
+            for field, delta in mod.get("changes", {}).items():
+                item[field] = copy.deepcopy(delta["after"])
+            if "id" in mod:
+                item["id"] = mod["id"]
+            item["key"] = dst_key
+            state[dst_key] = item
+    for add in diff.get("added", ()):
+        state[add["key"]] = copy.deepcopy(add)
+    return {
+        "snapshot_id": diff.get("snapshot_id"),
+        "generation": diff.get("to_generation"),
+        "focused_element_id": diff.get("focused_element_id"),
+        "nodes_by_key": state,
+    }
+
+
+class SnapshotHistory:
+    """Bounded snapshot ring buffer + generation-pinned ref frame registry."""
+
+    def __init__(self, max_entries: int = 8):
+        self.max_entries = max(2, max_entries)
+        self._gen = 100_000 + secrets.randbelow(800_000)
+        self._entries: OrderedDict[int, dict] = OrderedDict()
+        self.active_generation: int | None = None
+        self.expired_ref_frame: bool = False
+
+    def next_generation(self) -> int:
+        self._gen += 1
+        return self._gen
+
+    def record(self, raw_snapshot: dict, compact: dict, *, viewport: tuple[int, int] | None = None) -> dict:
+        gen = compact.get("generation") or self.next_generation()
+        compact["generation"] = gen
+        entry = {
+            "generation": gen,
+            "snapshot_id": raw_snapshot["snapshot_id"],
+            "raw": raw_snapshot,
+            "viewport": viewport,
+            "ref_to_node_id": dict(compact.get("_ref_to_node_id") or {}),
+            "node_id_to_ref": dict(compact.get("_node_id_to_ref") or {}),
+            "identity_to_ref": dict(compact.get("_identity_to_ref") or {}),
+            "next_ref_counter": compact.get("_next_ref_counter", 1),
+        }
+        self._entries[gen] = entry
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+        self.active_generation = gen
+        self.expired_ref_frame = False
+        return entry
+
+    def latest(self) -> dict | None:
+        if not self._entries:
+            return None
+        return next(reversed(self._entries.values()))
+
+    def get(self, generation: int | None = None, snapshot_id: str | None = None) -> dict | None:
+        if generation is not None:
+            return self._entries.get(generation)
+        if snapshot_id is not None:
+            for entry in reversed(self._entries.values()):
+                if entry["snapshot_id"] == snapshot_id:
+                    return entry
+            return None
+        return self.latest()
+
+    def expire_refs(self):
+        """Synchronously expire active ref frame before mutating actions (ADR 0014)."""
+        self.expired_ref_frame = True
+
+    def resolve_ref(self, ref_str: str) -> tuple[dict, dict]:
+        """Resolve `@eN` or `@eN-sG` to `(node_dict, entry)` or raise LookupError/ValueError."""
+        body, pinned_gen = parse_ref(ref_str)
+        if pinned_gen is not None:
+            entry = self._entries.get(pinned_gen)
+            if entry is None:
+                raise KeyError(f"expired_generation:{pinned_gen}")
+        else:
+            entry = self.latest()
+            if entry is None:
+                raise KeyError("no_active_snapshot")
+        nid = entry["ref_to_node_id"].get(body)
+        if not nid:
+            raise LookupError(f"ref_not_found:{body}")
+        node = next((n for n in entry["raw"]["nodes"] if n.get("id") == nid), None)
+        if node is None:
+            raise LookupError(f"ref_node_missing:{body}")
+        return node, entry
