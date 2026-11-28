@@ -73,6 +73,20 @@ public final class SessionIme extends InputMethodService {
             reply.setResultData(Base64.encodeToString(bytes, Base64.NO_WRAP));
             return OK;
         }
+        if ("text.clear".equals(operation)) {
+            InputConnection connection = getCurrentInputConnection();
+            if (connection == null) {
+                return NO_FOCUS;
+            }
+            if (!connection.performContextMenuAction(android.R.id.selectAll)) {
+                connection.deleteSurroundingText(100000, 100000);
+            }
+            return connection.commitText("", 1) ? OK : REJECTED;
+        }
+        if ("keyboard.dismiss".equals(operation)) {
+            requestHideSelf(0);
+            return OK;
+        }
         String encoded = intent.getStringExtra("payload");
         if (encoded == null || encoded.length() > MAX_ENCODED_TEXT) {
             return REJECTED;
@@ -88,7 +102,7 @@ public final class SessionIme extends InputMethodService {
                 return NO_FOCUS;
             }
             if ("text.replace".equals(operation) && !connection.performContextMenuAction(android.R.id.selectAll)) {
-                return REJECTED;
+                connection.deleteSurroundingText(100000, 100000);
             }
             return connection.commitText(text, 1) ? OK : REJECTED;
         }

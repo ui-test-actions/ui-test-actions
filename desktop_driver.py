@@ -14,9 +14,11 @@ import time
 
 
 MOUSE_BUTTONS = {"left": 1, "middle": 2, "right": 3}
-POINTER_COMMANDS = ("pointer.move", "pointer.click", "pointer.drag", "pointer.scroll")
-CLIPBOARD_COMMANDS = ("text.insert", "clipboard.get", "clipboard.set")
-WINDOW_COMMANDS = ("windows.list", "windows.focus", "windows.move_resize", "windows.close")
+POINTER_COMMANDS = ("pointer.move", "pointer.click", "pointer.double_tap", "pointer.long_press",
+                    "pointer.drag", "pointer.swipe", "pointer.scroll")
+CLIPBOARD_COMMANDS = ("text.insert", "text.replace", "text.clear", "clipboard.get", "clipboard.set")
+WINDOW_COMMANDS = ("windows.list", "windows.focus", "windows.move_resize", "windows.close",
+                   "ui.windows", "ui.active_window", "ui.active_application")
 MAX_CLIPBOARD_BYTES = 1024 * 1024
 
 KEY_ALIASES = {
@@ -98,7 +100,7 @@ class DesktopDriver:
                 pass
 
     def capabilities(self):
-        supported = [*POINTER_COMMANDS, "keyboard.press"]
+        supported = [*POINTER_COMMANDS, "keyboard.press", "device.info"]
         if self.target in ("windows", "macos") or self.x11_clipboard:
             supported.extend(CLIPBOARD_COMMANDS)
         if self.target == "windows" or self.ax or self.x11_windows:
@@ -115,7 +117,13 @@ class DesktopDriver:
                 self.move((params["x"], params["y"]), params.get("duration_ms", 0))
             case "pointer.click":
                 self.click(params)
-            case "pointer.drag":
+            case "pointer.double_tap":
+                self.click({"x": params["x"], "y": params["y"], "count": 2,
+                            "interval_ms": params.get("interval_ms", 50), "hold_ms": params.get("hold_ms", 0)})
+            case "pointer.long_press":
+                self.click({"x": params["x"], "y": params["y"], "count": 1,
+                            "hold_ms": params.get("duration_ms", 800)})
+            case "pointer.drag" | "pointer.swipe":
                 self.drag(params)
             case "pointer.scroll":
                 self.scroll(params)
@@ -127,13 +135,65 @@ class DesktopDriver:
                 self.clipboard_write(params["text"])
             case "text.insert":
                 self.insert(params["text"], params.get("replace", False))
+            case "text.replace":
+                self.insert(params["text"], True)
+            case "text.clear":
+                self.insert("", True)
             case "tree.snapshot":
                 return self.tree()
             case "windows.list":
                 return {"windows": self.windows()}
+            case "ui.windows":
+                return {"windows": self._ui_windows()}
+            case "ui.active_window":
+                wins = self._ui_windows()
+                active = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
+                return {"window": active}
+            case "ui.active_application":
+                wins = self._ui_windows()
+                active = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
+                return {"owner_app": active["title"] if active else "", "pid": active["pid"] if active else None,
+                        "window_id": active["id"] if active else None}
+            case "device.info":
+                return self.device_info()
             case "windows.focus" | "windows.move_resize" | "windows.close":
                 self.window_action(command, params)
         return {}
+
+    def _ui_windows(self):
+        wins = self.windows()
+        result = []
+        for idx, win in enumerate(wins):
+            result.append({
+                "id": win["id"],
+                "title": win.get("title", ""),
+                "owner_app": str(win.get("process_id", "")),
+                "pid": win.get("process_id"),
+                "type": "application",
+                "bounds": win.get("bounds"),
+                "z_order": idx,
+                "active": idx == len(wins) - 1,
+                "focused": idx == len(wins) - 1,
+                "modal": False,
+                "dismissible": True,
+            })
+        return result
+
+    def device_info(self):
+        import platform as _plat
+        return {
+            "platform": self.target,
+            "model": _plat.node() or self.target,
+            "device_id": f"desktop-{self.target}",
+            "os_version": _plat.release(),
+            "api_level": None,
+            "form_factor_hardware": "desktop",
+            "arch": _plat.machine(),
+            "orientation": "landscape",
+            "window_size_class": {"width": "expanded", "height": "expanded", "layout_class": "desktop"},
+            "driver": {"name": f"desktop_{self.target}", "version": "2.0"},
+            "capabilities": sorted(self.capabilities()),
+        }
 
     def cursor(self):
         if self.target == "linux":
@@ -168,6 +228,7 @@ class DesktopDriver:
         button = params.get("button", "left")
         count = params.get("count", 1)
         hold = params.get("hold_ms", 0) / 1000
+        interval = params.get("interval_ms", 50) / 1000
         self.move(point)
         for index in range(count):
             self.mouse_event("down", point, button, index + 1)
@@ -177,7 +238,7 @@ class DesktopDriver:
             finally:
                 self.mouse_event("up", point, button, index + 1)
             if index + 1 < count:
-                time.sleep(0.05)
+                time.sleep(interval)
 
     def drag(self, params):
         start = (params["x"], params["y"])
@@ -186,7 +247,20 @@ class DesktopDriver:
         self.move(start)
         self.mouse_event("down", start, button)
         try:
-            self.move(end, params.get("duration_ms", 400), held=button, start=start)
+            if params.get("hold_ms"):
+                time.sleep(params["hold_ms"] / 1000)
+            if params.get("points"):
+                pts = [(p["x"], p["y"]) for p in params["points"]]
+                seg_ms = max(10, params.get("duration_ms", 400) // max(1, len(pts) - 1))
+                cur = pts[0]
+                for nxt in pts[1:]:
+                    self.move(nxt, seg_ms, held=button, start=cur)
+                    cur = nxt
+                end = pts[-1]
+            else:
+                self.move(end, params.get("duration_ms", 400), held=button, start=start)
+            if params.get("end_hold_ms"):
+                time.sleep(params["end_hold_ms"] / 1000)
         finally:
             self.mouse_event("up", end, button)
 

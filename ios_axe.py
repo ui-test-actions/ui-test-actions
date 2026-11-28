@@ -5,10 +5,23 @@ from io import BytesIO
 import json
 from math import isfinite
 from pathlib import Path
+import platform
+import re
+import shlex
+import subprocess
 from tempfile import TemporaryDirectory
+import time
 
 from contract import CommandError
 from mobile_driver import _run
+from semantics import (
+    annotate_modal_occlusion,
+    normalize_ios_role,
+    parse_checked_value,
+    parse_numeric_value,
+    supported_actions,
+    unified_label,
+)
 
 
 MODIFIERS = {"ctrl": 224, "control": 224, "shift": 225, "alt": 226, "option": 226,
@@ -20,6 +33,13 @@ HID_KEYS.update({
     "home": 74, "pageup": 75, "delete": 76, "end": 77, "pagedown": 78, "right": 79, "left": 80,
     "down": 81, "up": 82,
 })
+
+_SIMULATOR_ORIENTATION_MENUS = {
+    "portrait": ("Portrait",),
+    "landscape": ("Landscape Right", "Landscape Left"),
+    "reverse_landscape": ("Landscape Left", "Landscape Right"),
+    "reverse_portrait": ("Portrait Upside Down",),
+}
 
 
 def frame(node):
@@ -33,44 +53,224 @@ def frame(node):
     return (x, y, width, height) if width > 0 and height > 0 else None
 
 
-def source_tree(roots, viewport, limit=2500):
-    width, height = viewport
-    queue = deque((str(index), None, root) for index, root in enumerate(roots))
+def _is_plain_ascii_single_line(text):
+    return bool(text) and len(text) <= 256 and all(32 <= ord(ch) <= 126 for ch in text)
+
+
+def _window_kind(role, subrole="", traits=(), owner_app=""):
+    lower_role = str(role or "").lower()
+    lower_sub = str(subrole or "").lower()
+    trait_set = {str(t).lower() for t in (traits or ())}
+    owner = str(owner_app or "").lower()
+    if lower_role in ("alert", "axalert") or "alert" in trait_set:
+        return "alert"
+    if lower_role in ("popover", "axpopover") or "popover" in lower_sub:
+        return "popover"
+    if lower_role in ("sheet", "axsheet") or "sheet" in lower_sub:
+        return "sheet"
+    if lower_role in ("keyboard", "axkeyboard"):
+        return "keyboard"
+    if "springboard" in owner or "documents" in owner or "photos" in owner or "sharing" in owner:
+        return "system_ui"
+    return "application"
+
+
+def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=True, window_filter=None):
+    width, height = viewport or (0, 0)
+    pid_map = pid_map or {}
+    queue = deque((str(index), None, root, f"ios:win:{index}", None) for index, root in enumerate(roots))
     nodes = []
+    windows = []
+    focused_id = None
+    for index, root in enumerate(roots):
+        if not isinstance(root, dict):
+            continue
+        root_pid = root.get("pid")
+        owner = pid_map.get(root_pid, "")
+        root_role = str(root.get("role") or root.get("type") or "")
+        root_bounds = frame(root)
+        wtype = _window_kind(root_role, root.get("subrole") or "", root.get("traits") or (), owner)
+        windows.append({
+            "id": f"ios:win:{index}",
+            "title": str(root.get("AXLabel") or root.get("title") or owner or f"Window {index}")[:256],
+            "owner_app": owner,
+            "pid": root_pid if isinstance(root_pid, int) else None,
+            "type": wtype,
+            "bounds": {"x": root_bounds[0], "y": root_bounds[1],
+                       "width": root_bounds[2], "height": root_bounds[3]} if root_bounds else None,
+            "z_order": index,
+            "active": index == len(roots) - 1,
+            "focused": bool(root.get("focused")) or index == len(roots) - 1,
+            "modal": wtype in ("alert", "popover", "sheet"),
+            "dismissible": wtype in ("alert", "popover", "sheet"),
+        })
+
     while queue and len(nodes) < limit:
-        identifier, parent, item = queue.popleft()
+        identifier, parent, item, window_id, inherited_owner = queue.popleft()
         if not isinstance(item, dict):
             continue
-        role = str(item.get("role") or item.get("type") or "")
-        traits = item.get("traits") or []
-        classification = " ".join(map(str, (role, item.get("type"), item.get("subrole"), traits))).lower()
+        raw_role = str(item.get("role") or item.get("type") or "")
+        subrole = str(item.get("subrole") or "")
+        role_description = str(item.get("role_description") or "")
+        traits = item.get("traits") if isinstance(item.get("traits"), list) else []
+        trait_set = {str(t).lower() for t in traits}
+        classification = " ".join(map(str, (raw_role, item.get("type"), subrole, role_description, traits))).lower()
         secure = "secure" in classification or "password" in classification
-        name = item.get("AXLabel") or item.get("title")
-        text = item.get("AXValue")
-        bounds = frame(item)
-        start_x, start_y = 0, 0
-        end_x, end_y = 0, 0
-        if bounds:
-            x, y, w, h = bounds
+
+        raw_name = item.get("AXLabel") or item.get("title")
+        raw_value = item.get("AXValue")
+        name = raw_name[:512] if isinstance(raw_name, str) and not secure else ""
+        if isinstance(raw_value, str) and not secure:
+            text = raw_value[:2048]
+            value_str = raw_value[:2048]
+        elif type(raw_value) in (int, float, bool) and not secure:
+            text = str(raw_value)
+            value_str = str(raw_value)
+        else:
+            text = ""
+            value_str = None
+
+        role = normalize_ios_role(raw_role, subrole, role_description, traits, value_str, name)
+        item_pid = item.get("pid")
+        owner_app = pid_map.get(item_pid, inherited_owner or "")
+        if window_filter and window_id != window_filter and owner_app != window_filter:
+            continue
+
+        raw_bounds = frame(item)
+        start_x = start_y = end_x = end_y = 0
+        if raw_bounds and width > 0 and height > 0:
+            x, y, w, h = raw_bounds
             start_x, start_y = max(0, x), max(0, y)
             end_x, end_y = min(width, x + w), min(height, y + h)
-        node = {
-            "id": identifier, "parent_id": parent, "role": role,
-            "name": name[:512] if isinstance(name, str) and not secure else "",
-            "text": text[:2048] if isinstance(text, str) and not secure else "",
-            "enabled": item.get("enabled") is not False,
-            "visible": end_x > start_x and end_y > start_y,
-            "properties": {"password": secure, "editable": "textfield" in classification or "textview" in classification},
+        elif raw_bounds:
+            x, y, w, h = raw_bounds
+            start_x, start_y, end_x, end_y = x, y, x + w, y + h
+
+        explicit_hidden = item.get("hidden") is True
+        visible = (not explicit_hidden) and end_x > start_x and end_y > start_y
+        if not include_hidden and not visible:
+            continue
+
+        enabled = item.get("enabled") is not False and "notenabled" not in trait_set and "disabled" not in trait_set
+        editable = (
+            role == "textbox"
+            or "textfield" in classification
+            or "textview" in classification
+            or "textarea" in trait_set
+            or "searchfield" in trait_set
+        )
+        adjustable = role == "slider" or "adjustable" in trait_set
+        checkable = role in ("switch", "checkbox", "radio") or "toggle" in trait_set
+        checked = parse_checked_value(raw_value, name, traits) if checkable and not secure else None
+        selected = True if "selected" in trait_set else (
+            False if role in ("tab", "chip", "menuitem") else None
+        )
+        scrollable = role in ("scrollarea", "list") or "scrollable" in classification
+        clickable = (
+            role in ("button", "switch", "checkbox", "radio", "tab", "menuitem", "link", "chip")
+            or "button" in trait_set
+            or "link" in trait_set
+        )
+        focused = item.get("focused") if isinstance(item.get("focused"), bool) else None
+        expanded = item.get("expanded") if isinstance(item.get("expanded"), bool) else None
+
+        properties = {
+            "password": secure,
+            "editable": editable,
         }
-        if node["visible"]:
-            node["bounds"] = {"x": start_x, "y": start_y, "width": end_x-start_x, "height": end_y-start_y}
+        if checkable:
+            properties["checkable"] = True
+            if checked is not None:
+                properties["checked"] = checked
+        if selected is not None:
+            properties["selected"] = selected
+        if adjustable:
+            properties["adjustable"] = True
+        if scrollable:
+            properties["scrollable"] = True
+        if clickable:
+            properties["clickable"] = True
+        if focused is not None:
+            properties["focused"] = focused
+        if expanded is not None:
+            properties["expanded"] = expanded
+        if role in ("alert", "dialog", "popover", "sheet"):
+            properties["modal"] = True
+
+        custom_actions = item.get("custom_actions") if isinstance(item.get("custom_actions"), list) else []
+        actions = supported_actions(role, properties, custom_actions)
+        label = unified_label(name, text, str(item.get("placeholder") or "") if not secure else "")
+
+        node = {
+            "id": identifier,
+            "parent_id": parent,
+            "role": role,
+            "native_role": raw_role,
+            "name": name,
+            "label": label[:512] if label and not secure else "",
+            "text": text,
+            "enabled": enabled,
+            "visible": visible,
+            "window_id": window_id,
+            "properties": properties,
+            "actions": actions,
+        }
+        if owner_app:
+            node["owner_app"] = owner_app
+        if value_str is not None and not secure:
+            node["value"] = value_str
+            num = parse_numeric_value(value_str)
+            if num is not None:
+                node["numeric_value"] = num
+        if visible:
+            node["bounds"] = {"x": start_x, "y": start_y, "width": end_x - start_x, "height": end_y - start_y}
+        if raw_bounds:
+            node["raw_bounds"] = {"x": raw_bounds[0], "y": raw_bounds[1],
+                                  "width": raw_bounds[2], "height": raw_bounds[3]}
         resource = item.get("AXUniqueId")
         if isinstance(resource, str) and resource and not secure:
             node["resource_id"] = resource[:256]
+            node["accessibility_id"] = resource[:256]
+        if not secure:
+            native = {}
+            for k in ("role", "type", "subrole", "role_description", "traits", "help",
+                      "placeholder", "pid", "is_remote", "custom_actions"):
+                val = item.get(k)
+                if val is not None and val != "" and val != []:
+                    native[k] = val
+            if native:
+                node["native"] = native
+        if focused is True:
+            focused_id = identifier
+
+        # Detect in-tree alerts, sheets, popovers, and keyboard overlays as windows too.
+        if role in ("alert", "sheet", "popover", "keyboard") and parent is not None:
+            child_bounds = node.get("bounds") or node.get("raw_bounds")
+            windows.append({
+                "id": f"ios:overlay:{identifier}",
+                "title": (label or role)[:256],
+                "owner_app": owner_app,
+                "pid": item_pid if isinstance(item_pid, int) else None,
+                "type": role,
+                "bounds": child_bounds,
+                "z_order": len(windows),
+                "active": role in ("alert", "sheet", "popover"),
+                "focused": role in ("alert", "sheet", "popover"),
+                "modal": role in ("alert", "sheet", "popover"),
+                "dismissible": role in ("alert", "sheet", "popover"),
+                "presenting_window_id": window_id,
+            })
+
         nodes.append(node)
         if not secure and isinstance(item.get("children"), list):
-            queue.extend((f"{identifier}.{index}", identifier, child) for index, child in enumerate(item["children"]))
-    return {"nodes": nodes, "truncated": bool(queue)}
+            queue.extend((f"{identifier}.{idx}", identifier, child, window_id, owner_app)
+                         for idx, child in enumerate(item["children"]))
+
+    annotate_modal_occlusion(nodes)
+    result = {"nodes": nodes, "truncated": bool(queue), "windows": windows}
+    if focused_id is not None:
+        result["focused_element_id"] = focused_id
+    return result
 
 
 class AxeSimulator:
@@ -82,23 +282,110 @@ class AxeSimulator:
         self.mobile = mobile
         self.viewport = None
         self.capture_size = None
+        self.target_scope = {"scope": "active"}
+        self._serve_proc = None
+        self._serve_failed = False
+        self._pid_cache = (0.0, {})
+        self._device_meta_cache = None
 
     def capabilities(self):
         return set(self.mobile.capabilities()) | {
-            "tree.snapshot", "pointer.click", "pointer.drag", "pointer.scroll", "keyboard.press", "text.insert",
+            "tree.snapshot", "pointer.click", "pointer.double_tap", "pointer.long_press",
+            "pointer.drag", "pointer.swipe", "pointer.scroll", "pointer.pinch",
+            "keyboard.press", "keyboard.dismiss", "keyboard.visible",
+            "text.insert", "text.replace", "text.clear",
+            "device.rotate", "device.orientation", "device.info", "device.configure",
+            "ui.windows", "ui.target", "ui.active_window", "ui.active_application",
+            "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
+            "app.status", "app.background", "app.foreground", "app.suspend", "app.resume",
+            "app.terminate", "app.kill", "app.wait_ready",
         }
 
-    def axe(self, *args):
-        return _run(self.binary, *args, "--udid", self.mobile.device)
+    def _start_serve(self):
+        if self._serve_failed or self._serve_proc and self._serve_proc.poll() is None:
+            return
+        try:
+            proc = subprocess.Popen(
+                [self.binary, "serve", "--udid", self.mobile.device],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, bufsize=1,
+            )
+            ready = proc.stdout.readline()
+            if ready and '"ready"' in ready:
+                self._serve_proc = proc
+                return
+            proc.terminate()
+            self._serve_failed = True
+        except (OSError, subprocess.SubprocessError):
+            self._serve_failed = True
+
+    def _axe_serve(self, *args):
+        self._start_serve()
+        if not self._serve_proc or self._serve_proc.poll() is not None:
+            return None
+        line = " ".join(shlex.quote(str(a)) for a in args) + "\n"
+        try:
+            self._serve_proc.stdin.write(line)
+            self._serve_proc.stdin.flush()
+            reply = self._serve_proc.stdout.readline()
+            if not reply:
+                self._serve_proc = None
+                return None
+            return reply.encode("utf-8")
+        except (OSError, BrokenPipeError):
+            self._serve_proc = None
+            return None
+
+    def axe(self, *args, timeout=20, stdin=None):
+        return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
+
+    def _pid_map(self):
+        now = time.monotonic()
+        cached_at, mapping = self._pid_cache
+        if now - cached_at < 3.0 and mapping:
+            return mapping
+        result = {}
+        try:
+            out = self.mobile.simctl("spawn", "launchctl", "list", timeout=6).decode("utf-8", errors="replace")
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[0].isdigit():
+                    pid = int(parts[0])
+                    label = parts[2]
+                    m = re.match(r"UIKitApplication:([^[]+)", label)
+                    result[pid] = m[1] if m else label
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        self._pid_cache = (now, result)
+        return result
 
     def observe(self):
-        source = self.axe("describe-ui")
+        try:
+            source = self.axe("describe-ui")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
+                               retryable=True, retry_after_ms=500) from None
         if len(source) > 4_000_000:
             raise RuntimeError("The AXe observation exceeded the size limit.")
-        roots = json.loads(source)
+        try:
+            roots = json.loads(source)
+        except ValueError:
+            raise CommandError("driver_not_ready", "AXe returned an incomplete accessibility observation.", 503,
+                               retryable=True, retry_after_ms=300) from None
         if not isinstance(roots, list) or not roots or not isinstance(roots[0], dict):
-            raise RuntimeError("AXe did not return an application observation.")
+            raise CommandError("app_not_ready", "AXe did not return an active application hierarchy.", 503,
+                               retryable=True, retry_after_ms=300)
         return roots
+
+    def _refresh_viewport(self, roots=None):
+        try:
+            roots = roots if roots is not None else self.observe()
+            root_size = frame(roots[0])
+            if root_size and root_size[2] > 0 and root_size[3] > 0:
+                self.viewport = (root_size[2], root_size[3])
+        except (CommandError, RuntimeError, OSError):
+            pass
+        return self.viewport
 
     def capture(self):
         from PIL import Image
@@ -107,7 +394,7 @@ class AxeSimulator:
             capture = Path(directory) / "screen.png"
             _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=25)
             with Image.open(capture) as image:
-                if image.size != self.capture_size:
+                if image.size != self.capture_size or self.viewport is None:
                     root_size = frame(self.observe()[0])
                     if root_size is None or root_size[:2] != (0, 0):
                         raise RuntimeError("AXe did not report the geometry of the app viewport.")
@@ -120,6 +407,182 @@ class AxeSimulator:
                 output = BytesIO()
                 scaled.save(output, "PNG")
                 return output.getvalue()
+
+    def current_orientation(self):
+        vp = self._refresh_viewport()
+        if not vp:
+            return "unknown"
+        return "landscape" if vp[0] > vp[1] else "portrait"
+
+    def _rotate_simulator_menu(self, menu_names):
+        if platform.system() != "Darwin":
+            raise CommandError("platform_restriction", "iOS Simulator rotation requires macOS.", 422)
+        _run("open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", self.mobile.device, timeout=15)
+        tried = []
+        for menu_name in menu_names:
+            tried.append(menu_name)
+            script = (
+                'tell application "Simulator" to activate\n'
+                'delay 0.15\n'
+                'tell application "System Events"\n'
+                '  tell application process "Simulator"\n'
+                '    click menu item "' + menu_name + '" of menu 1 of menu item "Orientation" '
+                'of menu 1 of menu bar item "Device" of menu bar 1\n'
+                '  end tell\n'
+                'end tell\n'
+            )
+            try:
+                _run("osascript", "-e", script, timeout=12)
+                return menu_name
+            except (RuntimeError, subprocess.SubprocessError):
+                continue
+        # Fallback: Simulator menu Device -> Rotate Left / Rotate Right
+        if any("Landscape" in m for m in menu_names):
+            fallback_item = "Rotate Right"
+        else:
+            fallback_item = "Rotate Left"
+        script = (
+            'tell application "Simulator" to activate\n'
+            'delay 0.15\n'
+            'tell application "System Events"\n'
+            '  tell application process "Simulator"\n'
+            '    click menu item "' + fallback_item + '" of menu 1 of menu bar item "Device" of menu bar 1\n'
+            '  end tell\n'
+            'end tell\n'
+        )
+        _run("osascript", "-e", script, timeout=12)
+        return fallback_item
+
+    def _wait_orientation_settled(self, expected, wait_ms=4000):
+        deadline = time.monotonic() + max(0.3, wait_ms / 1000.0)
+        last = self.current_orientation()
+        while time.monotonic() < deadline:
+            self.capture_size = None
+            current = self.current_orientation()
+            last = current
+            if expected == "any" or current == expected:
+                time.sleep(0.25)
+                self._refresh_viewport()
+                return current, True
+            time.sleep(0.2)
+        return last, (last == expected)
+
+    def rotate(self, direction, wait_settled_ms=4000):
+        before = self.current_orientation()
+        menu = "Rotate Left" if direction == "left" else "Rotate Right"
+        if platform.system() == "Darwin":
+            _run("open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", self.mobile.device, timeout=15)
+            script = (
+                'tell application "Simulator" to activate\n'
+                'delay 0.15\n'
+                'tell application "System Events"\n'
+                '  tell application process "Simulator"\n'
+                '    click menu item "' + menu + '" of menu 1 of menu bar item "Device" of menu bar 1\n'
+                '  end tell\n'
+                'end tell\n'
+            )
+            _run("osascript", "-e", script, timeout=12)
+        expected = "landscape" if before == "portrait" else "portrait"
+        after, verified = self._wait_orientation_settled(expected, wait_settled_ms)
+        return {
+            "direction": direction,
+            "previous_orientation": before,
+            "orientation": after,
+            "viewport": list(self.viewport) if self.viewport else None,
+            "verified": verified,
+            "orientation_locked": not verified and after == before,
+        }
+
+    def set_orientation(self, orientation, wait_settled_ms=4000):
+        if orientation == "current":
+            return {"orientation": self.current_orientation(),
+                    "viewport": list(self.viewport) if self.viewport else None, "verified": True}
+        if orientation == "auto":
+            return {"orientation": self.current_orientation(),
+                    "viewport": list(self.viewport) if self.viewport else None, "verified": True}
+        before = self.current_orientation()
+        target_axis = "landscape" if "landscape" in orientation else "portrait"
+        if before == target_axis and orientation in ("portrait", "landscape"):
+            return {"orientation": before, "previous_orientation": before,
+                    "viewport": list(self.viewport) if self.viewport else None, "verified": True}
+        menus = _SIMULATOR_ORIENTATION_MENUS[orientation]
+        self._rotate_simulator_menu(menus)
+        after, verified = self._wait_orientation_settled(target_axis, wait_settled_ms)
+        return {
+            "orientation": after,
+            "requested": orientation,
+            "previous_orientation": before,
+            "viewport": list(self.viewport) if self.viewport else None,
+            "verified": verified,
+            "orientation_locked": not verified and after == before,
+        }
+
+    def device_info(self):
+        meta = self._device_meta_cache
+        if meta is None:
+            meta = {"model": "iOS Simulator", "os_version": "", "arch": platform.machine()}
+            try:
+                raw = json.loads(_run("xcrun", "simctl", "list", "devices", "-j", timeout=20))
+                for runtime, devices in raw.get("devices", {}).items():
+                    for dev in devices:
+                        if dev.get("udid") == self.mobile.device:
+                            meta["model"] = dev.get("name", meta["model"])
+                            ver = runtime.split(".iOS-")[-1].replace("-", ".") if ".iOS-" in runtime else ""
+                            meta["os_version"] = ver
+                            break
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass
+            self._device_meta_cache = meta
+        vp = self._refresh_viewport() or (0, 0)
+        phys = self.capture_size or vp
+        scale = round(phys[0] / vp[0], 2) if vp[0] else 1.0
+        min_dim = min(vp) if vp[0] and vp[1] else 0
+        is_ipad = "ipad" in meta["model"].lower() or min_dim >= 600
+        width_class = "expanded" if vp[0] >= 840 else ("medium" if vp[0] >= 600 else "compact")
+        height_class = "expanded" if vp[1] >= 900 else ("medium" if vp[1] >= 480 else "compact")
+        return {
+            "platform": "ios",
+            "model": meta["model"],
+            "device_id": self.mobile.device,
+            "os_version": meta["os_version"],
+            "api_level": None,
+            "form_factor_hardware": "simulator",
+            "arch": meta["arch"],
+            "physical_display": {"width": phys[0], "height": phys[1]},
+            "viewport": {"width": vp[0], "height": vp[1]},
+            "density_dpi": round(160 * scale),
+            "scale": scale,
+            "orientation": self.current_orientation(),
+            "window_size_class": {
+                "width": width_class,
+                "height": height_class,
+                "layout_class": "tablet" if is_ipad else "phone",
+            },
+            "driver": {"name": "ios_axe", "version": "2.1.1"},
+            "capabilities": sorted(self.capabilities()),
+        }
+
+    def configure_device(self, params):
+        applied = {}
+        if "appearance" in params:
+            self.mobile.simctl("ui", "appearance", params["appearance"])
+            applied["appearance"] = params["appearance"]
+        if "font_scale" in params:
+            scale = params["font_scale"]
+            category = (
+                "extra-small" if scale < 0.85 else
+                "small" if scale < 0.95 else
+                "medium" if scale <= 1.05 else
+                "large" if scale <= 1.15 else
+                "extra-large" if scale <= 1.35 else
+                "accessibility-extra-large"
+            )
+            self.mobile.simctl("ui", "content_size", category)
+            applied["font_scale"] = scale
+            applied["content_size"] = category
+        if "orientation" in params:
+            applied["orientation"] = self.set_orientation(params["orientation"])
+        return applied
 
     def key(self, keys):
         names = [key.lower() for key in keys]
@@ -143,40 +606,349 @@ class AxeSimulator:
     def type_text(self, text):
         return self.execute("text.insert", {"text": text})
 
+    @staticmethod
+    def _detect_keyboard(tree, viewport):
+        for node in tree["nodes"]:
+            if node.get("role") == "keyboard" and node.get("visible"):
+                return {"visible": True, "bounds": node.get("bounds"), "docked_offscreen": False}
+        qwerty = {"q", "w", "e", "r", "t", "y", "a", "s", "d", "f"}
+        visible_boxes = []
+        offscreen_found = False
+        matched_keys = set()
+        has_predictions = False
+        vh = viewport[1] if viewport else 0
+        for node in tree["nodes"]:
+            lbl = node.get("label") or ""
+            role = node.get("role")
+            if lbl == "Typing Predictions":
+                has_predictions = True
+                if node.get("visible") and node.get("bounds"):
+                    visible_boxes.append(node["bounds"])
+                elif node.get("raw_bounds") and vh and node["raw_bounds"]["y"] >= vh:
+                    offscreen_found = True
+            elif role == "button" and lbl in qwerty:
+                matched_keys.add(lbl)
+                if node.get("visible") and node.get("bounds"):
+                    visible_boxes.append(node["bounds"])
+                elif node.get("raw_bounds") and vh and node["raw_bounds"]["y"] >= vh:
+                    offscreen_found = True
+        if len(matched_keys) >= 4 or has_predictions:
+            if visible_boxes:
+                min_x = min(b["x"] for b in visible_boxes)
+                min_y = min(b["y"] for b in visible_boxes)
+                max_x = max(b["x"] + b["width"] for b in visible_boxes)
+                max_y = max(b["y"] + b["height"] for b in visible_boxes)
+                return {
+                    "visible": True,
+                    "bounds": {"x": min_x, "y": min_y, "width": max_x - min_x, "height": max_y - min_y},
+                    "docked_offscreen": False,
+                }
+            if offscreen_found:
+                return {"visible": False, "bounds": None, "docked_offscreen": True}
+        return {"visible": False, "bounds": None, "docked_offscreen": False}
+
+    def keyboard_visible(self):
+        tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+        info = self._detect_keyboard(tree, self.viewport)
+        out = {"visible": info["visible"], "bounds": info["bounds"]}
+        if info["docked_offscreen"]:
+            out["docked_offscreen"] = True
+        return out
+
+    def dismiss_keyboard(self):
+        tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+        kb = self._detect_keyboard(tree, self.viewport)
+        if not kb["visible"] and not kb["docked_offscreen"]:
+            return {"dismissed": True, "was_visible": False}
+        # First try tapping visible Done/Hide keyboard/Search/Return key if present onscreen.
+        if kb["visible"]:
+            for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+                for node in tree["nodes"]:
+                    if node.get("visible") and node.get("label") == label and node.get("bounds"):
+                        b = node["bounds"]
+                        self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
+                        time.sleep(0.25)
+                        after = self._detect_keyboard(
+                            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+                        )
+                        if not after["visible"] and not after["docked_offscreen"]:
+                            return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+        for key_name in ("return", "escape"):
+            try:
+                self.key([key_name])
+            except (CommandError, RuntimeError):
+                continue
+            time.sleep(0.25)
+            after = self._detect_keyboard(
+                source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+            )
+            if not after["visible"] and not after["docked_offscreen"]:
+                return {"dismissed": True, "was_visible": kb["visible"], "method": key_name}
+        after = self._detect_keyboard(
+            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
+        )
+        return {"dismissed": not after["visible"], "was_visible": kb["visible"], "method": "escape"}
+
+    def adjust_slider(self, node, percent):
+        """Try AXe native slider command when uniquely named/ID'd, else fall back to multi-step drag."""
+        aid = node.get("accessibility_id") or node.get("resource_id")
+        label = node.get("name") or node.get("label")
+        if aid or label:
+            args = ["slider", "--value", str(round(percent, 2))]
+            if aid:
+                args.extend(("--id", aid))
+            else:
+                args.extend(("--label", label))
+            try:
+                self.axe(*args, timeout=15)
+                return {"method": "axe_slider", "percent": percent}
+            except (RuntimeError, subprocess.SubprocessError):
+                pass
+        return None
+
+    def _app_status(self, identifier):
+        from process_metrics import simulator_metrics
+        metrics = simulator_metrics(self.mobile.simctl, identifier)
+        pid = metrics.get("pid")
+        foreground = False
+        if pid:
+            try:
+                roots = self.observe()
+                foreground = any(root.get("pid") == pid for root in roots if isinstance(root, dict))
+            except (CommandError, RuntimeError):
+                pass
+        state = "not_running" if not metrics["running"] else ("foreground" if foreground else "background")
+        return {"id": identifier, "running": metrics["running"], "pid": pid,
+                "foreground": foreground, "state": state}
+
+    def wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=250):
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        started = time.monotonic()
+        last_reason = "not_started"
+        while True:
+            status = self._app_status(identifier)
+            if status["running"] and status["foreground"]:
+                if not require_tree:
+                    return {"id": identifier, "ready": True, "pid": status["pid"],
+                            "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+                try:
+                    roots = self.observe()
+                    tree = source_tree(roots, self.viewport, pid_map=self._pid_map())
+                    if len(tree["nodes"]) > 1:
+                        if stable_ms > 0:
+                            time.sleep(min(stable_ms / 1000.0, 0.5))
+                        return {"id": identifier, "ready": True, "pid": status["pid"],
+                                "nodes": len(tree["nodes"]),
+                                "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+                    last_reason = "empty_tree"
+                except (CommandError, RuntimeError) as err:
+                    last_reason = str(err)
+            else:
+                last_reason = status["state"]
+            if time.monotonic() >= deadline:
+                raise CommandError("app_not_ready", f"Application '{identifier}' did not become ready ({last_reason}).",
+                                   503, details={"id": identifier, "state": last_reason}, retryable=True,
+                                   retry_after_ms=500)
+            time.sleep(0.2)
+
     def execute(self, command, params):
         if command == "tree.snapshot":
-            return source_tree(self.observe(), self.viewport)
-        if command == "text.insert":
-            self.mobile.execute("clipboard.set", {"text": params["text"]})
-            if params.get("replace"):
+            scope = params.get("scope") or self.target_scope.get("scope", "active")
+            window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
+            include_hidden = params.get("include_hidden", True)
+            return source_tree(
+                self.observe(), self.viewport, limit=params.get("limit", 2500),
+                pid_map=self._pid_map(), include_hidden=include_hidden,
+                window_filter=None if scope == "all" else window_filter,
+            )
+        if command == "ui.windows":
+            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            return {"windows": tree["windows"]}
+        if command == "ui.target":
+            self.target_scope = {k: params[k] for k in ("window_id", "owner_app", "scope") if k in params}
+            if not self.target_scope:
+                self.target_scope = {"scope": "active"}
+            return {"target": dict(self.target_scope)}
+        if command == "ui.active_window":
+            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            active = next((w for w in reversed(tree["windows"]) if w.get("active")),
+                          tree["windows"][-1] if tree["windows"] else None)
+            return {"window": active}
+        if command == "ui.active_application":
+            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            active = next((w for w in reversed(tree["windows"]) if w.get("owner_app")), None)
+            return {
+                "owner_app": active["owner_app"] if active else "",
+                "pid": active["pid"] if active else None,
+                "window_id": active["id"] if active else None,
+            }
+        if command == "keyboard.visible":
+            return self.keyboard_visible()
+        if command == "keyboard.dismiss":
+            return self.dismiss_keyboard()
+        if command == "device.rotate":
+            return self.rotate(params["direction"], params.get("wait_settled_ms", 4000))
+        if command == "device.orientation":
+            return self.set_orientation(params["orientation"], params.get("wait_settled_ms", 4000))
+        if command == "device.info":
+            return self.device_info()
+        if command == "device.configure":
+            return self.configure_device(params)
+        if command in ("text.insert", "text.replace"):
+            text = params["text"]
+            replace = True if command == "text.replace" else bool(params.get("replace"))
+            method = params.get("method", "auto")
+            if method == "native" or (method == "auto" and not replace and _is_plain_ascii_single_line(text)):
+                try:
+                    self.axe("type", "--stdin", stdin=text.encode("utf-8"))
+                    return {"method": "native"}
+                except (RuntimeError, subprocess.SubprocessError):
+                    if method == "native":
+                        raise
+            self.mobile.execute("clipboard.set", {"text": text})
+            if replace:
                 self.key(["command", "a"])
             self.key(["command", "v"])
-        elif command == "keyboard.press":
+            return {"method": "clipboard"}
+        if command == "text.clear":
+            self.key(["command", "a"])
+            self.key(["backspace"])
+            return {"cleared": True}
+        if command == "keyboard.press":
             self.key(params["keys"])
+        elif command == "pointer.double_tap":
+            args = ["-x", str(params["x"]), "-y", str(params["y"])]
+            if params.get("hold_ms"):
+                args.extend(("--hold", str(params["hold_ms"] / 1000)))
+            self.axe("gesture", "double-tap", *args)
+        elif command == "pointer.long_press":
+            delay = max(0.2, params.get("duration_ms", 800) / 1000)
+            self.axe("touch", "-x", str(params["x"]), "-y", str(params["y"]),
+                     "--down", "--up", "--delay", str(delay))
         elif command == "pointer.click":
             if params.get("button", "left") != "left":
                 raise CommandError("invalid_arguments", "The AXe simulator uses touch input.")
-            args = ["-x", str(params["x"]), "-y", str(params["y"])]
-            if params.get("count", 1) > 1:
-                args.extend(("--count", str(params["count"])))
-            if params.get("hold_ms"):
-                args.extend(("--hold", str(params["hold_ms"] / 1000)))
-            self.axe("tap", *args)
-        elif command in ("pointer.drag", "pointer.scroll"):
+            x, y = str(params["x"]), str(params["y"])
+            count = params.get("count", 1)
+            hold_ms = params.get("hold_ms", 0)
+            if count == 2:
+                args = ["-x", x, "-y", y]
+                if hold_ms:
+                    args.extend(("--hold", str(hold_ms / 1000)))
+                self.axe("gesture", "double-tap", *args)
+            elif count == 3:
+                step = f"touch -x {x} -y {y} --down --up --delay 0.03"
+                self.axe("batch", "--step", step, "--step", step, "--step", step)
+            elif hold_ms:
+                self.axe("touch", "-x", x, "-y", y, "--down", "--up", "--delay", str(hold_ms / 1000))
+            else:
+                self.axe("tap", "-x", x, "-y", y)
+        elif command == "pointer.pinch":
+            self.axe("gesture", "pinch",
+                     "--start-x", str(params["x"]), "--start-y", str(params["y"]),
+                     "--end-x", str(params["end_x"]), "--end-y", str(params["end_y"]),
+                     "--duration", str(max(0.1, params.get("duration_ms", 400) / 1000)))
+        elif command == "pointer.swipe":
+            self.axe("swipe",
+                     "--start-x", str(params["x"]), "--start-y", str(params["y"]),
+                     "--end-x", str(params["end_x"]), "--end-y", str(params["end_y"]),
+                     "--duration", str(max(0.1, params.get("duration_ms", 350) / 1000)))
+        elif command == "pointer.drag":
+            if params.get("button", "left") != "left":
+                raise CommandError("invalid_arguments", "The AXe simulator uses touch input.")
+            duration = str(max(0.1, params.get("duration_ms", 500) / 1000))
+            if params.get("points"):
+                pts = [f"{p['x']},{p['y']}" for p in params["points"]]
+                self.axe("draw", *pts, "--duration", duration)
+            else:
+                args = [
+                    "drag",
+                    "--start-x", str(params["x"]), "--start-y", str(params["y"]),
+                    "--end-x", str(params["end_x"]), "--end-y", str(params["end_y"]),
+                    "--duration", duration,
+                    "--steps", str(params.get("steps", 60)),
+                ]
+                if params.get("hold_ms"):
+                    args.extend(("--hold", str(params["hold_ms"] / 1000)))
+                self.axe(*args)
+        elif command == "pointer.scroll":
             if params.get("button", "left") != "left":
                 raise CommandError("invalid_arguments", "The AXe simulator uses touch input.")
             x, y = params["x"], params["y"]
-            if command == "pointer.scroll":
-                width, height = self.viewport
-                end_x = min(width - 1, max(0, x - params.get("dx", 0) * 64))
-                end_y = min(height - 1, max(0, y - params.get("dy", 0) * 64))
-            else:
-                end_x, end_y = params["end_x"], params["end_y"]
+            width, height = self.viewport
+            end_x = min(width - 1, max(0, x - params.get("dx", 0) * 64))
+            end_y = min(height - 1, max(0, y - params.get("dy", 0) * 64))
             self.axe("draw", f"{x},{y}", f"{end_x},{end_y}",
                      "--duration", str(max(.1, params.get("duration_ms", 400) / 1000)))
+        elif command == "app.status":
+            identifier = self.mobile._app_id(params)
+            return self._app_status(identifier)
+        elif command in ("app.background", "app.suspend"):
+            identifier = self.mobile._app_id(params)
+            before = self._app_status(identifier)
+            self.axe("button", "home")
+            time.sleep(0.35)
+            after = self._app_status(identifier)
+            return {"id": identifier, "pid": after.get("pid") or before.get("pid"),
+                    "state": after["state"], "backgrounded": not after["foreground"]}
+        elif command in ("app.foreground", "app.resume"):
+            identifier = self.mobile._app_id(params)
+            self.mobile._launch_simulator(identifier, self.mobile.environment.ios_locales.get(identifier), restart=False)
+            if params.get("wait_ready", True):
+                ready = self.wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))
+                return {"id": identifier, **ready}
+            return {"id": identifier}
+        elif command == "app.terminate":
+            identifier = self.mobile._app_id(params)
+            before = self._app_status(identifier)
+            self.mobile.simctl("terminate", identifier)
+            time.sleep(0.2)
+            after = self._app_status(identifier)
+            return {"id": identifier, "previous_pid": before.get("pid"), "running": after["running"]}
+        elif command == "app.kill":
+            identifier = self.mobile._app_id(params)
+            preserve = bool(params.get("preserve_state", False))
+            before = self._app_status(identifier)
+            if preserve:
+                self.axe("button", "home")
+                time.sleep(0.5)
+            self.mobile.simctl("terminate", identifier)
+            deadline = time.monotonic() + 5.0
+            after = self._app_status(identifier)
+            while after["running"] and time.monotonic() < deadline:
+                time.sleep(0.15)
+                after = self._app_status(identifier)
+            return {
+                "id": identifier,
+                "previous_pid": before.get("pid"),
+                "running": after["running"],
+                "terminated": not after["running"],
+                "mode": "background_then_terminate" if preserve else "terminate",
+            }
+        elif command == "app.wait_ready":
+            identifier = self.mobile._app_id(params)
+            return self.wait_ready(
+                identifier,
+                timeout_ms=params.get("timeout_ms", 15000),
+                require_tree=params.get("require_tree", True),
+                stable_ms=params.get("stable_ms", 250),
+            )
+        elif command in ("app.launch", "app.restart"):
+            identifier = self.mobile._app_id(params)
+            res = self.mobile.execute(command, params)
+            if params.get("wait_ready", True):
+                ready = self.wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))
+                return {**res, **ready}
+            return res
         else:
             return self.mobile.execute(command, params)
         return {}
 
     def close(self):
+        if self._serve_proc and self._serve_proc.poll() is None:
+            try:
+                self._serve_proc.stdin.close()
+                self._serve_proc.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                self._serve_proc.kill()
         self.mobile.close()

@@ -1,33 +1,48 @@
 """Bounded, authenticated session-local recording of UI commands."""
 
+from datetime import datetime, timezone
 import json
 import time
 
 from contract import CommandError
 
 
-INPUT_LIMIT = 160
-BYTE_LIMIT = 240000
+INPUT_LIMIT = 240
+BYTE_LIMIT = 400000
 RECORDABLE = frozenset({
-    "pointer.move", "pointer.click", "pointer.drag", "pointer.scroll", "pointer.pinch", "pointer.gesture",
-    "keyboard.press", "text.insert", "clipboard.set", "element.click", "element.assert", "element.wait",
-    "visual.sample", "visual.wait", "app.launch", "app.close", "app.restart", "device.rotate", "device.orientation",
+    "pointer.move", "pointer.click", "pointer.double_tap", "pointer.long_press",
+    "pointer.drag", "pointer.swipe", "pointer.scroll", "pointer.pinch", "pointer.gesture",
+    "keyboard.press", "keyboard.dismiss",
+    "text.insert", "text.replace", "text.clear", "clipboard.set",
+    "element.click", "element.toggle", "element.adjust", "element.set_value",
+    "element.focus", "element.perform_action", "element.assert", "element.wait",
+    "element.scroll", "element.scroll_into_view", "element.scroll_to_start",
+    "element.scroll_to_end", "element.drag",
+    "alert.accept", "alert.deny", "alert.dismiss",
+    "ui.target", "screenshot.capture",
+    "visual.sample", "visual.wait",
+    "app.launch", "app.close", "app.restart", "app.background", "app.foreground",
+    "app.suspend", "app.resume", "app.terminate", "app.kill", "app.wait_ready",
+    "device.rotate", "device.orientation", "device.configure",
 })
-PRIVATE_FIELDS = frozenset({"text", "text_contains"})
+PRIVATE_FIELDS = frozenset({"text", "text_contains", "value", "value_contains"})
 
 
 class InteractionTrace:
     def __init__(self, session):
         self.session = session
         self.started = None
+        self.transport_events = []
 
     def start(self, capture_text=False):
         if self.started is not None:
             raise CommandError("trace_active", "Stop the active interaction recording first.", 409)
         self.started = time.monotonic()
+        self.started_utc = datetime.now(timezone.utc).isoformat()
         self.capture_text = capture_text
         self.events = []
         self.parameters = []
+        self.transport_events = []
         self.size = 0
         self.truncated = False
         self.baselines = {}
@@ -37,8 +52,28 @@ class InteractionTrace:
         if self.started is None:
             raise CommandError("trace_inactive", "Start an interaction recording first.", 409)
         self.started = None
-        return {"version": 1, "target": self.session.target, "events": self.events,
-                "inputs": self.parameters, "truncated": self.truncated}
+        return {
+            "version": 1,
+            "target": self.session.target,
+            "session_id": self.session.id,
+            "started_at": self.started_utc,
+            "stopped_at": datetime.now(timezone.utc).isoformat(),
+            "events": self.events,
+            "inputs": self.parameters,
+            "transport_events": list(self.transport_events),
+            "truncated": self.truncated,
+        }
+
+    def transport(self, kind, detail=None):
+        if self.started is None:
+            return
+        if len(self.transport_events) < 64:
+            self.transport_events.append({
+                "ms": round(1000 * (time.monotonic() - self.started)),
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "event": kind,
+                **({"detail": detail} if detail else {}),
+            })
 
     def append(self, event):
         elapsed = round(1000 * (time.monotonic() - self.started))
@@ -59,7 +94,7 @@ class InteractionTrace:
                 return [redact(value) for value in item]
             return item
 
-        entry = {"ms": elapsed, **redact(event)}
+        entry = {"ms": elapsed, "timestamp_utc": datetime.now(timezone.utc).isoformat(), **redact(event)}
         size = len(json.dumps(entry, ensure_ascii=True).encode("utf-8"))
         if len(self.events) >= INPUT_LIMIT or self.size + size > BYTE_LIMIT:
             self.truncated = True
@@ -68,16 +103,23 @@ class InteractionTrace:
         self.parameters.extend(pending)
         self.size += size
 
-    def command(self, name, params, result=None, error=None):
+    def command(self, name, params, result=None, error=None, *, request_id=None, duration_ms=None, snapshot_id=None):
         if self.started is None or self.truncated or name not in RECORDABLE:
             return
+        meta = {}
+        if request_id:
+            meta["request_id"] = request_id
+        if duration_ms is not None:
+            meta["duration_ms"] = duration_ms
+        if snapshot_id:
+            meta["snapshot_id"] = snapshot_id
         if error:
-            self.append({"failed": {"command": name, "code": error}})
+            self.append({"failed": {"command": name, "code": error}, **meta})
             return
         if name == "element.click":
             return
         entry = {"command": name, "params": params}
-        event = {}
+        event = {**meta}
         if name.startswith("pointer."):
             event["display"] = list(self.session.size)
         if name == "visual.sample":
@@ -88,7 +130,7 @@ class InteractionTrace:
             params = dict(params)
             baseline = self.baselines.get(params["baseline"])
             if baseline is None:
-                self.append({"failed": {"command": name, "code": "baseline_outside_trace"}})
+                self.append({"failed": {"command": name, "code": "baseline_outside_trace"}, **meta})
                 return
             params["baseline"] = baseline
             entry["params"] = params

@@ -12,6 +12,16 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
+from semantics import (
+    annotate_modal_occlusion,
+    normalize_android_role,
+    normalize_ios_role,
+    parse_checked_value,
+    parse_numeric_value,
+    supported_actions,
+    unified_label,
+)
+
 
 MAX_DRIVER_RESPONSE = 16 * 1024 * 1024
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -54,7 +64,18 @@ class WebDriverConnection:
         return value
 
 
-def parse_source(source, scale):
+def _bool_attr(attr, key):
+    if key not in attr:
+        return None
+    val = str(attr[key]).strip().lower()
+    if val in ("true", "1"):
+        return True
+    if val in ("false", "0"):
+        return False
+    return None
+
+
+def parse_source(source, scale, *, viewport=None):
     if not isinstance(source, str) or len(source) > 4_000_000 or "<!" in source:
         raise RuntimeError("Appium returned invalid or oversized XML.")
     try:
@@ -66,19 +87,81 @@ def parse_source(source, scale):
     while pending and len(flat) < 2500:
         item, identifier, parent = pending.pop()
         attr = item.attrib
-        role = attr.get("type") or attr.get("class") or item.tag
-        secure = "SecureTextField" in role or attr.get("password") == "true"
+        raw_role = attr.get("type") or attr.get("class") or item.tag
+        is_ios = raw_role.startswith("XCUIElementType") or "accessible" in attr
+        secure = "SecureTextField" in raw_role or attr.get("password") == "true"
+
+        raw_name = attr.get("label") or attr.get("content-desc") or attr.get("name") or ""
+        raw_text = attr.get("value") or attr.get("text") or ""
+        name = "" if secure else raw_name[:512]
+        text = "" if secure else raw_text[:2048]
+        raw_value = None if secure else (attr.get("value") if "value" in attr else None)
+
+        if is_ios:
+            role = normalize_ios_role(raw_role, value=raw_value, name=name)
+        else:
+            role = normalize_android_role(raw_role, attr)
+
+        visible = attr.get("visible", attr.get("displayed", "true")) == "true"
+        enabled = attr.get("enabled", "true") == "true"
+
+        properties = {"password": secure}
+        for flag in ("clickable", "scrollable", "focused", "checkable", "checked", "selected", "focusable"):
+            parsed_flag = _bool_attr(attr, flag)
+            if parsed_flag is not None:
+                properties[flag] = parsed_flag
+        if role == "textbox" or "EditText" in raw_role or "TextField" in raw_role or "TextView" in raw_role:
+            properties["editable"] = True
+        if role == "slider":
+            properties["adjustable"] = True
+        if role in ("switch", "checkbox", "radio"):
+            properties.setdefault("checkable", True)
+            if "checked" not in properties and not secure:
+                inferred = parse_checked_value(raw_value if raw_value is not None else text, name)
+                if inferred is not None:
+                    properties["checked"] = inferred
+        if role in ("alert", "dialog", "popover", "sheet"):
+            properties["modal"] = True
+
+        label = "" if secure else unified_label(name, text, attr.get("hint", ""))
         node = {
-            "id": identifier, "parent_id": parent, "role": role,
-            "name": attr.get("label") or attr.get("content-desc") or attr.get("name") or "",
-            "text": "" if secure else (attr.get("value") or attr.get("text") or ""),
-            "visible": attr.get("visible", attr.get("displayed", "true")) == "true",
-            "enabled": attr.get("enabled", "true") == "true",
+            "id": identifier,
+            "parent_id": parent,
+            "role": role,
+            "native_role": raw_role,
+            "name": name,
+            "label": label[:512],
+            "text": text,
+            "visible": visible,
+            "enabled": enabled,
+            "properties": properties,
+            "actions": supported_actions(role, properties),
         }
-        if secure:
-            node["name"] = ""
-        if "resource-id" in attr:
-            node["resource_id"] = attr["resource-id"]
+        if raw_value is not None and not secure:
+            node["value"] = raw_value[:2048]
+            num = parse_numeric_value(raw_value)
+            if num is not None:
+                node["numeric_value"] = num
+        elif text and role in ("slider", "progress") and not secure:
+            num = parse_numeric_value(text)
+            if num is not None:
+                node["value"] = text
+                node["numeric_value"] = num
+
+        res_id = attr.get("resource-id") or (attr.get("name") if is_ios and attr.get("name") != attr.get("label") else "")
+        if res_id and not secure:
+            node["resource_id"] = res_id[:256]
+            node["accessibility_id"] = res_id[:256]
+        if attr.get("package"):
+            node["owner_app"] = attr["package"][:256]
+        if not secure:
+            native = {k: v for k, v in attr.items() if k in (
+                "class", "type", "package", "resource-id", "content-desc", "hint",
+                "long-clickable", "bounds", "index", "accessible",
+            ) and v}
+            if native:
+                node["native"] = native
+
         bounds = BOUNDS.fullmatch(attr.get("bounds", ""))
         if bounds:
             x, y, right, bottom = map(int, bounds.groups())
@@ -90,11 +173,17 @@ def parse_source(source, scale):
                 x = y = width = height = 0
         if all(map(isfinite, (x, y, width, height))) and width > 0 and height > 0:
             sx, sy = scale
-            node["bounds"] = {"x": round(x * sx), "y": round(y * sy),
-                              "width": round(width * sx), "height": round(height * sy)}
+            scaled_bounds = {
+                "x": round(x * sx), "y": round(y * sy),
+                "width": round(width * sx), "height": round(height * sy),
+            }
+            node["raw_bounds"] = scaled_bounds
+            if visible:
+                node["bounds"] = scaled_bounds
         flat.append(node)
         pending.extend((child, f"{identifier}.{index}", identifier)
                        for index, child in reversed(list(enumerate(item))))
+    annotate_modal_occlusion(flat)
     return {"nodes": flat, "truncated": bool(pending)}
 
 
@@ -118,9 +207,19 @@ class WebDriverMobile:
         if not isinstance(identifier, str) or not SESSION.fullmatch(identifier):
             raise RuntimeError("Appium did not return a valid session identifier.")
         self.prefix = "/session/" + identifier
+        if target == "android":
+            # Enable multi-window observation so DocumentsUI, PhotoPicker, and dialogs are visible.
+            try:
+                self.call("POST", "/appium/settings", {"settings": {"enableMultiWindows": True}}, timeout=5)
+            except (RuntimeError, OSError):
+                pass
 
     def capabilities(self):
-        extra = {"pointer.click", "pointer.drag", "pointer.scroll", "pointer.gesture", "tree.snapshot"}
+        extra = {
+            "pointer.click", "pointer.double_tap", "pointer.long_press",
+            "pointer.drag", "pointer.swipe", "pointer.scroll", "pointer.gesture",
+            "tree.snapshot", "device.orientation", "device.info",
+        }
         return extra | set(self.mobile.capabilities())
 
     def call(self, method, path, data=None, timeout=20):
@@ -164,11 +263,39 @@ class WebDriverMobile:
 
     def execute(self, command, params):
         if command == "tree.snapshot":
-            return parse_source(self.call("GET", "/source"), self.scale)
+            return parse_source(self.call("GET", "/source"), self.scale, viewport=self.viewport)
         if command == "pointer.gesture":
             return self.gesture(params["tracks"])
-        if command in ("pointer.click", "pointer.drag", "pointer.scroll"):
+        if command == "pointer.double_tap":
+            return self.touch("pointer.click", {
+                "x": params["x"], "y": params["y"], "count": 2,
+                "interval_ms": params.get("interval_ms", 80), "hold_ms": params.get("hold_ms", 50),
+            })
+        if command == "pointer.long_press":
+            return self.touch("pointer.click", {
+                "x": params["x"], "y": params["y"], "count": 1,
+                "hold_ms": params.get("duration_ms", 800),
+            })
+        if command in ("pointer.click", "pointer.drag", "pointer.swipe", "pointer.scroll"):
             return self.touch(command, params)
+        if command == "device.orientation" and self.target == "ios":
+            orientation = params["orientation"]
+            if orientation == "current":
+                cur = str(self.call("GET", "/orientation")).lower()
+                return {"orientation": cur, "verified": True}
+            target_val = "LANDSCAPE" if "landscape" in orientation else "PORTRAIT"
+            self.call("POST", "/orientation", {"orientation": target_val})
+            cur = str(self.call("GET", "/orientation")).lower()
+            return {"orientation": cur, "verified": cur == target_val.lower()}
+        if command == "device.info":
+            info = self.mobile.execute("device.info", {}) if "device.info" in self.mobile.capabilities() else {}
+            info.update({
+                "viewport": {"width": self.viewport[0], "height": self.viewport[1]},
+                "scale": round(self.scale[0], 2),
+                "driver": {"name": f"webdriver_{self.target}", "version": "w3c"},
+                "capabilities": sorted(self.capabilities()),
+            })
+            return info
         return self.mobile.execute(command, params)
 
     def pointer(self, kind, points, duration):
@@ -229,18 +356,33 @@ class WebDriverMobile:
         start = self.point(x, y)
         down, up = {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}
         if command == "pointer.click":
+            interval = params.get("interval_ms", 80)
+            hold = params.get("hold_ms", 60)
             actions = [start]
             for index in range(params.get("count", 1)):
                 if index:
-                    actions.append({"type": "pause", "duration": 80})
-                actions.extend((down, {"type": "pause", "duration": params.get("hold_ms", 80)}, up))
+                    actions.append({"type": "pause", "duration": interval})
+                actions.extend((down, {"type": "pause", "duration": hold}, up))
         else:
             if command == "pointer.scroll":
                 end_x = min(max(0, x - 24 * params.get("dx", 0)), int(self.viewport[0] * self.scale[0]) - 1)
                 end_y = min(max(0, y - 24 * params.get("dy", 0)), int(self.viewport[1] * self.scale[1]) - 1)
             else:
                 end_x, end_y = params["end_x"], params["end_y"]
-            actions = [start, down, self.point(end_x, end_y, params.get("duration_ms", 350)), up]
+            actions = [start, down]
+            if params.get("hold_ms"):
+                actions.append({"type": "pause", "duration": params["hold_ms"]})
+            total_ms = params.get("duration_ms", 350)
+            if params.get("points"):
+                pts = params["points"]
+                seg_ms = max(10, total_ms // max(1, len(pts) - 1))
+                for pt in pts[1:]:
+                    actions.append(self.point(pt["x"], pt["y"], seg_ms))
+            else:
+                actions.append(self.point(end_x, end_y, total_ms))
+            if params.get("end_hold_ms"):
+                actions.append({"type": "pause", "duration": params["end_hold_ms"]})
+            actions.append(up)
         return self.send([actions])
 
     def close(self):

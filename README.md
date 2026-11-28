@@ -4,10 +4,10 @@ Run your app on a GitHub-hosted runner and control its live UI over HTTPS. An ex
 
 ## Add the action to a workflow
 
-Start from a [desktop](examples/desktop.yml), [Android](examples/android.yml), or [iOS](examples/ios.yml) workflow and replace its build, launch, and readiness commands. The examples use `v3.0.1` across every platform and transport. For workflows that require full commit pinning, use the exact commit listed in the release. [Release and verification](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v3.0.1)
+Start from a [desktop](examples/desktop.yml), [Android](examples/android.yml), or [iOS](examples/ios.yml) workflow and replace its build, launch, and readiness commands. The examples use `v4.0.0` (or the floating `v4` major tag) across every platform and transport. For workflows that require full commit pinning, use the exact commit listed in the release. [Release and verification](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.0.0)
 
 ```yaml
-- uses: ui-test-actions/ui-test-actions@v3.0.1
+- uses: ui-test-actions/ui-test-actions@v4.0.0
   with:
     target: linux
     token-sha256: ${{ inputs.token_sha256 }}
@@ -44,7 +44,7 @@ Declare a required string `workflow_dispatch` input named `token_sha256` and set
 | `ios-axe-path` | Optional path to a runner-installed AXe executable for native Simulator elements. The setup and tested ref are in the automation guide. |
 | `transport`, `transport-fallback` | Select the connection method and optional startup fallback. See the [transport guide](docs/transports.md) for provider inputs and copy-paste examples. |
 
-[Automation API, platform limits, and optional inputs](docs/automation.md)
+[Automation API, platform limits, and optional inputs](docs/automation.md) · [Code-generated capability matrix (83 commands)](docs/capabilities-matrix.md) · [Python SDK, TypeScript SDK & MCP guide](docs/clients.md)
 
 ## Connect and hand the session to an agent
 

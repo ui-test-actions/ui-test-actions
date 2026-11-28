@@ -38,11 +38,17 @@ python3 agent.py connection.json --token-file "$TOKEN_FILE" screenshot after.png
 
 | Request | Result |
 | --- | --- |
-| `GET /v1/session` | Session ID, target, and seconds remaining. |
+| `GET /v1/session` | Session ID, target, seconds remaining, expiry timestamp, and warning flag. |
+| `GET /v1/health` | Session health (`healthy`/`expiring`/`ending`), active action ID, and driver readiness. |
+| `POST /v1/session/heartbeat` | Record client liveness and receive remaining session time. |
+| `POST /v1/session/extend` | Extend the live session by `minutes` (1–60) up to the authorized cap. |
+| `POST /v1/session/close` | Gracefully terminate the session early and release the runner. |
 | `GET /v1/screenshot` | PNG of the current display or native device viewport. |
-| `GET /v2/capabilities` | Active target, display dimensions, limits, and JSON parameter schemas for the commands the driver offers. |
-| `POST /v2/action` | One command with a structured success or error. |
-| `POST /v2/batch` | Up to 12 ordered commands with a result for each attempted step. |
+| `GET /v2/screenshot/latest` | PNG from the latest `screenshot.capture` call (stable, snapshot-bound). |
+| `GET /v2/capabilities` | Active target, harness revision, display dimensions, limits, and JSON parameter schemas for every command the active driver offers. See [capabilities-matrix.md](capabilities-matrix.md). |
+| `POST /v2/action` | One command with structured success or error payload and idempotency tracking. |
+| `GET /v2/action/{request_id}` | Query the session-scoped action ledger for execution state (`running`/`succeeded`/`failed`/`outcome_unknown`) and recorded result without re-executing side effects. |
+| `POST /v2/batch` | Up to 64 ordered commands with per-step `step_id`, `stop_on_error` / `continue_on_error` policy, live ledger progress, and idempotent step replay on resume. |
 | `GET /v2/recording` | The latest finished, session-private GIF recording. |
 
 Send the bearer token in the authorization header. Use JSON request bodies encoded as UTF-8. A command request has a name and optional parameters and request ID.
@@ -62,11 +68,21 @@ Focus the editable control before inserting text. On desktop, the driver writes 
 
 On desktop and the visible iOS Simulator, `replace: true` sends the platform select-all shortcut before pasting. Some controls bind that chord differently. The hosted X11 Tk Entry moved the insertion point instead of selecting the string. For that single-line control, `home`, `shift+end`, and `backspace` cleared the old text before insertion. Verify the actual result with a semantic assertion or copy-back after first setting the clipboard to a distinct test value.
 
-### Elements and assertions
+### Elements, semantics, windows, and assertions
 
-Use `tree.snapshot` for semantic state where exposed. A node may include a name, role, text, enabled and visible flags, parent ID, and bounding rectangle. Source availability depends on accessibility trust and on the app exposing the control. Password values are filtered when the native source identifies secure fields.
+Use `tree.snapshot` for normalized semantic state across Android (ADB & Appium), iOS (AXe & Appium), Linux (AT-SPI), macOS (AX), and Windows (UI Automation). Each node exposes canonical `role` alongside `native_role`, unified `label`, `name`, `text`, `value`, `numeric_value` (when numeric/percentage), `resource_id`, `accessibility_id`, `enabled`, `visible`, `bounds` (clipped), `raw_bounds` (unclipped), `window_id`, `owner_app`, `actions`, `native` platform attributes, and normalized `properties` (`focused`, `selected`, `checked`, `checkable`, `clickable`, `scrollable`, `editable`, `password`, `adjustable`, `expanded`, `modal`). Unknown properties are omitted rather than fabricated as `false`. Password fields are strictly redacted and their children omitted.
 
-`element.find` matches all supplied selector properties. Match exact `role`, `name`, `text`, `resource_id`, `visible`, or `enabled`, use `text_contains` for a substring, or query native flags such as `properties: {"editable":true}`. Flags are driver-dependent. Use `snapshot_id` from the observation and `id` from the chosen node for `element.click`. The server re-observes the element before targeting its center and rejects a changed or ambiguous reference. Inspect screenshots for overlapping controls and coordinate-only surfaces.
+Selectors support `id`, `role` (matches canonical or native role), `name`, `name_contains`, `text`, `text_contains`, `label`, `label_contains`, `value`, `value_contains`, `resource_id`, `accessibility_id`, `enabled`, `visible`, `window_id`, `owner_app`, `properties`, `within` (ancestor selector), `has_child` (descendant selector), and optional `index`. Single-target semantic commands (`element.click`, `element.toggle`, `element.adjust`, `element.set_value`, `element.focus`, `element.perform_action`, `element.drag`) reject ambiguous multi-matches with `409 ambiguous_selector` and refuse disabled, hidden, offscreen, or modal-occluded elements with structured `details`.
+
+Use `element.scroll`, `element.scroll_into_view`, `element.scroll_to_start`, and `element.scroll_to_end` to scroll inside the enclosing scrollable container without guessing coordinates. Use `element.assert` and `element.wait` (up to `timeout_ms: 30000`) with `state` (`present`, `absent`, `visible`, `hidden`, `enabled`, `disabled`, `actionable`, `focused`, `checked`, `unchecked`, `selected`, `unselected`) and element-scoped `expected` checks (`text`, `label`, `value`, `numeric_value`, `min_value`, `max_value`, `checked`, `selected`, `focused`, `enabled`, `visible`, `actionable`, `parent_selector`, `child_selector`, `window_id`, `owner_app`).
+
+Use `ui.windows`, `ui.target`, `ui.active_window`, `ui.active_application`, `alert.present`, `alert.accept`, `alert.deny`, and `alert.dismiss` to inspect and control native system pickers (Android `DocumentsUI`, Photo Picker, Share Sheet, Permission Controller; iOS `PHPicker`, `UIDocumentPicker`, Share Sheet, SpringBoard alerts), modals, and iPad popovers (including outside-tap dismissal when UIKit omits a Cancel button).
+
+Use `screenshot.capture` (`wait_stable_ms`, `bind_snapshot`, `region`, `timeout_ms`) to capture stability-checked screenshots bound to `snapshot_id`, `action_id`, viewport, and `harness_revision`, then fetch the PNG from `GET /v2/screenshot/latest`.
+
+Use `device.info`, `device.configure`, `device.rotate`, `device.orientation`, `keyboard.visible`, `keyboard.dismiss`, `text.replace`, `text.clear`, `pointer.double_tap`, `pointer.long_press`, `pointer.swipe`, and full app lifecycle commands (`app.status`, `app.wait_ready`, `app.background`, `app.foreground`, `app.suspend`, `app.resume`, `app.terminate`, `app.kill` with `preserve_state`) where advertised by `GET /v2/capabilities`.
+
+Structured error codes distinguish `invalid_arguments` (400, with rejected field), `element_not_found` (404, including `element.wait` timeouts when no element matched), `ambiguous_selector` (409), `stale_snapshot` (409), `request_conflict` (409), `session_ended` (410), `element_not_visible` (422), `element_not_actionable` (422, with `reason`: `disabled`/`behind_modal`/`offscreen`), `observation_incomplete` (422), `assertion_failed` (422), `driver_not_ready` / `app_not_ready` (503, `retryable: true`), `driver_timeout` (504), and client-side `action_outcome_unknown` / `session_disconnected`. See [capabilities-matrix.md](capabilities-matrix.md) for the exact code-generated driver matrix.
 
 ```json
 {

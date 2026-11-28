@@ -38,7 +38,10 @@ class DesktopApps:
     def capabilities(self):
         commands = set(self.driver.capabilities())
         if self.apps:
-            commands.update(("app.status", "app.metrics", "app.launch", "app.close", "app.restart"))
+            commands.update((
+                "app.status", "app.metrics", "app.launch", "app.close", "app.restart",
+                "app.terminate", "app.kill", "app.wait_ready",
+            ))
         return commands
 
     def execute(self, command, params):
@@ -55,8 +58,22 @@ class DesktopApps:
                 exit_code = current.poll()
             return {"id": identifier, "running": bool(current and exit_code is None), "exit_code": exit_code,
                     **(sample or {})}
-        if command in ("app.close", "app.restart"):
-            self.terminate(current)
+        if command == "app.wait_ready":
+            running = bool(current and current.poll() is None)
+            if not running:
+                raise CommandError("app_not_ready", f"Desktop app '{identifier}' is not running.", 503,
+                                   retryable=True, retry_after_ms=300)
+            return {"id": identifier, "ready": True, "pid": current.pid}
+        if command in ("app.close", "app.restart", "app.terminate", "app.kill"):
+            prev_pid = current.pid if current else None
+            if command == "app.kill" and current is not None and current.poll() is None:
+                current.kill()
+                current.wait(timeout=3)
+            else:
+                self.terminate(current)
+            if command in ("app.terminate", "app.kill"):
+                return {"id": identifier, "previous_pid": prev_pid, "running": False,
+                        "terminated": True, "mode": "kill" if command == "app.kill" else "terminate"}
         if command == "app.restart" or command == "app.launch" and (not current or current.poll() is not None):
             argv, cwd = self.apps[identifier]
             current = subprocess.Popen(
@@ -64,7 +81,10 @@ class DesktopApps:
             )
             self.running[identifier] = current
         status = current.poll() if current is not None else None
-        return {"id": identifier, "running": current is not None and status is None, "exit_code": status}
+        return {"id": identifier, "running": current is not None and status is None,
+                "pid": current.pid if current is not None and status is None else None,
+                "state": "running" if (current is not None and status is None) else "not_running",
+                "exit_code": status}
 
     @staticmethod
     def terminate(process):
