@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.uitest.a11ydaemon">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="UI Test Accessibility Daemon" android:allowBackup="false" />
+    <instrumentation
+        android:name=".DaemonInstrumentation"
+        android:targetPackage="dev.uitest.a11ydaemon"
+        android:label="UI Test Actions Persistent Accessibility Daemon" />
+</manifest>

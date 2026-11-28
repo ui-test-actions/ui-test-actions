@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 from shlex import quote
+import socket
 import struct
 import subprocess
 import tempfile
@@ -18,6 +20,22 @@ from xml.etree import ElementTree
 from contract import CommandError
 from mobile import select_device
 from mobile_environment import MobileEnvironment
+from physical_devices import (
+    android_wireless_connect,
+    android_wireless_pair,
+    android_reconnect,
+    check_usbmuxd_available,
+    classify_adb_error,
+    discover_all_devices,
+    discover_ios_devices,
+    ios_physical_install,
+    ios_physical_launch,
+    ios_physical_screenshot,
+    ios_physical_terminate,
+    ios_physical_uninstall,
+    ios_signing_readiness,
+    probe_ios_physical_device,
+)
 from semantics import (
     annotate_modal_occlusion,
     normalize_android_role,
@@ -31,6 +49,9 @@ _PACKAGE_ID = re.compile(r"[A-Za-z][A-Za-z_0-9]*(?:\.[A-Za-z_0-9][A-Za-z_0-9-]*)
 _IME_ID = "dev.uitest.sessionime/.SessionIme"
 _IME_PACKAGE = "dev.uitest.sessionime"
 _IME_ACTION = "dev.uitest.sessionime.OPERATION"
+_A11Y_DAEMON_PACKAGE = "dev.uitest.a11ydaemon"
+_A11Y_DAEMON_RUNNER = "dev.uitest.a11ydaemon/.DaemonInstrumentation"
+_EMULATOR_HW = frozenset({"ranchu", "goldfish", "cutf_cvm", "vbox86"})
 _MAX_TEXT_BYTES = 16384
 _MAX_HIERARCHY_BYTES = 2 << 20
 _ANDROID_KEYS = {
@@ -302,6 +323,365 @@ def parse_android_tree(data, *, windows=None, window_filter=None, include_hidden
     return out
 
 
+def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
+    """Convert DaemonInstrumentation JSON into canonical semantics nodes, windows, and timing metrics."""
+    t_norm0 = time.monotonic()
+    raw_windows = payload.get("windows") or []
+    raw_nodes = payload.get("nodes") or []
+    windows = []
+    for w in raw_windows:
+        if not isinstance(w, dict):
+            continue
+        windows.append({
+            "id": str(w.get("id") or ""),
+            "title": str(w.get("title") or "")[:256],
+            "owner_app": str(w.get("owner_app") or "")[:256],
+            "type": str(w.get("type") or "application"),
+            "bounds": w.get("bounds"),
+            "z_order": int(w.get("z_order") or 0),
+            "active": bool(w.get("active")),
+            "focused": bool(w.get("focused")),
+            "modal": bool(w.get("modal")),
+            "dismissible": bool(w.get("dismissible")),
+        })
+    windows.sort(key=lambda w: w["z_order"])
+    result = []
+    focused_id = None
+    for item in raw_nodes:
+        if not isinstance(item, dict):
+            continue
+        class_name = str(item.get("class") or "")
+        kind = class_name.rsplit(".", 1)[-1]
+        secret = bool(item.get("password"))
+        b = item.get("bounds")
+        bounds = None
+        if isinstance(b, dict):
+            bw, bh = int(b.get("width", 0)), int(b.get("height", 0))
+            if bw > 0 and bh > 0:
+                bounds = {"x": int(b.get("x", 0)), "y": int(b.get("y", 0)), "width": bw, "height": bh}
+        visible = bool(item.get("visible")) and bounds is not None
+        if not include_hidden and not visible:
+            continue
+        pkg = str(item.get("package") or "")[:256]
+        win_id = str(item.get("window_id") or "")
+        if window_filter and pkg != window_filter and win_id != window_filter:
+            continue
+
+        attrs = {
+            "class": class_name,
+            "package": pkg,
+            "resource-id": str(item.get("resource_id") or ""),
+            "checkable": "true" if item.get("checkable") else "false",
+            "clickable": "true" if item.get("clickable") else "false",
+            "scrollable": "true" if item.get("scrollable") else "false",
+            "password": "true" if secret else "false",
+        }
+        role = normalize_android_role(class_name, attrs)
+        if item.get("editable") and role == "view":
+            role = "textbox"
+        if item.get("range") and role == "view":
+            role = "slider"
+        name = "" if secret else str(item.get("content_desc") or "")[:1024]
+        text = "" if secret else str(item.get("text") or "")[:4096]
+        hint = "" if secret else str(item.get("hint") or "")[:512]
+        res_id = str(item.get("resource_id") or "")[:512]
+        identifier = str(item.get("id") or str(len(result) + 1))
+
+        props = {
+            "resource_id": res_id,
+            "class": class_name[:256],
+            "package": pkg,
+            "clickable": bool(item.get("clickable")),
+            "long-clickable": bool(item.get("long_clickable")),
+            "scrollable": bool(item.get("scrollable")),
+            "enabled": bool(item.get("enabled", True)),
+            "focusable": bool(item.get("focusable")),
+            "focused": bool(item.get("focused")),
+            "checkable": bool(item.get("checkable")),
+            "checked": bool(item.get("checked")),
+            "selected": bool(item.get("selected")),
+            "password": secret,
+        }
+        if item.get("editable") or role == "textbox" or "EditText" in class_name:
+            props["editable"] = True
+        if role == "slider" or item.get("range"):
+            props["adjustable"] = True
+        if role in ("alert", "dialog"):
+            props["modal"] = True
+        if props["focused"]:
+            focused_id = identifier
+
+        label = "" if secret else unified_label(name, text, hint)
+        entry = {
+            "id": identifier,
+            "parent_id": item.get("parent_id"),
+            "name": name,
+            "label": label[:512],
+            "text": text,
+            "role": role,
+            "native_role": class_name[:256] or kind or "view",
+            "visible": visible,
+            "bounds": bounds,
+            "raw_bounds": bounds,
+            "enabled": props["enabled"],
+            "resource_id": res_id,
+            "properties": props,
+            "actions": supported_actions(role, props),
+        }
+        if res_id and not secret:
+            entry["accessibility_id"] = res_id
+        if pkg:
+            entry["owner_app"] = pkg
+        if win_id:
+            entry["window_id"] = win_id
+        if not secret:
+            rng = item.get("range")
+            if isinstance(rng, dict) and rng.get("current") is not None:
+                entry["numeric_value"] = float(rng["current"])
+                entry["value"] = str(rng["current"])
+                if rng.get("min") is not None:
+                    entry["min_value"] = float(rng["min"])
+                if rng.get("max") is not None:
+                    entry["max_value"] = float(rng["max"])
+            else:
+                num = parse_numeric_value(text)
+                if num is not None and role in ("slider", "progress"):
+                    entry["value"] = text
+                    entry["numeric_value"] = num
+                elif props.get("checkable"):
+                    entry["value"] = "1" if props.get("checked") else "0"
+            native = {k: v for k, v in (
+                ("class", class_name), ("package", pkg), ("resource-id", res_id),
+                ("content-desc", name), ("hint", hint),
+            ) if v}
+            if native:
+                entry["native"] = native
+        result.append(entry)
+
+    annotate_modal_occlusion(result, windows)
+    norm_ms = round((time.monotonic() - t_norm0) * 1000, 2)
+    out = {
+        "nodes": result,
+        "windows": windows,
+        "event_seq": payload.get("event_seq"),
+        "performance": {
+            "engine": "a11y_daemon",
+            "extract_ms": float(payload.get("extract_ms", 0)),
+            "serialize_ms": float(payload.get("serialize_ms", 0)),
+            "daemon_total_ms": float(payload.get("total_ms", 0)),
+            "normalize_ms": norm_ms,
+            "cache_hit": bool(payload.get("cache_hit", False)),
+            "event_seq": payload.get("event_seq"),
+        },
+    }
+    if focused_id is not None:
+        out["focused_element_id"] = focused_id
+    return out
+
+
+class AndroidAccessibilityDaemon:
+    """Persistent unrooted on-device Accessibility daemon over ADB-forwarded abstract Unix socket."""
+
+    def __init__(self, driver):
+        self.driver = driver
+        self.installed = False
+        self.socket_name = f"uitest-a11y-{uuid.uuid4().hex[:10]}"
+        self.token = secrets.token_hex(16)
+        self.local_port = None
+        self.proc = None
+        self._sock = None
+        self._rfile = None
+        self._wfile = None
+
+    @staticmethod
+    def _allocate_port():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    @staticmethod
+    def build_apk(output_apk: Path):
+        tools, jar = _android_sdk_tools()
+        if not tools or not jar:
+            raise RuntimeError("ANDROID_HOME build-tools/platforms unavailable for AndroidAccessibilityDaemon")
+        source = Path(__file__).resolve().parent / "mobile_a11y"
+        if not (source / "DaemonInstrumentation.java").is_file():
+            raise RuntimeError("mobile_a11y/DaemonInstrumentation.java source missing")
+        with tempfile.TemporaryDirectory(prefix="uitest-a11y-") as directory:
+            build = Path(directory)
+            classes = build / "classes"
+            dex = build / "dex"
+            classes.mkdir()
+            dex.mkdir()
+            key = build / "a11y.jks"
+            _run("javac", "--release", "8", "-encoding", "UTF-8", "-classpath", str(jar),
+                 "-d", str(classes), str(source / "DaemonInstrumentation.java"), timeout=45)
+            bytecode = sorted(str(f) for f in classes.rglob("*.class"))
+            _run(str(tools / "d8"), "--lib", str(jar), "--min-api", "26",
+                 "--output", str(dex), *bytecode, timeout=45)
+            _run(str(tools / "aapt"), "package", "-f", "-M", str(source / "AndroidManifest.xml"),
+                 "-I", str(jar), "-F", str(output_apk), timeout=30)
+            res = subprocess.run(
+                [str(tools / "aapt"), "add", str(output_apk), "classes.dex"],
+                cwd=dex, capture_output=True, timeout=20, check=False,
+            )
+            if res.returncode:
+                raise RuntimeError("Could not package classes.dex into accessibility daemon APK")
+            _run("keytool", "-genkeypair", "-noprompt", "-keystore", str(key), "-storepass", "android",
+                 "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
+                 "-validity", "2", "-dname", "CN=Temporary UI Test Accessibility Daemon", timeout=40)
+            zipalign = tools / "zipalign"
+            if zipalign.is_file():
+                import shutil
+                aligned = build / "aligned.apk"
+                _run(str(zipalign), "-f", "4", str(output_apk), str(aligned), timeout=20)
+                shutil.move(str(aligned), str(output_apk))
+            _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(output_apk),
+                 timeout=30)
+
+    def start(self):
+        with tempfile.TemporaryDirectory(prefix="uitest-a11y-apk-") as td:
+            apk = Path(td) / "a11y-daemon.apk"
+            self.build_apk(apk)
+            inst = subprocess.run(
+                [*self.driver.legacy.adb, "install", "-r", "-t", str(apk)],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if inst.returncode != 0:
+                detail = ((inst.stderr or "") + " " + (inst.stdout or "")).strip()[:300]
+                raise RuntimeError(f"adb install a11y-daemon failed (rc={inst.returncode}): {detail}")
+            self.installed = True
+        try:
+            self.driver.shell("dumpsys", "deviceidle", "whitelist", f"+{_A11Y_DAEMON_PACKAGE}", timeout=5)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        self.local_port = self._allocate_port()
+        self.driver.adb("forward", f"tcp:{self.local_port}", f"localabstract:{self.socket_name}", timeout=10)
+        cmd = [
+            *self.driver.legacy.adb, "shell", "am", "instrument", "-w",
+            "-e", "socket", self.socket_name,
+            "-e", "token", self.token,
+            _A11Y_DAEMON_RUNNER,
+        ]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 10.0
+        last_err = None
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                err_out = ""
+                try:
+                    err_out = (self.proc.stderr.read() or b"").decode("utf-8", errors="replace")[:300]
+                except OSError:
+                    pass
+                raise RuntimeError(f"Accessibility daemon exited early (rc={self.proc.returncode}): {err_out}")
+            try:
+                reply = self._send("ping", timeout=1.5)
+                if reply.get("ok"):
+                    return reply
+            except (OSError, RuntimeError, ValueError) as exc:
+                last_err = exc
+                self._disconnect()
+                time.sleep(0.15)
+        raise RuntimeError(f"Accessibility daemon did not respond in time: {last_err}")
+
+    def _connect(self, timeout=5.0):
+        if self._sock is not None:
+            return
+        sock = socket.create_connection(("127.0.0.1", self.local_port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._sock = sock
+        self._rfile = sock.makefile("rb")
+        self._wfile = sock.makefile("wb")
+
+    def _disconnect(self):
+        for obj in (self._rfile, self._wfile, self._sock):
+            if obj is not None:
+                try:
+                    obj.close()
+                except OSError:
+                    pass
+        self._rfile = self._wfile = self._sock = None
+
+    def _send(self, command_line: str, timeout: float = 10.0) -> dict:
+        last_err = None
+        for attempt in range(2):
+            try:
+                self._connect(timeout=min(timeout, 4.0))
+                self._sock.settimeout(timeout)
+                wire = f"{self.token} {command_line}\n".encode("utf-8")
+                self._wfile.write(wire)
+                self._wfile.flush()
+                raw = self._rfile.readline(4 * 1024 * 1024)
+                if not raw:
+                    raise ConnectionResetError("Accessibility daemon closed connection")
+                data = json.loads(raw.decode("utf-8"))
+                if not isinstance(data, dict) or not data.get("ok"):
+                    raise RuntimeError(f"Daemon error: {data.get('error') if isinstance(data, dict) else 'invalid'}")
+                return data
+            except (OSError, ValueError, RuntimeError) as exc:
+                last_err = exc
+                self._disconnect()
+                if attempt == 0 and self.proc and self.proc.poll() is None:
+                    continue
+                raise
+        raise RuntimeError(str(last_err))
+
+    def snapshot(self, *, force_refresh=False, include_hidden=True, wait_idle_ms=0, wait_quiet_ms=80, max_depth=48):
+        parts = ["snapshot"]
+        if force_refresh:
+            parts.append("force=1")
+        if not include_hidden:
+            parts.append("hidden=0")
+        if wait_idle_ms > 0:
+            parts.append(f"idle={int(wait_idle_ms)}")
+            parts.append(f"quiet={int(wait_quiet_ms)}")
+        if max_depth and max_depth < 48:
+            parts.append(f"depth={int(max_depth)}")
+        t0 = time.monotonic()
+        payload = self._send(" ".join(parts), timeout=12.0)
+        transport_ms = round((time.monotonic() - t0) * 1000, 2)
+        payload["_host_roundtrip_ms"] = transport_ms
+        return payload
+
+    def status(self):
+        return self._send("status", timeout=2.0)
+
+    def invalidate(self):
+        try:
+            return self._send("invalidate", timeout=2.0)
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    def close(self):
+        try:
+            if self._sock is not None:
+                self._send("quit", timeout=1.5)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        self._disconnect()
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+        if self.local_port is not None:
+            try:
+                self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            self.local_port = None
+        if self.installed:
+            try:
+                self.driver.adb("uninstall", _A11Y_DAEMON_PACKAGE, timeout=10)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            self.installed = False
+
+
 class AndroidTouch:
     """Single-process on-device Android touch injector for precise multi-tap and drags."""
 
@@ -480,6 +860,8 @@ class MobileDriver:
         self.environment = MobileEnvironment(self, os.environ.get("UI_TEST_APP_ENVIRONMENT") or "{}")
         self.ime = None
         self.touch = None
+        self.a11y_daemon = None
+        self.is_physical_ios = False
         self.previous_rotation = None
         self.target_scope = {"scope": "active"}
         self._windows_cache = (0.0, None)
@@ -487,7 +869,8 @@ class MobileDriver:
             if os.environ.get("UI_TEST_ANDROID_IME", "1") != "0":
                 ime = AndroidIme(self)
                 try:
-                    if not legacy.adb[-1].startswith("emulator-"):
+                    allow_physical_ime = os.environ.get("UI_TEST_ANDROID_IME_PHYSICAL", "0") == "1"
+                    if not allow_physical_ime and not legacy.adb[-1].startswith("emulator-"):
                         raise RuntimeError("The temporary test input method requires an Android emulator")
                     ime.install()
                 except subprocess.TimeoutExpired:
@@ -496,8 +879,8 @@ class MobileDriver:
                     print(f"Android Unicode and clipboard are unavailable: {error}", flush=True)
                 else:
                     self.ime = ime
-            if os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0" and os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"):
-                if os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0" and legacy and getattr(legacy, "adb", None):
+            if os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0" and (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")):
+                if legacy and getattr(legacy, "adb", None):
                     touch = AndroidTouch(self)
                     try:
                         touch.install()
@@ -505,23 +888,52 @@ class MobileDriver:
                         pass
                     else:
                         self.touch = touch
+            if os.environ.get("UI_TEST_ANDROID_A11Y_DAEMON", "1") != "0" and legacy and getattr(legacy, "adb", None):
+                if os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"):
+                    daemon = AndroidAccessibilityDaemon(self)
+                    try:
+                        daemon.start()
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+                        print(f"Android Accessibility daemon unavailable (falling back to uiautomator dump): {err}", flush=True)
+                        daemon.close()
+                    else:
+                        self.a11y_daemon = daemon
         else:
             requested = os.environ.get("UI_TEST_DEVICE", "")
             if checked_ios_device:
                 self.device = checked_ios_device
             elif self.legacy is None and requested:
-                from uuid import UUID
-                self.device = str(UUID(requested)).upper()
+                try:
+                    from uuid import UUID
+                    self.device = str(UUID(requested)).upper()
+                except ValueError:
+                    self.device = requested
+                    self.is_physical_ios = True
             else:
-                booted = json.loads(_run("xcrun", "simctl", "list", "devices", "booted", "-j", timeout=40))
-                available = [
-                    item["udid"] for runtime, devices in booted["devices"].items()
-                    if ".iOS-" in runtime for item in devices if item["state"] == "Booted"
-                ]
-                self.device = select_device(requested, available, "booted iOS simulator")
+                if os.environ.get("UI_TEST_IOS_PHYSICAL") == "1" and requested:
+                    self.device = requested
+                    self.is_physical_ios = True
+                else:
+                    booted = json.loads(_run("xcrun", "simctl", "list", "devices", "booted", "-j", timeout=40))
+                    available = [
+                        item["udid"] for runtime, devices in booted["devices"].items()
+                        if ".iOS-" in runtime for item in devices if item["state"] == "Booted"
+                    ]
+                    if requested and requested not in available:
+                        # Check whether requested matches a connected physical iOS device
+                        phys = [d for d in discover_ios_devices(include_simulators=False)
+                                if d["id"].lower() == requested.lower() or str(d.get("coredevice_id") or "").lower() == requested.lower()]
+                        if phys:
+                            self.device = phys[0]["id"]
+                            self.is_physical_ios = True
+                        else:
+                            self.device = select_device(requested, available, "booted iOS simulator")
+                    else:
+                        self.device = select_device(requested, available, "booted iOS simulator")
 
     def capabilities(self):
         commands = list(self.environment.capabilities())
+        commands.extend(("device.list", "device.readiness"))
         if self.target == "android":
             commands.extend((
                 "pointer.click", "pointer.double_tap", "pointer.long_press",
@@ -529,16 +941,17 @@ class MobileDriver:
                 "keyboard.press", "keyboard.visible", "keyboard.dismiss",
                 "tree.snapshot", "device.orientation", "device.rotate",
                 "device.info", "device.configure",
+                "device.connect", "device.pair", "device.reconnect",
                 "ui.windows", "ui.target", "ui.active_window", "ui.active_application",
                 "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
             ))
             if self.touch:
                 commands.extend(("pointer.pinch", "pointer.gesture"))
-        if self.ime or self.target == "ios":
+        if self.ime or (self.target == "ios" and not self.is_physical_ios):
             commands.extend(("clipboard.get", "clipboard.set"))
             if self.legacy is not None:
                 commands.extend(("text.insert", "text.replace", "text.clear"))
-        if self.target == "ios" and self.legacy is not None:
+        if self.target == "ios" and self.legacy is not None and not self.is_physical_ios:
             commands.extend(("pointer.pinch", "device.rotate"))
         if self.app_ids:
             commands.extend((
@@ -553,6 +966,19 @@ class MobileDriver:
         if self.url_schemes:
             commands.append("app.deeplink")
         return commands
+
+    def native_settle_status(self):
+        if self.a11y_daemon is not None:
+            try:
+                return self.a11y_daemon.status()
+            except (OSError, RuntimeError, ValueError):
+                return None
+        return None
+
+    def invalidate_a11y_cache(self):
+        self._windows_cache = (0.0, None)
+        if self.a11y_daemon is not None:
+            self.a11y_daemon.invalidate()
 
     def adb(self, *args, timeout=20):
         return _run(*self.legacy.adb, *args, timeout=timeout)
@@ -786,10 +1212,44 @@ class MobileDriver:
 
     def _snapshot(self, params=None):
         params = params or {}
-        windows = self._android_windows(use_cache=True) if self.target == "android" else None
         scope = params.get("scope") or self.target_scope.get("scope", "active")
         window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
         include_hidden = params.get("include_hidden", True)
+        max_depth = params.get("max_depth", 48)
+        force_refresh = bool(params.get("force_refresh", False))
+        wait_idle_ms = int(params.get("wait_idle_ms", 0))
+
+        # Fast path: persistent on-device Android Accessibility daemon (direct JSON over Unix/TCP socket)
+        if self.target == "android" and self.a11y_daemon is not None:
+            t_start = time.monotonic()
+            try:
+                raw = self.a11y_daemon.snapshot(
+                    force_refresh=force_refresh,
+                    include_hidden=include_hidden,
+                    wait_idle_ms=wait_idle_ms,
+                    max_depth=max_depth,
+                )
+                parsed = parse_daemon_tree(
+                    raw,
+                    window_filter=None if scope == "all" else window_filter,
+                    include_hidden=include_hidden,
+                )
+                total_ms = round((time.monotonic() - t_start) * 1000, 2)
+                perf = parsed.get("performance") or {}
+                perf["transport_ms"] = round(
+                    max(0.0, float(raw.get("_host_roundtrip_ms", total_ms)) - float(perf.get("daemon_total_ms", 0))),
+                    2,
+                )
+                perf["total_ms"] = total_ms
+                parsed["performance"] = perf
+                if parsed.get("nodes"):
+                    return parsed
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as err:
+                print(f"Android Accessibility daemon snapshot failed, falling back to uiautomator dump: {err}", flush=True)
+
+        # Fallback path: uiautomator dump XML
+        t_start = time.monotonic()
+        windows = self._android_windows(use_cache=True) if self.target == "android" else None
         last_error = None
         for attempt in range(2):
             path = f"/data/local/tmp/uitest-tree-{uuid.uuid4().hex}.xml"
@@ -798,12 +1258,23 @@ class MobileDriver:
                     f"uiautomator dump {quote(path)} >/dev/null 2>&1 && cat {quote(path)}; "
                     f"s=$?; rm -f {quote(path)}; exit $s"
                 )
+                t_ext0 = time.monotonic()
                 data = self.adb("exec-out", "sh", "-c", script, timeout=16)
-                return parse_android_tree(
+                t_ext1 = time.monotonic()
+                parsed = parse_android_tree(
                     data, windows=windows,
                     window_filter=None if scope == "all" else window_filter,
                     include_hidden=include_hidden,
                 )
+                t_done = time.monotonic()
+                parsed["performance"] = {
+                    "engine": "uiautomator_dump",
+                    "extract_ms": round((t_ext1 - t_ext0) * 1000, 2),
+                    "normalize_ms": round((t_done - t_ext1) * 1000, 2),
+                    "total_ms": round((t_done - t_start) * 1000, 2),
+                    "cache_hit": False,
+                }
+                return parsed
             except RuntimeError as error:
                 last_error = error
                 if attempt == 0:
@@ -858,19 +1329,39 @@ class MobileDriver:
         return self._orientation({"orientation": target_name, "wait_settled_ms": params.get("wait_settled_ms", 3000)})
 
     def _android_device_info(self):
-        def prop(name):
-            try:
-                return self.shell("getprop", name, timeout=4).decode("utf-8", errors="replace").strip()
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                return ""
+        props = {}
+        try:
+            keys = (
+                "ro.product.model", "ro.build.version.release", "ro.build.version.sdk",
+                "ro.product.cpu.abi", "ro.hardware", "ro.kernel.qemu", "ro.boot.qemu",
+                "ro.boot.qemu.avd_name", "persist.sys.avd_name",
+            )
+            script = "; ".join(f'echo "{k}=$(getprop {k})"' for k in keys)
+            raw = self.adb("shell", script, timeout=6).decode("utf-8", errors="replace")
+            for line in raw.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
 
-        model = prop("ro.product.model") or "Android Device"
-        os_ver = prop("ro.build.version.release")
-        api_raw = prop("ro.build.version.sdk")
+        model = props.get("ro.product.model") or "Android Device"
+        os_ver = props.get("ro.build.version.release", "")
+        api_raw = props.get("ro.build.version.sdk", "")
         api_level = int(api_raw) if api_raw.isdigit() else None
-        arch = prop("ro.product.cpu.abi")
+        arch = props.get("ro.product.cpu.abi", "")
         serial = self.legacy.adb[-1] if self.legacy and getattr(self.legacy, "adb", None) else ""
-        is_emu = serial.startswith("emulator-") or "sdk" in model.lower() or "emulator" in prop("ro.hardware").lower()
+        hw = props.get("ro.hardware", "").lower()
+        is_emu = (
+            serial.startswith("emulator-")
+            or props.get("ro.kernel.qemu") == "1"
+            or props.get("ro.boot.qemu") == "1"
+            or hw in _EMULATOR_HW
+            or "emulator" in hw
+        )
+        is_tcp = bool(re.match(r"^(?:\d{1,3}\.){3}\d{1,3}:\d+$", serial)) or "._adb-tls-" in serial
+        transport = "emulator" if is_emu else ("wireless" if is_tcp else "usb")
+        avd_name = props.get("ro.boot.qemu.avd_name") or props.get("persist.sys.avd_name") or ""
 
         phys_w = phys_h = vp_w = vp_h = 0
         resized = False
@@ -906,13 +1397,14 @@ class MobileDriver:
         width_class = "expanded" if dp_w >= 840 else ("medium" if dp_w >= 600 else "compact")
         height_class = "expanded" if dp_h >= 900 else ("medium" if dp_h >= 480 else "compact")
         layout_class = "tablet" if min(dp_w, dp_h) >= 600 else "phone"
-        return {
+        info = {
             "platform": "android",
             "model": model,
             "device_id": serial,
             "os_version": os_ver,
             "api_level": api_level,
             "form_factor_hardware": "emulator" if is_emu else "physical",
+            "transport": transport,
             "resized_emulator": bool(is_emu and resized),
             "arch": arch,
             "physical_display": {"width": phys_w, "height": phys_h},
@@ -924,9 +1416,16 @@ class MobileDriver:
             "window_size_class": {
                 "width": width_class, "height": height_class, "layout_class": layout_class,
             },
-            "driver": {"name": "android_adb", "version": "2.0"},
+            "driver": {
+                "name": "android_adb",
+                "version": "4.1",
+                "a11y_engine": "a11y_daemon" if self.a11y_daemon is not None else "uiautomator_dump",
+            },
             "capabilities": sorted(self.capabilities()),
         }
+        if avd_name:
+            info["avd_name"] = avd_name
+        return info
 
     def _android_configure(self, params):
         applied = {}
@@ -971,6 +1470,8 @@ class MobileDriver:
     def _install(self, identifier, artifact):
         if self.target == "android":
             self.adb("install", "-r", artifact, timeout=45)
+        elif self.is_physical_ios:
+            ios_physical_install(self.device, artifact)
         else:
             self.simctl("install", artifact, timeout=45)
         return {"id": identifier}
@@ -1116,6 +1617,25 @@ class MobileDriver:
 
     def _ios_app(self, command, identifier, params=None):
         params = params or {}
+        if self.is_physical_ios:
+            if command == "app.reset":
+                artifact = self._app_install_path(identifier)
+                ios_physical_uninstall(self.device, identifier)
+                return self._install(identifier, artifact)
+            if command in {"app.launch", "app.restart", "app.foreground", "app.resume"}:
+                if command == "app.restart":
+                    ios_physical_terminate(self.device, identifier)
+                ios_physical_launch(self.device, identifier)
+                return {"id": identifier, "transport": "devicectl"}
+            if command in {"app.terminate", "app.kill", "app.close"}:
+                return ios_physical_terminate(self.device, identifier)
+            if command == "app.uninstall":
+                ios_physical_uninstall(self.device, identifier)
+                return {"id": identifier}
+            if command == "app.status":
+                return {"id": identifier, "running": None, "state": "unknown_physical", "transport": "devicectl"}
+            raise CommandError("unsupported_capability",
+                               f"Command '{command}' requires XCTest/WDA runner on a physical iOS device.", 422)
         if command == "app.status":
             from process_metrics import simulator_metrics
             m = simulator_metrics(self.simctl, identifier)
@@ -1154,6 +1674,11 @@ class MobileDriver:
         if parsed.scheme.lower() not in self.url_schemes or not (parsed.netloc or parsed.path):
             raise ValueError("URL scheme is outside this session's allowlist")
         if self.target == "ios":
+            if self.is_physical_ios:
+                if "id" not in params:
+                    raise ValueError("Physical iOS deep links require the target app id via devicectl --payload-url")
+                ios_physical_launch(self.device, self._app_id(params), payload_url=url)
+                return {}
             if "id" in params:
                 raise ValueError("iOS deep links are dispatched by the Simulator to the registered app")
             self.simctl("openurl", url)
@@ -1168,6 +1693,37 @@ class MobileDriver:
     def execute(self, command, params):
         if command not in self.capabilities():
             raise NotImplementedError(f"{command} is unavailable on this mobile session")
+        if command == "device.list":
+            plat = params.get("platform")
+            plat_filter = None if plat in (None, "all") else plat
+            return {"devices": discover_all_devices(platform_filter=plat_filter, probe=params.get("probe", True))}
+        if command == "device.readiness":
+            dev_id = params.get("device_id") or (self.device if self.target == "ios" else (self.legacy.adb[-1] if self.legacy else ""))
+            if self.target == "ios":
+                if self.is_physical_ios or (dev_id and not re.fullmatch(r"[0-9A-Fa-f-]{36}", dev_id)):
+                    details = probe_ios_physical_device(dev_id)
+                    details["usbmuxd_available"] = check_usbmuxd_available()
+                    details["signing"] = ios_signing_readiness()
+                    return details
+                return {"platform": "ios", "device_id": dev_id, "form_factor_hardware": "simulator", "ready_for_build": True}
+            info = self._android_device_info()
+            return {
+                "platform": "android", "device_id": info["device_id"],
+                "form_factor_hardware": info["form_factor_hardware"],
+                "transport": info["transport"], "ready_for_build": True,
+                "a11y_engine": info["driver"]["a11y_engine"],
+            }
+        if command == "device.connect":
+            return android_wireless_connect(params["address"])
+        if command == "device.pair":
+            return android_wireless_pair(params["address"], params["code"])
+        if command == "device.reconnect":
+            return android_reconnect(params.get("device_id") or (self.legacy.adb[-1] if self.legacy else None))
+        if self.target == "android" and command not in (
+            "tree.snapshot", "device.info", "ui.windows", "ui.active_window", "ui.active_application",
+            "keyboard.visible", "clipboard.get", "app.status", "app.metrics",
+        ):
+            self.invalidate_a11y_cache()
         if command == "text.insert":
             return self._text(params)
         if command == "text.replace":
@@ -1261,16 +1817,20 @@ class MobileDriver:
         self.environment.close()
         if self.target == "android":
             try:
-                if self.touch:
-                    self.touch.close()
+                if self.a11y_daemon:
+                    self.a11y_daemon.close()
             finally:
                 try:
-                    if self.previous_rotation is not None:
-                        for name, value in zip(("accelerometer_rotation", "user_rotation"), self.previous_rotation):
-                            if value == "null":
-                                self.shell("settings", "delete", "system", name, timeout=3)
-                            else:
-                                self.shell("settings", "put", "system", name, value, timeout=3)
+                    if self.touch:
+                        self.touch.close()
                 finally:
-                    if self.ime:
-                        self.ime.close()
+                    try:
+                        if self.previous_rotation is not None:
+                            for name, value in zip(("accelerometer_rotation", "user_rotation"), self.previous_rotation):
+                                if value == "null":
+                                    self.shell("settings", "delete", "system", name, timeout=3)
+                                else:
+                                    self.shell("settings", "put", "system", name, value, timeout=3)
+                    finally:
+                        if self.ime:
+                            self.ime.close()

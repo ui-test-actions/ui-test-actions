@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from contract import BATCH_REQUEST, COMMANDS, OPERATION_REQUEST, CommandError, validate, validate_operation
+from device_isolation import DeviceLockStore, IsolationError, canonical_device_key
 from interaction_trace import InteractionTrace
 from recording import Recording
 from semantics import (
@@ -24,6 +25,8 @@ from semantics import (
     parse_numeric_value,
     unified_label,
 )
+from settling import settle_ui
+from snapshot_engine import SnapshotHistory, build_compact_snapshot, diff_snapshots, parse_ref
 
 
 LOG = logging.getLogger(__name__)
@@ -32,6 +35,19 @@ CACHE_SIZE = 64
 LEDGER_SIZE = 512
 REQUEST_ID_LIMIT = 65536
 TREE_LIMIT = 2500
+
+_POST_ACTION_KEYS = frozenset({"settle", "settle_quiet_ms", "settle_timeout_ms", "return_diff", "return_snapshot"})
+_READ_ONLY_COMMANDS = frozenset({
+    "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",
+    "windows.list", "element.find", "element.assert", "element.wait", "alert.present",
+    "screenshot.capture", "visual.sample", "visual.wait", "clipboard.get", "keyboard.visible",
+    "device.info", "device.list", "device.readiness", "device.reservations",
+    "device.reserve", "device.heartbeat", "device.release", "device.transfer",
+    "takeover.start", "takeover.release", "takeover.status",
+    "app.status", "app.metrics", "app.wait_ready", "app.environment.capabilities",
+    "performance.observations", "network.profile.get", "diagnostics.sources", "diagnostics.events",
+    "files.list", "files.read",
+})
 
 _ACCEPT_LABELS = ("Allow", "While using the app", "Only this time", "Allow While Using App",
                   "Allow Once", "OK", "Ok", "Confirm", "Continue", "Done", "Accept", "Yes")
@@ -69,7 +85,8 @@ def error_result(error):
 
 
 class Automation:
-    def __init__(self, session, driver, exchange=None, network=None, diagnostics=None):
+    def __init__(self, session, driver, exchange=None, network=None, diagnostics=None,
+                 *, isolation_store=None, isolation_lease=None):
         self.session = session
         self.driver = driver
         self.exchange = exchange
@@ -78,16 +95,39 @@ class Automation:
         self.recording = Recording(session)
         self.trace = InteractionTrace(session)
         self.timings = deque(maxlen=256)
+        self.snapshot_timings = deque(maxlen=256)
         self.replies = OrderedDict()
         self.ledger = OrderedDict()
         self.step_ledger = OrderedDict()
         self.request_hashes = {}
         self.baselines = OrderedDict()
         self.snapshot = None
+        self.history = SnapshotHistory(max_entries=8)
+        self.isolation_store = isolation_store
+        self.isolation_lease = isolation_lease
+        self.local_takeover = {"active": False, "hold_id": None, "reason": ""}
         self.latest_screenshot = None
         self.latest_screenshot_meta = None
         self.last_action_id = None
         self.active_action_id = None
+
+    def _get_isolation_store(self):
+        if self.isolation_store is None:
+            self.isolation_store = DeviceLockStore()
+        return self.isolation_store
+
+    def _default_device_key(self):
+        if self.isolation_lease and self.isolation_lease.get("device_key"):
+            return self.isolation_lease["device_key"]
+        dev_id = None
+        if self.driver is not None:
+            if hasattr(self.driver, "mobile") and getattr(self.driver.mobile, "device", None):
+                dev_id = self.driver.mobile.device
+            elif getattr(self.driver, "device", None):
+                dev_id = self.driver.device
+            elif getattr(self.driver, "legacy", None) and getattr(self.driver.legacy, "adb", None):
+                dev_id = self.driver.legacy.adb[-1]
+        return canonical_device_key(self.session.target, dev_id or self.session.id)
 
     def capabilities(self):
         provided = set(self.driver.capabilities()) if self.driver else set()
@@ -95,6 +135,8 @@ class Automation:
             "visual.sample", "visual.wait", "screenshot.capture",
             "recording.start", "recording.stop", "trace.start", "trace.stop",
             "performance.observations",
+            "device.reserve", "device.heartbeat", "device.release", "device.transfer", "device.reservations",
+            "takeover.start", "takeover.release", "takeover.status",
         ))
         if self.exchange:
             provided.update(("files.list", "files.stage", "files.read"))
@@ -104,6 +146,7 @@ class Automation:
             provided.update(("diagnostics.sources", "diagnostics.events"))
         if "tree.snapshot" in provided:
             provided.update((
+                "tree.diff", "ui.settle",
                 "element.find", "element.assert", "element.wait",
                 "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
             ))
@@ -242,7 +285,7 @@ class Automation:
                         raise CommandError("batch_timeout", "The batch time budget has elapsed.", 408,
                                            details={"completed": sum(1 for s in output if s["ok"]),
                                                     "total": len(commands)}, retryable=True)
-                    result = self.dispatch(name, params)
+                    result = self.dispatch_top_level(name, params, request_id=sid)
                     if name == "app.metrics":
                         result["sample_monotonic_ms"] = round(time.monotonic() * 1000, 3)
                     duration_ms = round((time.monotonic() - started) * 1000, 3)
@@ -372,6 +415,169 @@ class Automation:
                 self.replies.popitem(last=False)
         return status, reply
 
+    def dispatch_top_level(self, name, params, *, request_id=None):
+        """Top-level command entry enforcing device isolation, Human Takeover, and post-action settle/diff."""
+        is_mutating = name not in _READ_ONLY_COMMANDS
+        post_opts = {k: params[k] for k in _POST_ACTION_KEYS if k in params}
+        clean_params = {k: v for k, v in params.items() if k not in _POST_ACTION_KEYS} if post_opts else params
+
+        baseline_entry = None
+        if post_opts.get("return_diff") and self.history.latest() is not None:
+            baseline_entry = self.history.latest()
+
+        def _run_inner():
+            res = self.dispatch(name, clean_params)
+            if not post_opts or not isinstance(res, dict):
+                return res
+            out = dict(res)
+            settle_mode = post_opts.get("settle")
+            settled_snap = None
+            if settle_mode and settle_mode != "off" and "tree.snapshot" in self.capabilities():
+                st = self._settle_ui(
+                    mode=settle_mode,
+                    quiet_ms=post_opts.get("settle_quiet_ms"),
+                    timeout_ms=post_opts.get("settle_timeout_ms"),
+                )
+                settled_snap = st.pop("snapshot", None)
+                out["settle"] = st
+            if post_opts.get("return_diff") and "tree.snapshot" in self.capabilities():
+                out["diff"] = self._compute_diff(
+                    from_entry=baseline_entry,
+                    raw_snapshot=settled_snap,
+                )
+            ret_snap = post_opts.get("return_snapshot")
+            if ret_snap and ret_snap != "none" and "tree.snapshot" in self.capabilities():
+                if settled_snap is None:
+                    settled_snap = self.capture_tree(format=ret_snap)
+                    out["snapshot"] = settled_snap
+                elif ret_snap == "full":
+                    out["snapshot"] = settled_snap
+                else:
+                    compact = self._format_snapshot_output(settled_snap, fmt=ret_snap)
+                    out["snapshot"] = compact
+            return out
+
+        if is_mutating:
+            if self.local_takeover.get("active") and not self.isolation_lease:
+                raise CommandError(
+                    "human_takeover_active",
+                    "Mutations are paused while Human Takeover is active.",
+                    423,
+                    details={"hold_id": self.local_takeover.get("hold_id"),
+                             "reason": self.local_takeover.get("reason"), "dispatched": "no"},
+                )
+            if self.isolation_lease is not None:
+                store = self._get_isolation_store()
+                try:
+                    with store.guard_mutation(
+                        self.isolation_lease["device_key"],
+                        lease_id=self.isolation_lease["lease_id"],
+                        fence_token=self.isolation_lease["fence_token"],
+                        op_id=request_id or "",
+                    ):
+                        return _run_inner()
+                except IsolationError as err:
+                    raise CommandError(err.code, str(err), err.status, details=err.details) from None
+        return _run_inner()
+
+    def _native_status_fn(self):
+        if self.driver is None:
+            return None
+        if hasattr(self.driver, "native_settle_status"):
+            return self.driver.native_settle_status
+        if hasattr(self.driver, "mobile") and hasattr(self.driver.mobile, "native_settle_status"):
+            return self.driver.mobile.native_settle_status
+        return None
+
+    def _settle_ui(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None):
+        def _capture():
+            return self.capture_tree(force_refresh=True)
+
+        res = settle_ui(
+            _capture,
+            mode=mode,
+            quiet_ms=quiet_ms,
+            timeout_ms=timeout_ms,
+            target_selector=target_selector,
+            viewport=self.session.size if self.session.size != (0, 0) else None,
+            native_status_fn=self._native_status_fn(),
+            check_live_fn=self.check_live,
+            baseline_snapshot=self.snapshot,
+        )
+        return res
+
+    def _compute_diff(self, *, from_generation=None, from_snapshot_id=None, from_entry=None,
+                      raw_snapshot=None, fmt="compact", bounds_tolerance=2, full_recovery_ratio=0.65,
+                      force_refresh=False, window_id=None, scope=None, include_hidden=True):
+        prev_entry = from_entry or self.history.get(generation=from_generation, snapshot_id=from_snapshot_id)
+        if raw_snapshot is None:
+            raw_snapshot = self.capture_tree(
+                window_id=window_id, scope=scope, include_hidden=include_hidden,
+                force_refresh=force_refresh, _record_history=False,
+            )
+        next_gen = self.history.next_generation()
+        vp = self.session.size if self.session.size != (0, 0) else None
+        result = diff_snapshots(
+            prev_entry,
+            raw_snapshot,
+            curr_generation=next_gen,
+            curr_viewport=vp,
+            format_mode=fmt,
+            bounds_tolerance=bounds_tolerance,
+            full_recovery_ratio=full_recovery_ratio,
+            target=self.session.target,
+        )
+        compact_internal = result.pop("_compact_internal", None)
+        if result["mode"] == "full_recovery":
+            snap_obj = result["snapshot"]
+            self.history.record(raw_snapshot, snap_obj, viewport=vp)
+            result["snapshot"] = {k: v for k, v in snap_obj.items() if not k.startswith("_")}
+        elif compact_internal is not None:
+            self.history.record(raw_snapshot, compact_internal, viewport=vp)
+        raw_snapshot["generation"] = next_gen
+        self.snapshot = raw_snapshot
+        return result
+
+    def _format_snapshot_output(self, raw_snapshot, *, fmt="compact", **kwargs):
+        prev = self.history.latest()
+        vp = self.session.size if self.session.size != (0, 0) else None
+        gen = raw_snapshot.get("generation") or self.history.next_generation()
+        compact = build_compact_snapshot(
+            raw_snapshot,
+            mode=fmt,
+            generation=gen,
+            prior_ref_map=(prev.get("identity_to_ref") if prev else None),
+            next_ref_counter=(prev.get("next_ref_counter", 1) if prev else 1),
+            viewport=vp,
+            target=self.session.target,
+            **kwargs,
+        )
+        if raw_snapshot.get("performance"):
+            compact["performance"] = raw_snapshot["performance"]
+        return {k: v for k, v in compact.items() if not k.startswith("_")}
+
+    def _performance_summary(self):
+        snaps = list(self.snapshot_timings)
+        summary = {"count": len(snaps)}
+        if snaps:
+            totals = sorted(s["total_ms"] for s in snaps if isinstance(s.get("total_ms"), (int, float)))
+            if totals:
+                def _pct(vals, p):
+                    idx = min(len(vals) - 1, max(0, int(round((p / 100.0) * (len(vals) - 1)))))
+                    return round(vals[idx], 2)
+                summary["p50_ms"] = _pct(totals, 50)
+                summary["p95_ms"] = _pct(totals, 95)
+                summary["p99_ms"] = _pct(totals, 99)
+                summary["min_ms"] = round(totals[0], 2)
+                summary["max_ms"] = round(totals[-1], 2)
+            engines = {}
+            for s in snaps:
+                eng = s.get("engine") or "unknown"
+                engines[eng] = engines.get(eng, 0) + 1
+            summary["engines"] = engines
+        return {"startup": self.session.startup, "actions": list(self.timings),
+                "snapshots": {"summary": summary, "recent": snaps[-32:]}}
+
     def dispatch(self, name, params):
         if name == "tree.snapshot":
             return self.capture_tree(
@@ -379,7 +585,136 @@ class Automation:
                 window_id=params.get("window_id"),
                 scope=params.get("scope"),
                 include_hidden=params.get("include_hidden", True),
+                format=params.get("format", "full"),
+                interactive_only=params.get("interactive_only", False),
+                visible_only=params.get("visible_only", False),
+                max_depth=params.get("max_depth"),
+                scope_selector=params.get("scope_selector"),
+                properties=params.get("properties"),
+                max_text_len=params.get("max_text_len", 120),
+                ref_all=params.get("ref_all", False),
+                force_refresh=params.get("force_refresh", False),
+                wait_idle_ms=params.get("wait_idle_ms", 0),
             )
+        if name == "tree.diff":
+            return self._compute_diff(
+                from_generation=params.get("from_generation"),
+                from_snapshot_id=params.get("from_snapshot_id"),
+                fmt=params.get("format", "compact"),
+                bounds_tolerance=params.get("bounds_tolerance", 2),
+                full_recovery_ratio=params.get("full_recovery_ratio", 0.65),
+                force_refresh=params.get("force_refresh", False),
+                window_id=params.get("window_id"),
+                scope=params.get("scope"),
+                include_hidden=params.get("include_hidden", True),
+            )
+        if name == "ui.settle":
+            baseline = self.history.latest()
+            st = self._settle_ui(
+                mode=params.get("mode", "normal"),
+                quiet_ms=params.get("quiet_ms"),
+                timeout_ms=params.get("timeout_ms"),
+                target_selector=params.get("target_selector"),
+            )
+            snap = st.pop("snapshot", None)
+            rf = params.get("return_format", "none")
+            if rf == "full" and snap is not None:
+                st["snapshot"] = snap
+            elif rf in ("compact", "summary") and snap is not None:
+                st["snapshot"] = self._format_snapshot_output(snap, fmt=rf)
+            elif rf == "diff" and snap is not None:
+                st["diff"] = self._compute_diff(from_entry=baseline, raw_snapshot=snap)
+            return st
+        if name == "device.reserve":
+            store = self._get_isolation_store()
+            dk = params.get("device_key") or self._default_device_key()
+            try:
+                res = store.reserve(
+                    dk,
+                    agent_id=params.get("agent_id") or f"session-{self.session.id[:8]}",
+                    session_id=self.session.id,
+                    ttl_ms=params.get("ttl_ms", 60000),
+                    wait_ms=params.get("wait_ms", 0),
+                )
+            except IsolationError as err:
+                raise CommandError(err.code, str(err), err.status, details=err.details) from None
+            self.isolation_lease = {
+                "device_key": res["device_key"], "lease_id": res["lease_id"], "fence_token": res["fence_token"],
+            }
+            return res
+        if name == "device.heartbeat":
+            store = self._get_isolation_store()
+            dk = params.get("device_key") or self._default_device_key()
+            lid = params.get("lease_id") or (self.isolation_lease or {}).get("lease_id")
+            ft = params.get("fence_token") or (self.isolation_lease or {}).get("fence_token")
+            if not lid or not ft:
+                raise CommandError("invalid_arguments", "No active device lease to heartbeat.", 409)
+            try:
+                return store.heartbeat(dk, lease_id=lid, fence_token=ft)
+            except IsolationError as err:
+                raise CommandError(err.code, str(err), err.status, details=err.details) from None
+        if name == "device.release":
+            store = self._get_isolation_store()
+            dk = params.get("device_key") or self._default_device_key()
+            lid = params.get("lease_id") or (self.isolation_lease or {}).get("lease_id")
+            ft = params.get("fence_token") or (self.isolation_lease or {}).get("fence_token")
+            if not lid:
+                return {"device_key": dk, "released": False, "reason": "not_owned"}
+            try:
+                res = store.release(dk, lease_id=lid, fence_token=ft)
+            except IsolationError as err:
+                raise CommandError(err.code, str(err), err.status, details=err.details) from None
+            if self.isolation_lease and self.isolation_lease.get("lease_id") == lid:
+                self.isolation_lease = None
+            return res
+        if name == "device.transfer":
+            store = self._get_isolation_store()
+            dk = params.get("device_key") or self._default_device_key()
+            lid = params.get("from_lease_id") or (self.isolation_lease or {}).get("lease_id")
+            if not lid:
+                raise CommandError("invalid_arguments", "No active lease to transfer.", 409)
+            try:
+                res = store.transfer(
+                    dk, from_lease_id=lid, to_agent_id=params["to_agent_id"],
+                    to_session_id=params.get("to_session_id", ""), ttl_ms=params.get("ttl_ms", 60000),
+                )
+            except IsolationError as err:
+                raise CommandError(err.code, str(err), err.status, details=err.details) from None
+            if self.isolation_lease and self.isolation_lease.get("lease_id") == lid:
+                self.isolation_lease = None
+            return res
+        if name == "device.reservations":
+            return {"reservations": self._get_isolation_store().list_reservations()}
+        if name == "takeover.start":
+            store = self._get_isolation_store()
+            dk = self._default_device_key()
+            res = store.human_takeover_start(
+                dk,
+                reason=params.get("reason", "Human operator takeover"),
+                ttl_ms=params.get("ttl_ms", 60000),
+                drain_timeout_ms=params.get("drain_timeout_ms", 5000),
+            )
+            self.local_takeover = {"active": True, "hold_id": res["hold_id"], "reason": params.get("reason", "")}
+            return res
+        if name == "takeover.release":
+            store = self._get_isolation_store()
+            dk = self._default_device_key()
+            try:
+                res = store.human_takeover_release(dk, hold_id=params.get("hold_id"))
+            except IsolationError as err:
+                raise CommandError(err.code, str(err), err.status, details=err.details) from None
+            self.local_takeover = {"active": False, "hold_id": None, "reason": ""}
+            return res
+        if name == "takeover.status":
+            store = self._get_isolation_store()
+            dk = self._default_device_key()
+            st = store.inspect(dk)
+            return {
+                "device_key": dk,
+                "human_takeover": st.get("human_takeover"),
+                "lease": st.get("lease"),
+                "fence_token": st.get("fence_token"),
+            }
         if name == "element.click":
             return self.click_element(params)
         if name == "element.toggle":
@@ -417,20 +752,20 @@ class Automation:
         if name == "trace.stop":
             return self.trace.stop()
         if name == "performance.observations":
-            return {"startup": self.session.startup, "actions": list(self.timings)}
+            return self._performance_summary()
         if name.startswith("network.profile."):
             return self.network.execute(name, params)
         if name.startswith("diagnostics."):
             return self.diagnostics.execute(name, params)
         if name.startswith("files."):
             return self.exchange.execute(name, params)
-        if name in ("text.insert", "text.replace", "text.clear") and ("selector" in params or "id" in params):
+        if name in ("text.insert", "text.replace", "text.clear") and ("selector" in params or "id" in params or "ref" in params):
             return self._scoped_text(name, params)
         if name.startswith("pointer."):
             self.check_coordinates(params)
-        if name not in ("clipboard.get", "windows.list", "ui.windows", "ui.active_window",
-                        "ui.active_application", "device.info", "keyboard.visible", "app.status", "app.metrics"):
+        if name not in _READ_ONLY_COMMANDS:
             self.snapshot = None
+            self.history.expire_refs()
         result = self.driver.execute(name, params)
         if name in ("device.rotate", "device.orientation", "device.configure"):
             self._sync_screen_size(result)
@@ -460,7 +795,10 @@ class Automation:
                     raise CommandError("invalid_arguments", "Gesture point must lie within the latest screen size.",
                                        details={"field": f"params.points[{idx}]", "screen": [width, height]})
 
-    def capture_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True):
+    def capture_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True,
+                     format="full", interactive_only=False, visible_only=False, max_depth=None,
+                     scope_selector=None, properties=None, max_text_len=120, ref_all=False,
+                     force_refresh=False, wait_idle_ms=0, _record_history=True):
         driver_params = {}
         if window_id is not None:
             driver_params["window_id"] = window_id
@@ -468,12 +806,32 @@ class Automation:
             driver_params["scope"] = scope
         if include_hidden is not True:
             driver_params["include_hidden"] = include_hidden
+        if max_depth is not None:
+            driver_params["max_depth"] = max_depth
+        if force_refresh:
+            driver_params["force_refresh"] = True
+        if wait_idle_ms:
+            driver_params["wait_idle_ms"] = wait_idle_ms
+        t0 = time.monotonic()
         data = self.driver.execute("tree.snapshot", driver_params)
+        total_ms = round((time.monotonic() - t0) * 1000, 2)
         if isinstance(data, list):
             data = {"nodes": data}
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
             raise RuntimeError("Invalid observation")
         nodes = data["nodes"][:limit]
+        perf = dict(data.get("performance") or {})
+        perf.setdefault("total_ms", total_ms)
+        self.snapshot_timings.append({
+            "total_ms": perf["total_ms"],
+            "extract_ms": perf.get("extract_ms"),
+            "serialize_ms": perf.get("serialize_ms"),
+            "normalize_ms": perf.get("normalize_ms"),
+            "transport_ms": perf.get("transport_ms"),
+            "cache_hit": perf.get("cache_hit", False),
+            "engine": perf.get("engine", self.session.target),
+            "nodes": len(nodes),
+        })
         snapshot = {
             "snapshot_id": secrets.token_hex(12),
             "nodes": nodes,
@@ -483,7 +841,47 @@ class Automation:
             snapshot["windows"] = data["windows"]
         if "focused_element_id" in data:
             snapshot["focused_element_id"] = data["focused_element_id"]
+        if perf:
+            snapshot["performance"] = perf
         self.snapshot = snapshot
+
+        if not _record_history and format == "full":
+            return snapshot
+
+        prev = self.history.latest()
+        vp = self.session.size if self.session.size != (0, 0) else None
+        gen = self.history.next_generation()
+        snapshot["generation"] = gen
+        # Carry forward stable @eN refs when viewport and foreground app match previous snapshot
+        prior_map = None
+        next_counter = 1
+        if prev is not None and prev.get("viewport") == vp:
+            prior_map = prev.get("identity_to_ref")
+            next_counter = prev.get("next_ref_counter", 1)
+        compact = build_compact_snapshot(
+            snapshot,
+            mode="compact" if format == "full" else format,
+            interactive_only=interactive_only,
+            visible_only=visible_only or (format != "full"),
+            max_depth=max_depth,
+            scope_selector=scope_selector,
+            window_id=window_id,
+            properties_allowlist=properties,
+            max_text_len=max_text_len,
+            ref_all=ref_all,
+            generation=gen,
+            prior_ref_map=prior_map,
+            next_ref_counter=next_counter,
+            viewport=vp,
+            target=self.session.target,
+        )
+        if _record_history:
+            self.history.record(snapshot, compact, viewport=vp)
+        if format in ("compact", "summary"):
+            out = {k: v for k, v in compact.items() if not k.startswith("_")}
+            if perf:
+                out["performance"] = perf
+            return out
         return snapshot
 
     @staticmethod
@@ -497,7 +895,53 @@ class Automation:
         return matched, by_id, children_by_id
 
     def _resolve_target_node(self, params, *, require_actionable=True):
-        if "id" in params and "snapshot_id" in params:
+        if "ref" in params:
+            try:
+                prev_node, entry = self.history.resolve_ref(params["ref"])
+            except ValueError as err:
+                raise CommandError("invalid_arguments", str(err), 400,
+                                   details={"ref": params["ref"]}) from None
+            except KeyError as err:
+                raise CommandError("stale_snapshot", "The referenced snapshot generation has expired; refresh snapshot.", 409,
+                                   details={"ref": params["ref"], "reason": str(err)}) from None
+            except LookupError:
+                raise CommandError("element_not_found", f"Element reference '{params['ref']}' was not found.", 404,
+                                   details={"ref": params["ref"]}) from None
+            _, pinned_gen = parse_ref(params["ref"])
+            if pinned_gen is None and self.history.expired_ref_frame:
+                raise CommandError("stale_snapshot", "Element refs expired after a UI mutation; capture a fresh snapshot or diff.", 409,
+                                   details={"ref": params["ref"], "reason": "ref_frame_expired"})
+            current = self.capture_tree()
+            # Reconcile target in live tree by id first, then by exact role+label+accessibility_id+nearby bounds
+            live = [n for n in current["nodes"] if n.get("id") == prev_node.get("id")]
+            stable_fields = ("role", "name", "text", "resource_id")
+            node = None
+            if len(live) == 1 and all(live[0].get(k) == prev_node.get(k) for k in stable_fields):
+                node = live[0]
+            else:
+                pb = prev_node.get("bounds") or {}
+                candidates = [
+                    n for n in current["nodes"]
+                    if n.get("role") == prev_node.get("role")
+                    and n.get("label") == prev_node.get("label")
+                    and (n.get("accessibility_id") or "") == (prev_node.get("accessibility_id") or "")
+                ]
+                if len(candidates) == 1:
+                    node = candidates[0]
+                elif candidates and pb:
+                    # Pick candidate whose bounds stayed within 12px
+                    near = [
+                        c for c in candidates
+                        if c.get("bounds")
+                        and abs(c["bounds"]["x"] - pb.get("x", 0)) <= 12
+                        and abs(c["bounds"]["y"] - pb.get("y", 0)) <= 12
+                    ]
+                    if len(near) == 1:
+                        node = near[0]
+            if node is None:
+                raise CommandError("stale_snapshot", "The referenced element changed or disappeared after inspection.", 409,
+                                   details={"ref": params["ref"], "snapshot_id": current["snapshot_id"]})
+        elif "id" in params and "snapshot_id" in params:
             snapshot = self.snapshot
             if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
                 raise CommandError("stale_snapshot", "Refresh the element snapshot before targeting it.", 409,
@@ -643,13 +1087,27 @@ class Automation:
         return False, last_mismatches
 
     def find_element(self, name, params):
-        has_ref = "id" in params and "snapshot_id" in params
+        has_pair = "id" in params and "snapshot_id" in params
+        has_short_ref = "ref" in params
         selector = params.get("selector")
         state = params.get("state", "present")
         expected = params.get("expected")
 
         def observe():
-            if has_ref:
+            if has_short_ref:
+                try:
+                    prev_node, _ = self.history.resolve_ref(params["ref"])
+                except (KeyError, ValueError) as err:
+                    raise CommandError("stale_snapshot", "Refresh the snapshot before asserting on this ref.", 409,
+                                       details={"ref": params["ref"], "reason": str(err)}) from None
+                except LookupError:
+                    prev_node = None
+                fresh = self.capture_tree()
+                by_id, children_by_id = build_index(fresh["nodes"])
+                node = by_id.get(prev_node["id"]) if prev_node else None
+                matches = [node] if node else []
+                snapshot_out = fresh
+            elif has_pair:
                 snapshot = self.snapshot
                 if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
                     raise CommandError("stale_snapshot", "Refresh the element snapshot before asserting on it.", 409,
@@ -877,7 +1335,7 @@ class Automation:
             if refreshed and refreshed.get("properties", {}).get("focused") is False:
                 raise CommandError("element_not_actionable", "Target element did not accept focus.", 422,
                                    details={"element_id": node["id"], "reason": "not_focused"})
-        clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "index", "verify_focus")}
+        clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "ref", "index", "verify_focus")}
         res = self.driver.execute(name, clean)
         if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():
             try:
@@ -889,7 +1347,7 @@ class Automation:
     def perform_element_action(self, params):
         action = params["action"]
         args = params.get("args", {})
-        target = {k: params[k] for k in ("id", "snapshot_id", "selector", "index") if k in params}
+        target = {k: params[k] for k in ("id", "snapshot_id", "ref", "selector", "index") if k in params}
         if action == "click":
             return self.click_element(target)
         if action == "long_click":
@@ -1102,9 +1560,13 @@ class Automation:
         node, _ = self._resolve_target_node(params, require_actionable=True)
         sx, sy, _ = self._clipped_center(node)
         width, height = self.session.size
-        if "target_selector" in params or "target_id" in params:
-            t_params = ({"selector": params["target_selector"]} if "target_selector" in params
-                        else {"id": params["target_id"], "snapshot_id": self.snapshot["snapshot_id"]})
+        if "target_selector" in params or "target_id" in params or "target_ref" in params:
+            if "target_ref" in params:
+                t_params = {"ref": params["target_ref"]}
+            elif "target_selector" in params:
+                t_params = {"selector": params["target_selector"]}
+            else:
+                t_params = {"id": params["target_id"], "snapshot_id": self.snapshot["snapshot_id"]}
             target_node, _ = self._resolve_target_node(t_params, require_actionable=True)
             ex, ey, _ = self._clipped_center(target_node)
         elif "end_x" in params:

@@ -4,6 +4,7 @@ from collections import deque
 from io import BytesIO
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import platform
 import re
@@ -274,12 +275,13 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
 
 
 class AxeSimulator:
-    def __init__(self, binary, mobile):
+    def __init__(self, binary, mobile, *, xctest=None):
         path = Path(binary)
         if not path.is_absolute() or not path.is_file():
             raise ValueError("ios-axe-path must name a runner-local AXe executable by absolute path.")
         self.binary = str(path)
         self.mobile = mobile
+        self.xctest = xctest
         self.viewport = None
         self.capture_size = None
         self.target_scope = {"scope": "active"}
@@ -287,6 +289,9 @@ class AxeSimulator:
         self._serve_failed = False
         self._pid_cache = (0.0, {})
         self._device_meta_cache = None
+        self._last_engine = "axe_oneshot"
+        self._active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
+        self._use_serve = os.environ.get("UI_TEST_AXE_SERVE", "1") != "0"
 
     def capabilities(self):
         return set(self.mobile.capabilities()) | {
@@ -331,18 +336,43 @@ class AxeSimulator:
             if not reply:
                 self._serve_proc = None
                 return None
+            # AXe serve returns `axe.output.command-result` JSON envelopes:
+            # {"schema": "...", "didError": false, "data": {"result": ...}}
+            try:
+                envelope = json.loads(reply)
+            except ValueError:
+                return reply.encode("utf-8")
+            if isinstance(envelope, dict) and ("didError" in envelope or "schema" in envelope):
+                if envelope.get("didError"):
+                    return None
+                data = envelope.get("data")
+                if isinstance(data, dict) and "result" in data:
+                    result = data["result"]
+                    if isinstance(result, str):
+                        return result.encode("utf-8")
+                    return json.dumps(result).encode("utf-8")
+                return b"{}"
             return reply.encode("utf-8")
         except (OSError, BrokenPipeError):
             self._serve_proc = None
             return None
 
-    def axe(self, *args, timeout=20, stdin=None):
+    def _axe_oneshot(self, *args, timeout=20, stdin=None):
+        self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
 
-    def _pid_map(self):
+    def axe(self, *args, timeout=20, stdin=None):
+        if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
+            served = self._axe_serve(*args)
+            if served is not None:
+                self._last_engine = "axe_serve"
+                return served
+        return self._axe_oneshot(*args, timeout=timeout, stdin=stdin)
+
+    def _pid_map(self, *, force=False):
         now = time.monotonic()
         cached_at, mapping = self._pid_cache
-        if now - cached_at < 3.0 and mapping:
+        if not force and now - cached_at < 15.0 and mapping:
             return mapping
         result = {}
         try:
@@ -353,11 +383,56 @@ class AxeSimulator:
                     pid = int(parts[0])
                     label = parts[2]
                     m = re.match(r"UIKitApplication:([^[]+)", label)
-                    result[pid] = m[1] if m else label
+                    if m:
+                        result[pid] = m[1]
+                    else:
+                        m2 = re.match(r"application\.([A-Za-z0-9_.-]+?)\.\d+\.\d+$", label)
+                        result[pid] = m2[1] if m2 else re.sub(r"\[.*$", "", label)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass
         self._pid_cache = (now, result)
         return result
+
+    def _remote_candidate_bundles(self):
+        """Return currently running iOS UI view-service / system-sheet bundle IDs from launchctl."""
+        mapping = self._pid_map(force=True)
+        ui_keywords = (
+            "documentsapp", "documentmanager", "fileproviderui", "docbrowser",
+            "documentbrowser", "uiviewservice", "viewservice", "picker",
+            "mobileslideshow", "safariviewservice", "passbookuiservice", "quicklookui",
+        )
+        found = []
+        seen = set()
+        for label in mapping.values():
+            clean = re.sub(r"\[.*$", "", str(label or "")).strip()
+            low = clean.lower()
+            if not low or "." not in low:
+                continue
+            last_seg = low.rsplit(".", 1)[-1]
+            # Skip headless system daemons (*d) that never own a UI hierarchy
+            if last_seg.endswith("d") and "viewservice" not in low and "ui" not in last_seg:
+                continue
+            if any(k in low for k in ui_keywords):
+                if clean not in seen:
+                    seen.add(clean)
+                    found.append(clean)
+        return found
+
+    def _parse_roots(self, source):
+        if len(source) > 4_000_000:
+            raise RuntimeError("The AXe observation exceeded the size limit.")
+        decoded = json.loads(source)
+        if isinstance(decoded, dict):
+            # Unwrap envelope variants (e.g. {"elements": [...]} / {"roots": [...]} / {"hierarchy": [...]})
+            for key in ("elements", "roots", "hierarchy", "nodes", "result"):
+                val = decoded.get(key)
+                if isinstance(val, list) and val and isinstance(val[0], dict):
+                    return val
+            if "frame" in decoded or "children" in decoded:
+                return [decoded]
+        if isinstance(decoded, list) and decoded and isinstance(decoded[0], dict):
+            return decoded
+        return None
 
     def observe(self):
         try:
@@ -365,14 +440,21 @@ class AxeSimulator:
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
                                retryable=True, retry_after_ms=500) from None
-        if len(source) > 4_000_000:
-            raise RuntimeError("The AXe observation exceeded the size limit.")
+        roots = None
         try:
-            roots = json.loads(source)
+            roots = self._parse_roots(source)
         except ValueError:
-            raise CommandError("driver_not_ready", "AXe returned an incomplete accessibility observation.", 503,
-                               retryable=True, retry_after_ms=300) from None
-        if not isinstance(roots, list) or not roots or not isinstance(roots[0], dict):
+            roots = None
+        # If axe serve returned an unrecognized schema/empty payload, fall back cleanly to one-shot describe-ui!
+        if roots is None and self._last_engine == "axe_serve":
+            self._use_serve = False
+            try:
+                source = self._axe_oneshot("describe-ui")
+                roots = self._parse_roots(source)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
+                                   retryable=True, retry_after_ms=500) from None
+        if roots is None:
             raise CommandError("app_not_ready", "AXe did not return an active application hierarchy.", 503,
                                retryable=True, retry_after_ms=300)
         return roots
@@ -756,11 +838,53 @@ class AxeSimulator:
             scope = params.get("scope") or self.target_scope.get("scope", "active")
             window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
             include_hidden = params.get("include_hidden", True)
-            return source_tree(
-                self.observe(), self.viewport, limit=params.get("limit", 2500),
+            limit = params.get("limit", 2500)
+            t0 = time.monotonic()
+            roots = self.observe()
+            t1 = time.monotonic()
+            tree = source_tree(
+                roots, self.viewport, limit=limit,
                 pid_map=self._pid_map(), include_hidden=include_hidden,
                 window_filter=None if scope == "all" else window_filter,
             )
+            t2 = time.monotonic()
+            tree["performance"] = {
+                "engine": self._last_engine,
+                "extract_ms": round((t1 - t0) * 1000, 2),
+                "normalize_ms": round((t2 - t1) * 1000, 2),
+                "total_ms": round((t2 - t0) * 1000, 2),
+                "cache_hit": False,
+            }
+            # Escalate to XCTest cross-process runner when a remote XPC sheet (e.g. UIDocumentPickerViewController)
+            # is detected or scope == "all" so file picker rows inside com.apple.DocumentsApp are observable!
+            if self.xctest is not None:
+                from ios_xctest import looks_like_remote_ios_sheet
+                if scope == "all" or looks_like_remote_ios_sheet(tree):
+                    try:
+                        # Determine foreground bundle id if available
+                        fg_bundle = self._active_bundle_id
+                        for w in reversed(tree.get("windows") or ()):
+                            if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
+                                fg_bundle = w["owner_app"]
+                                break
+                        extra_bundles = self._remote_candidate_bundles()
+                        xc_tree = self.xctest.snapshot(
+                            self.viewport,
+                            bundle_id=fg_bundle,
+                            limit=limit,
+                            include_hidden=include_hidden,
+                            include_remote=True,
+                            max_depth=params.get("max_depth", 48),
+                            extra_bundles=extra_bundles,
+                        )
+                        if xc_tree.get("nodes"):
+                            xc_tree["performance"]["escalated_from"] = self._last_engine
+                            xc_tree["performance"]["extra_bundles"] = extra_bundles
+                            return xc_tree
+                    except (OSError, RuntimeError, ValueError) as xc_err:
+                        tree["performance"]["xctest_error"] = str(xc_err)
+                        print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
+            return tree
         if command == "ui.windows":
             tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
             return {"windows": tree["windows"]}
@@ -887,8 +1011,11 @@ class AxeSimulator:
             identifier = self.mobile._app_id(params)
             before = self._app_status(identifier)
             self.axe("button", "home")
-            time.sleep(0.35)
+            deadline = time.monotonic() + 2.0
             after = self._app_status(identifier)
+            while after["foreground"] and time.monotonic() < deadline:
+                time.sleep(0.25)
+                after = self._app_status(identifier)
             return {"id": identifier, "pid": after.get("pid") or before.get("pid"),
                     "state": after["state"], "backgrounded": not after["foreground"]}
         elif command in ("app.foreground", "app.resume"):
@@ -934,7 +1061,9 @@ class AxeSimulator:
                 stable_ms=params.get("stable_ms", 250),
             )
         elif command in ("app.launch", "app.restart"):
+            self._pid_cache = (0.0, {})
             identifier = self.mobile._app_id(params)
+            self._active_bundle_id = identifier
             res = self.mobile.execute(command, params)
             if params.get("wait_ready", True):
                 ready = self.wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))

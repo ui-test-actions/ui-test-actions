@@ -43,6 +43,9 @@ inputs:
   android-ime:
     description: Enable the temporary Unicode input method on an Android emulator
     default: '1'
+  android-a11y-daemon:
+    description: Enable the persistent on-device Android Accessibility daemon for sub-second UI queries
+    default: '1'
   webdriver-url:
     description: Optional runner-local Appium URL for native mobile accessibility and multitouch
     default: ''
@@ -51,6 +54,18 @@ inputs:
     default: '{}'
   ios-axe-path:
     description: Optional absolute path to a workflow-installed AXe executable for iOS Simulator
+    default: ''
+  ios-xctest-url:
+    description: Optional runner-local XCTest HTTP runner URL for cross-process iOS sheets/pickers and physical devices
+    default: ''
+  ios-xctest-run:
+    description: Optional path to a prebuilt UitaRunnerUITests .xctestrun file to start inside the session lifecycle
+    default: ''
+  device-isolation:
+    description: Enable decentralized per-device file-lock isolation (recommended for shared/self-hosted runners)
+    default: '0'
+  agent-id:
+    description: Optional agent identifier for decentralized device isolation leases
     default: ''
   file-exchange:
     description: Enable the private, bounded file exchange on a desktop runner
@@ -107,9 +122,14 @@ runs:
         UI_TEST_APP_ENVIRONMENT: ${{ inputs.app-environment }}
         UI_TEST_DEEPLINK_SCHEMES: ${{ inputs.deeplink-schemes }}
         UI_TEST_ANDROID_IME: ${{ inputs.android-ime }}
+        UI_TEST_ANDROID_A11Y_DAEMON: ${{ inputs.android-a11y-daemon }}
         UI_TEST_WEBDRIVER_URL: ${{ inputs.webdriver-url }}
         UI_TEST_WEBDRIVER_CAPS: ${{ inputs.webdriver-capabilities }}
         UI_TEST_IOS_AXE: ${{ inputs.ios-axe-path }}
+        UI_TEST_IOS_XCTEST_URL: ${{ inputs.ios-xctest-url }}
+        UI_TEST_IOS_XCTEST_RUN: ${{ inputs.ios-xctest-run }}
+        UI_TEST_DEVICE_ISOLATION: ${{ inputs.device-isolation }}
+        UI_TEST_AGENT_ID: ${{ inputs.agent-id }}
         UI_TEST_FILE_EXCHANGE: ${{ inputs.file-exchange }}
         UI_TEST_NETWORK_CONTROL: ${{ inputs.network-control-socket }}
         UI_TEST_DIAGNOSTIC_LOGS: ${{ inputs.diagnostic-logs }}

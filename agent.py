@@ -157,6 +157,18 @@ class Client:
     def close_session(self):
         return json.loads(self.fetch("/v1/session/close", {}))
 
+    def takeover_start(self, reason="Human operator takeover", ttl_ms=60000, drain_timeout_ms=5000):
+        return json.loads(self.fetch("/v1/takeover/start", {
+            "reason": reason, "ttl_ms": int(ttl_ms), "drain_timeout_ms": int(drain_timeout_ms),
+        }))
+
+    def takeover_release(self, hold_id=None):
+        body = {"hold_id": hold_id} if hold_id else {}
+        return json.loads(self.fetch("/v1/takeover/release", body))
+
+    def takeover_status(self):
+        return json.loads(self.fetch("/v1/takeover/status"))
+
     def action_status(self, request_id):
         return json.loads(self.fetch(f"/v2/action/{request_id}"))
 
@@ -257,6 +269,28 @@ def main():
     batch = commands.add_parser("batch")
     batch.add_argument("steps_file", type=Path)
     batch.add_argument("--request-id")
+    snap_cmd = commands.add_parser("snapshot")
+    snap_cmd.add_argument("--format", choices=("full", "compact", "summary"), default="compact")
+    snap_cmd.add_argument("--interactive-only", action="store_true")
+    snap_cmd.add_argument("--visible-only", action="store_true")
+    snap_cmd.add_argument("--max-depth", type=int)
+    snap_cmd.add_argument("--limit", type=int, default=200)
+    snap_cmd.add_argument("--force-refresh", action="store_true")
+    diff_cmd = commands.add_parser("diff")
+    diff_cmd.add_argument("--from-generation", type=int)
+    diff_cmd.add_argument("--from-snapshot-id")
+    diff_cmd.add_argument("--format", choices=("full", "compact", "summary"), default="compact")
+    settle_cmd = commands.add_parser("settle")
+    settle_cmd.add_argument("--mode", choices=("off", "fast", "normal", "strict", "target"), default="normal")
+    settle_cmd.add_argument("--quiet-ms", type=int)
+    settle_cmd.add_argument("--timeout-ms", type=int)
+    settle_cmd.add_argument("--return-format", choices=("none", "compact", "summary", "diff", "full"), default="none")
+    devs_cmd = commands.add_parser("devices")
+    devs_cmd.add_argument("--platform", choices=("all", "android", "ios"), default="all")
+    tk_cmd = commands.add_parser("takeover")
+    tk_cmd.add_argument("state", choices=("start", "release", "status"))
+    tk_cmd.add_argument("--reason", default="CLI Human Takeover")
+    tk_cmd.add_argument("--hold-id")
     args = parser.parse_args()
     try:
         connection = json.loads(args.connection.read_text(encoding="utf-8"))
@@ -270,6 +304,40 @@ def main():
             data = client.action_status(args.request_id)
         elif args.operation == "extend":
             data = client.extend(args.minutes)
+        elif args.operation == "snapshot":
+            p = {"format": args.format, "limit": args.limit}
+            if args.interactive_only:
+                p["interactive_only"] = True
+            if args.visible_only:
+                p["visible_only"] = True
+            if args.max_depth is not None:
+                p["max_depth"] = args.max_depth
+            if args.force_refresh:
+                p["force_refresh"] = True
+            data = client.command("tree.snapshot", p)
+        elif args.operation == "diff":
+            p = {"format": args.format}
+            if args.from_generation is not None:
+                p["from_generation"] = args.from_generation
+            if args.from_snapshot_id is not None:
+                p["from_snapshot_id"] = args.from_snapshot_id
+            data = client.command("tree.diff", p)
+        elif args.operation == "settle":
+            p = {"mode": args.mode, "return_format": args.return_format}
+            if args.quiet_ms is not None:
+                p["quiet_ms"] = args.quiet_ms
+            if args.timeout_ms is not None:
+                p["timeout_ms"] = args.timeout_ms
+            data = client.command("ui.settle", p)
+        elif args.operation == "devices":
+            data = client.command("device.list", {"platform": args.platform})
+        elif args.operation == "takeover":
+            if args.state == "start":
+                data = client.takeover_start(reason=args.reason)
+            elif args.state == "release":
+                data = client.takeover_release(hold_id=args.hold_id)
+            else:
+                data = client.takeover_status()
         elif args.operation in ("screenshot", "recording"):
             path = "/v1/screenshot" if args.operation == "screenshot" else "/v2/recording"
             image = client.fetch(path)

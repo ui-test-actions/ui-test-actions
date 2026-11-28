@@ -1,0 +1,527 @@
+import Foundation
+import Network
+import UIKit
+import XCTest
+
+/// Clean-room persistent XCTest HTTP runner for ui-test-actions.
+///
+/// Serves loopback HTTP/1.1 requests over Network.framework (`NWListener`) so that
+/// ui-test-actions can:
+/// 1. Traverse cross-process `AXRemoteElement` hierarchies (e.g. `UIDocumentPickerViewController`,
+///    `PHPickerViewController`, `com.apple.DocumentsApp`, `com.apple.DocumentManagerUICore`)
+///    via `XCUIApplication.snapshot()` WITHOUT calling `.activate()` on system hosts.
+/// 2. Drive physical iOS devices (iOS 17+) and Simulators via native `XCUICoordinate` & `XCUIScreen`.
+final class UitaXCTestRunner: XCTestCase {
+    private var shouldStop = false
+    private let startTime = Date()
+    private var listener: NWListener?
+    private let serverQueue = DispatchQueue(label: "dev.uitest.xctest.server")
+    private var authToken: String = ""
+    private var defaultBundleId: String = ""
+
+    private static let remoteSystemBundles: [String] = [
+        "com.apple.DocumentManagerUICore.Service",
+        "com.apple.DocumentManagerUICore.DocBrowser",
+        "com.apple.DocumentManager.Service",
+        "com.apple.DocumentsApp",
+        "com.apple.DocumentManagerUICore",
+        "com.apple.UIKit.DocumentBrowser",
+        "com.apple.FileProviderUI",
+        "com.apple.QuickLookUIService",
+        "com.apple.mobileslideshow",
+        "com.apple.SafariViewService",
+        "com.apple.PassbookUIService",
+        "com.apple.springboard",
+    ]
+
+    override func setUpWithError() throws {
+        continueAfterFailure = true
+    }
+
+    override func record(_ issue: XCTIssue) {
+        // Suppress transient accessibility snapshot issues so the persistent runner stays alive.
+        NSLog("UITA_XCTEST_ISSUE: %@", issue.compactDescription)
+    }
+
+    func testServeForever() throws {
+        let env = ProcessInfo.processInfo.environment
+        let portNum = UInt16(env["UITA_XCTEST_PORT"] ?? "8199") ?? 8199
+        self.authToken = env["UITA_XCTEST_TOKEN"] ?? ""
+        self.defaultBundleId = env["UITA_TARGET_BUNDLE_ID"] ?? ""
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
+            XCTFail("Invalid port \(portNum)")
+            return
+        }
+        let listener = try NWListener(using: params, on: nwPort)
+        self.listener = listener
+
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                NSLog("UITA_XCTEST_READY port=%u", portNum)
+                print("UITA_XCTEST_READY port=\(portNum)")
+                fflush(stdout)
+            case .failed(let err):
+                NSLog("UITA_XCTEST_FAILED: %@", String(describing: err))
+                self.shouldStop = true
+            default:
+                break
+            }
+        }
+
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
+        }
+        listener.start(queue: serverQueue)
+
+        while !shouldStop {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        }
+        listener.cancel()
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: serverQueue)
+        readRequest(conn: conn, buffer: Data())
+    }
+
+    private func readRequest(conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] chunk, _, isComplete, error in
+            guard let self = self else {
+                conn.cancel()
+                return
+            }
+            var data = buffer
+            if let chunk = chunk {
+                data.append(chunk)
+            }
+            if let headerRange = data.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = data.subdata(in: 0..<headerRange.lowerBound)
+                let bodyStart = headerRange.upperBound
+                let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+                let lines = headerStr.components(separatedBy: "\r\n")
+                var contentLength = 0
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let idx = line.firstIndex(of: ":") {
+                        let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                        if k == "content-length", let n = Int(v) {
+                            contentLength = n
+                        }
+                    }
+                }
+                if data.count - bodyStart >= contentLength {
+                    let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
+                    let reqLine = lines.first ?? "GET / HTTP/1.1"
+                    let parts = reqLine.split(separator: " ")
+                    let method = parts.count > 0 ? String(parts[0]) : "GET"
+                    let target = parts.count > 1 ? String(parts[1]) : "/"
+                    self.dispatchHTTP(conn: conn, method: method, target: target, headers: headers, body: body)
+                    return
+                }
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+                return
+            }
+            self.readRequest(conn: conn, buffer: data)
+        }
+    }
+
+    private func verifyToken(_ headers: [String: String]) -> Bool {
+        if authToken.isEmpty { return true }
+        guard let provided = headers["x-uita-token"], provided.count == authToken.count else {
+            return false
+        }
+        var diff: UInt8 = 0
+        for (a, b) in zip(provided.utf8, authToken.utf8) {
+            diff |= (a ^ b)
+        }
+        return diff == 0
+    }
+
+    private func sendJSON(_ conn: NWConnection, status: Int, object: [String: Any]) {
+        let body = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
+        sendRaw(conn, status: status, contentType: "application/json", body: body)
+    }
+
+    private func sendRaw(_ conn: NWConnection, status: Int, contentType: String, body: Data) {
+        let reason = status == 200 ? "OK" : (status == 401 ? "Unauthorized" : (status == 404 ? "Not Found" : "Error"))
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        var packet = Data(head.utf8)
+        packet.append(body)
+        conn.send(content: packet, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private func parseQuery(_ target: String) -> (String, [String: String]) {
+        guard let comps = URLComponents(string: "http://localhost" + target) else {
+            return (target, [:])
+        }
+        var q: [String: String] = [:]
+        for item in comps.queryItems ?? [] {
+            q[item.name] = item.value ?? ""
+        }
+        return (comps.path, q)
+    }
+
+    private func dispatchHTTP(
+        conn: NWConnection,
+        method: String,
+        target: String,
+        headers: [String: String],
+        body: Data
+    ) {
+        if !verifyToken(headers) {
+            sendJSON(conn, status: 401, object: ["ok": false, "error": "unauthorized"])
+            return
+        }
+        let (path, query) = parseQuery(target)
+        let jsonBody = (try? JSONSerialization.jsonObject(with: body, options: [])) as? [String: Any] ?? [:]
+
+        if path == "/health" {
+            let up = Int(Date().timeIntervalSince(startTime) * 1000)
+            sendJSON(conn, status: 200, object: [
+                "ok": true,
+                "engine": "ios_xctest",
+                "uptime_ms": up,
+            ])
+            return
+        }
+        if path == "/shutdown" {
+            shouldStop = true
+            sendJSON(conn, status: 200, object: ["ok": true, "closing": true])
+            return
+        }
+
+        // Execute XCTest API calls synchronously on the main thread.
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                conn.cancel()
+                return
+            }
+            switch (method, path) {
+            case ("GET", "/snapshot"):
+                let bundleId = query["bundle_id"] ?? self.defaultBundleId
+                let includeRemote = (query["include_remote"] ?? "1") != "0"
+                let maxDepth = Int(query["max_depth"] ?? "48") ?? 48
+                let extraRaw = query["extra_bundles"] ?? ""
+                let extraBundles = extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles)
+                self.sendJSON(conn, status: 200, object: payload)
+
+            case ("GET", "/screenshot"):
+                let png = XCUIScreen.main.screenshot().pngRepresentation
+                self.sendRaw(conn, status: 200, contentType: "image/png", body: png)
+
+            case ("POST", "/tap"):
+                guard let x = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
+                      let y = jsonBody["y"] as? Double ?? (jsonBody["y"] as? Int).map(Double.init) else {
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing x/y"])
+                    return
+                }
+                let duration = jsonBody["duration"] as? Double ?? 0.0
+                let count = jsonBody["count"] as? Int ?? 1
+                let coord = self.screenCoordinate(x: x, y: y)
+                if duration >= 0.15 {
+                    coord.press(forDuration: duration)
+                } else if count == 2 {
+                    coord.doubleTap()
+                } else {
+                    coord.tap()
+                }
+                self.sendJSON(conn, status: 200, object: ["ok": true, "x": x, "y": y])
+
+            case ("POST", "/drag"):
+                guard let x1 = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
+                      let y1 = jsonBody["y"] as? Double ?? (jsonBody["y"] as? Int).map(Double.init),
+                      let x2 = jsonBody["end_x"] as? Double ?? (jsonBody["end_x"] as? Int).map(Double.init),
+                      let y2 = jsonBody["end_y"] as? Double ?? (jsonBody["end_y"] as? Int).map(Double.init) else {
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing drag coordinates"])
+                    return
+                }
+                let hold = jsonBody["hold"] as? Double ?? 0.05
+                let start = self.screenCoordinate(x: x1, y: y1)
+                let end = self.screenCoordinate(x: x2, y: y2)
+                start.press(forDuration: max(0.05, hold), thenDragTo: end)
+                self.sendJSON(conn, status: 200, object: ["ok": true])
+
+            case ("POST", "/type"):
+                guard let text = jsonBody["text"] as? String else {
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing text"])
+                    return
+                }
+                let bundleId = (jsonBody["bundle_id"] as? String) ?? self.defaultBundleId
+                let app = bundleId.isEmpty ? XCUIApplication() : XCUIApplication(bundleIdentifier: bundleId)
+                app.typeText(text)
+                self.sendJSON(conn, status: 200, object: ["ok": true])
+
+            case ("POST", "/button"):
+                let name = (jsonBody["name"] as? String ?? "home").lowercased()
+                if name == "home" {
+                    XCUIDevice.shared.press(.home)
+                }
+                #if !targetEnvironment(simulator)
+                if name == "volume_up" {
+                    XCUIDevice.shared.press(.volumeUp)
+                } else if name == "volume_down" {
+                    XCUIDevice.shared.press(.volumeDown)
+                }
+                #endif
+                self.sendJSON(conn, status: 200, object: ["ok": true, "name": name])
+
+            case ("POST", "/orientation"):
+                let orient = (jsonBody["orientation"] as? String ?? "portrait").lowercased()
+                switch orient {
+                case "portrait": XCUIDevice.shared.orientation = .portrait
+                case "landscape": XCUIDevice.shared.orientation = .landscapeLeft
+                case "reverse_landscape": XCUIDevice.shared.orientation = .landscapeRight
+                case "reverse_portrait": XCUIDevice.shared.orientation = .portraitUpsideDown
+                default: break
+                }
+                self.sendJSON(conn, status: 200, object: ["ok": true, "orientation": orient])
+
+            default:
+                self.sendJSON(conn, status: 404, object: ["ok": false, "error": "not_found"])
+            }
+        }
+    }
+
+    private func screenCoordinate(x: Double, y: Double) -> XCUICoordinate {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        return springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+    }
+
+    private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = []) -> [String: Any] {
+        let t0 = Date()
+        let budgetSeconds: TimeInterval = 6.5
+        var roots: [[String: Any]] = []
+        var probedBundles: [String] = []
+        var diagnostics: [String: Any] = [:]
+        var seenBundles = Set<String>()
+
+        func countNodes(_ dict: [String: Any]) -> Int {
+            var n = 1
+            if let kids = dict["children"] as? [[String: Any]] {
+                for k in kids { n += countNodes(k) }
+            }
+            return n
+        }
+
+        func snapshotBundle(_ bid: String, isRemote: Bool) {
+            if bid.isEmpty || seenBundles.contains(bid) { return }
+            if isRemote && Date().timeIntervalSince(t0) > budgetSeconds {
+                diagnostics[bid] = ["skipped": "budget_exceeded"]
+                return
+            }
+            seenBundles.insert(bid)
+            let app = XCUIApplication(bundleIdentifier: bid)
+            // IMPORTANT: NEVER call app.activate() here — calling activate() cancels presented sheets/pickers!
+            // Skip `.notRunning` (1) and `.runningBackgroundSuspended` (2): snapshotting suspended services
+            // stalls XCTest for ~10s and starves live foreground remote sheets (e.g. DocumentManagerUICore.Service).
+            let state = app.state
+            if isRemote && state != .runningForeground && state != .runningBackground {
+                diagnostics[bid] = ["state": state.rawValue, "skipped": "inactive_state"]
+                return
+            }
+            if let snap = try? app.snapshot() {
+                var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote)
+                serialized["owner_app"] = bid
+                serialized["is_remote_host"] = isRemote
+                let total = countNodes(serialized)
+                diagnostics[bid] = ["state": state.rawValue, "nodes": total]
+                let children = (serialized["children"] as? [[String: Any]]) ?? []
+                if !children.isEmpty || !isRemote {
+                    roots.append(serialized)
+                    probedBundles.append(bid)
+                }
+            } else {
+                diagnostics[bid] = ["state": state.rawValue, "nodes": 0]
+            }
+        }
+
+        if !bundleId.isEmpty {
+            snapshotBundle(bundleId, isRemote: false)
+        }
+        if includeRemote {
+            // Probe known high-priority foreground sheet hosts FIRST (e.g. DocumentManagerUICore.Service),
+            // then any additional live UI hosts discovered via launchctl.
+            let priorityHosts = [
+                "com.apple.DocumentManagerUICore.Service",
+                "com.apple.DocumentsApp",
+                "com.apple.DocumentManagerUICore",
+                "com.apple.FileProviderUI",
+                "com.apple.SafariViewService",
+                "com.apple.PassbookUIService",
+                "com.apple.springboard",
+            ]
+            let rawCandidates = priorityHosts + extraBundles + Self.remoteSystemBundles
+            var ordered: [String] = []
+            var seenCand = Set<String>()
+            for c in rawCandidates {
+                if !c.isEmpty && !seenCand.contains(c) {
+                    seenCand.insert(c)
+                    ordered.append(c)
+                }
+            }
+            for host in ordered.prefix(12) {
+                if Date().timeIntervalSince(t0) > budgetSeconds {
+                    diagnostics[host] = ["skipped": "budget_exceeded"]
+                    continue
+                }
+                if host == "com.apple.springboard" {
+                    let app = XCUIApplication(bundleIdentifier: host)
+                    if let snap = try? app.snapshot() {
+                        let hasModal = snap.children.contains { child in
+                            child.elementType == .alert || child.elementType == .sheet || child.elementType == .dialog || child.elementType == .popover
+                        }
+                        if hasModal {
+                            var serialized = serializeSnapshot(snap, ownerBundle: host, depth: 0, maxDepth: maxDepth, isRemote: true)
+                            serialized["owner_app"] = host
+                            serialized["is_remote_host"] = true
+                            roots.append(serialized)
+                            probedBundles.append(host)
+                            diagnostics[host] = ["state": app.state.rawValue, "nodes": countNodes(serialized), "modal": true]
+                        } else {
+                            diagnostics[host] = ["state": app.state.rawValue, "modal": false]
+                        }
+                    }
+                } else {
+                    snapshotBundle(host, isRemote: true)
+                }
+            }
+        }
+
+        let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
+        let screenFrame = UIScreen.main.bounds.size
+        return [
+            "ok": true,
+            "engine": "ios_xctest",
+            "extract_ms": elapsedMs,
+            "probed_bundles": probedBundles,
+            "probed_diagnostics": diagnostics,
+            "viewport": ["width": Int(screenFrame.width), "height": Int(screenFrame.height)],
+            "roots": roots,
+        ]
+    }
+
+    private func serializeSnapshot(
+        _ snap: XCUIElementSnapshot,
+        ownerBundle: String,
+        depth: Int,
+        maxDepth: Int,
+        isRemote: Bool
+    ) -> [String: Any] {
+        let f = snap.frame
+        let roleName = Self.elementTypeName(snap.elementType)
+        let isSecure = snap.elementType == .secureTextField
+        var out: [String: Any] = [
+            "role": roleName,
+            "type": roleName,
+            "owner_app": ownerBundle,
+            "enabled": snap.isEnabled,
+            "selected": snap.isSelected,
+            "is_remote": isRemote,
+            "frame": [
+                "x": f.origin.x.isFinite ? f.origin.x : 0.0,
+                "y": f.origin.y.isFinite ? f.origin.y : 0.0,
+                "width": f.size.width.isFinite ? f.size.width : 0.0,
+                "height": f.size.height.isFinite ? f.size.height : 0.0,
+            ],
+        ]
+        if !isSecure {
+            if !snap.label.isEmpty { out["AXLabel"] = snap.label }
+            if !snap.title.isEmpty { out["title"] = snap.title }
+            if !snap.identifier.isEmpty { out["AXUniqueId"] = snap.identifier }
+            if let placeholder = snap.placeholderValue, !placeholder.isEmpty {
+                out["placeholder"] = placeholder
+            }
+            if let val = snap.value {
+                if let s = val as? String, !s.isEmpty {
+                    out["AXValue"] = s
+                } else if let n = val as? NSNumber {
+                    out["AXValue"] = n
+                }
+            }
+        }
+        if depth < maxDepth && !isSecure {
+            let kids = snap.children
+            if !kids.isEmpty {
+                out["children"] = kids.map {
+                    serializeSnapshot($0, ownerBundle: ownerBundle, depth: depth + 1, maxDepth: maxDepth, isRemote: isRemote)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func elementTypeName(_ t: XCUIElement.ElementType) -> String {
+        switch t {
+        case .application: return "Application"
+        case .window: return "Window"
+        case .sheet: return "Sheet"
+        case .drawer: return "Drawer"
+        case .alert: return "Alert"
+        case .dialog: return "Dialog"
+        case .button: return "Button"
+        case .radioButton: return "RadioButton"
+        case .checkBox: return "CheckBox"
+        case .disclosureTriangle: return "DisclosureTriangle"
+        case .popUpButton: return "PopUpButton"
+        case .comboBox: return "ComboBox"
+        case .menuButton: return "MenuButton"
+        case .toolbarButton: return "ToolbarButton"
+        case .popover: return "Popover"
+        case .keyboard: return "Keyboard"
+        case .key: return "Key"
+        case .navigationBar: return "NavigationBar"
+        case .tabBar: return "TabBar"
+        case .tabGroup: return "TabGroup"
+        case .toolbar: return "Toolbar"
+        case .statusBar: return "StatusBar"
+        case .table: return "Table"
+        case .tableRow: return "TableRow"
+        case .tableColumn: return "TableColumn"
+        case .outline: return "Outline"
+        case .outlineRow: return "OutlineRow"
+        case .browser: return "Browser"
+        case .collectionView: return "CollectionView"
+        case .slider: return "Slider"
+        case .pageIndicator: return "PageIndicator"
+        case .progressIndicator: return "ProgressIndicator"
+        case .activityIndicator: return "ActivityIndicator"
+        case .segmentedControl: return "SegmentedControl"
+        case .picker: return "Picker"
+        case .pickerWheel: return "PickerWheel"
+        case .switch: return "Switch"
+        case .toggle: return "Toggle"
+        case .link: return "Link"
+        case .image: return "Image"
+        case .icon: return "Icon"
+        case .searchField: return "SearchField"
+        case .scrollView: return "ScrollView"
+        case .scrollBar: return "ScrollBar"
+        case .staticText: return "StaticText"
+        case .textField: return "TextField"
+        case .secureTextField: return "SecureTextField"
+        case .datePicker: return "DatePicker"
+        case .textView: return "TextView"
+        case .menu: return "Menu"
+        case .menuItem: return "MenuItem"
+        case .menuBar: return "MenuBar"
+        case .menuBarItem: return "MenuBarItem"
+        case .cell: return "Cell"
+        case .tab: return "Tab"
+        case .webView: return "WebView"
+        case .group: return "Group"
+        case .other: return "Other"
+        default: return "Other"
+        }
+    }
+}

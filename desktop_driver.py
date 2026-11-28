@@ -140,7 +140,7 @@ class DesktopDriver:
             case "text.clear":
                 self.insert("", True)
             case "tree.snapshot":
-                return self.tree()
+                return self.tree(params)
             case "windows.list":
                 return {"windows": self.windows()}
             case "ui.windows":
@@ -442,16 +442,39 @@ class DesktopDriver:
             values = ",".join(str(params[key]) for key in ("x", "y", "width", "height"))
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
 
-    def tree(self):
+    def tree(self, params=None):
+        params = params or {}
+        t0 = time.monotonic()
         if self.win:
             encoded = os_command(
                 "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
             )
-            return json.loads(encoded.decode("utf-8-sig"))
-        if self.ax:
-            return self.ax.tree()
-        encoded = os_command("/usr/bin/python3", str(Path(__file__).resolve()), "--atspi", timeout=14)
-        return json.loads(encoded.decode("utf-8"))
+            t1 = time.monotonic()
+            data = json.loads(encoded.decode("utf-8-sig"))
+            engine = "windows_uia"
+        elif self.ax:
+            data = self.ax.tree()
+            t1 = time.monotonic()
+            engine = "macos_ax"
+        else:
+            encoded = os_command("/usr/bin/python3", str(Path(__file__).resolve()), "--atspi", timeout=14)
+            t1 = time.monotonic()
+            data = json.loads(encoded.decode("utf-8"))
+            engine = "linux_atspi"
+        t2 = time.monotonic()
+        if isinstance(data, list):
+            data = {"nodes": data}
+        if isinstance(data, dict):
+            if params.get("include_hidden") is False and isinstance(data.get("nodes"), list):
+                data["nodes"] = [n for n in data["nodes"] if n.get("visible", True)]
+            data["performance"] = {
+                "engine": engine,
+                "extract_ms": round((t1 - t0) * 1000, 2),
+                "normalize_ms": round((t2 - t1) * 1000, 2),
+                "total_ms": round((t2 - t0) * 1000, 2),
+                "cache_hit": False,
+            }
+        return data
 
 
 class WindowsDesktop:

@@ -191,7 +191,7 @@ class Desktop:
 
 class Session(ThreadingHTTPServer):
     def __init__(self, digest, backend, target, driver=None, exchange=None, network=None, diagnostics=None,
-                 *, transport=None):
+                 *, transport=None, isolation_store=None, isolation_lease=None):
         super().__init__(transport.bind if transport else ("127.0.0.1", 0), Handler)
         self.context = transport.context if transport else None
         self.expected_host = None
@@ -210,7 +210,10 @@ class Session(ThreadingHTTPServer):
         self.last_heartbeat = time.monotonic()
         self.size = (0, 0)
         self.startup = {}
-        self.automation = Automation(self, driver, exchange, network, diagnostics)
+        self.automation = Automation(
+            self, driver, exchange, network, diagnostics,
+            isolation_store=isolation_store, isolation_lease=isolation_lease,
+        )
         self.workers = threading.BoundedSemaphore(24)
 
     def seconds_remaining(self):
@@ -416,6 +419,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(404, {"ok": False, "error": {
                         "code": "recording_missing", "message": "Stop a recording before downloading it.",
                     }})
+            elif self.path == "/v1/takeover/status":
+                self.reply(200, self.server.automation.dispatch("takeover.status", {}))
             elif self.path == "/v1/health":
                 rem = self.server.seconds_remaining()
                 status_label = "ending" if rem <= 15 else ("expiring" if rem <= 120 else "healthy")
@@ -481,6 +486,32 @@ class Handler(BaseHTTPRequestHandler):
                     raise CommandError("invalid_arguments", "Provide minutes to extend the session.",
                                        details={"field": "minutes", "reason": "missing_required"})
                 self.reply(200, self.server.extend_deadline(body["minutes"]))
+            except CommandError as error:
+                self.reply(error.status, {"ok": False, "error": error_result(error)})
+            return
+        if self.path == "/v1/takeover/start":
+            try:
+                size = self.body_size()
+                body = self.read_json(size) if size else {}
+                if not isinstance(body, dict):
+                    raise CommandError("invalid_arguments", "Expected JSON object.")
+                res = self.server.automation.dispatch("takeover.start", {
+                    k: body[k] for k in ("reason", "ttl_ms", "drain_timeout_ms") if k in body
+                })
+                self.reply(200, res)
+            except CommandError as error:
+                self.reply(error.status, {"ok": False, "error": error_result(error)})
+            return
+        if self.path == "/v1/takeover/release":
+            try:
+                size = self.body_size()
+                body = self.read_json(size) if size else {}
+                if not isinstance(body, dict):
+                    raise CommandError("invalid_arguments", "Expected JSON object.")
+                res = self.server.automation.dispatch("takeover.release", {
+                    k: body[k] for k in ("hold_id",) if k in body
+                })
+                self.reply(200, res)
             except CommandError as error:
                 self.reply(error.status, {"ok": False, "error": error_result(error)})
             return
@@ -636,7 +667,7 @@ def main(control):
     duration = duration_setting("UI_TEST_DURATION", 1, 180)
     startup = duration_setting("UI_TEST_STARTUP_TIMEOUT", 1, 1800)
     processes = []
-    driver = transport = network = None
+    driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
     with tempfile.TemporaryDirectory(prefix="live-ui-") as directory:
         work = Path(directory)
         try:
@@ -644,13 +675,18 @@ def main(control):
             device = os.environ.get("UI_TEST_DEVICE", "")
             webdriver_url = os.environ.get("UI_TEST_WEBDRIVER_URL")
             axe_path = os.environ.get("UI_TEST_IOS_AXE")
+            xctest_url = os.environ.get("UI_TEST_IOS_XCTEST_URL")
+            xctest_run = os.environ.get("UI_TEST_IOS_XCTEST_RUN")
+            xctest_token = os.environ.get("UI_TEST_IOS_XCTEST_TOKEN", "")
             if axe_path and (target != "ios" or webdriver_url):
                 raise ValueError("ios-axe-path requires an iOS Simulator without Appium.")
-            native_ios = target == "ios" and bool(webdriver_url or axe_path)
+            if (xctest_url or xctest_run) and target != "ios":
+                raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
+            native_ios = target == "ios" and bool(webdriver_url or axe_path or xctest_url or xctest_run)
             checked_ios_device = None
             if target != "android" and not native_ios:
                 setup_desktop(target, processes)
-            if target == "ios" and not webdriver_url:
+            if target == "ios" and not webdriver_url and os.environ.get("UI_TEST_IOS_PHYSICAL") != "1":
                 from mobile import open_simulator
                 checked_ios_device = open_simulator(device)
             exchange = None
@@ -690,9 +726,52 @@ def main(control):
                 backend = driver
             elif axe_path:
                 from ios_axe import AxeSimulator
-                driver = backend = AxeSimulator(axe_path, driver)
+                xctest_client = None
+                if xctest_run:
+                    from ios_xctest import XCTestRunnerProcess
+                    first_app = next(iter(sorted(driver.app_ids)), "") if getattr(driver, "app_ids", None) else ""
+                    xctest_proc = XCTestRunnerProcess(
+                        driver.device,
+                        is_physical=getattr(driver, "is_physical_ios", False),
+                        bundle_id=first_app,
+                    )
+                    try:
+                        xctest_client = xctest_proc.start(xctestrun_path=xctest_run)
+                        print(f"UitaXCTestRunner started inside session on 127.0.0.1:{xctest_proc.port}", flush=True)
+                        if first_app and not getattr(driver, "is_physical_ios", False):
+                            try:
+                                driver.simctl("launch", first_app, timeout=15)
+                                time.sleep(0.5)
+                            except (OSError, RuntimeError, subprocess.SubprocessError):
+                                pass
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as xc_err:
+                        print(f"UitaXCTestRunner unavailable (continuing with AXe only): {xc_err}", flush=True)
+                        xctest_proc.close()
+                        xctest_proc = None
+                elif xctest_url:
+                    from ios_xctest import XCTestClient
+                    xctest_client = XCTestClient(xctest_url, token=xctest_token)
+                driver = backend = AxeSimulator(axe_path, driver, xctest=xctest_client)
+            elif xctest_url:
+                from ios_xctest import IosXCTestDriver
+                driver = backend = IosXCTestDriver(xctest_url, driver, token=xctest_token)
+            isolation_store = None
+            isolation_lease = None
+            if os.environ.get("UI_TEST_DEVICE_ISOLATION") == "1":
+                from device_isolation import DeviceLockStore, canonical_device_key
+                isolation_store = DeviceLockStore()
+                dev_key = canonical_device_key(
+                    target,
+                    device or (getattr(driver, "device", None) or (getattr(backend, "adb", [""])[-1] if target == "android" else target)),
+                )
+                isolation_lease = isolation_store.reserve(
+                    dev_key,
+                    agent_id=os.environ.get("UI_TEST_AGENT_ID") or f"uita-{os.getpid()}",
+                    ttl_ms=max(60_000, duration * 60 * 1000),
+                )
             with Session(digest, backend, target, driver, exchange, network, diagnostics,
-                         transport=transport) as session:
+                         transport=transport, isolation_store=isolation_store,
+                         isolation_lease=isolation_lease) as session:
                 session.startup = startup_observation
                 session.capture()
                 serving = threading.Thread(target=session.serve_forever, daemon=True)
@@ -732,6 +811,20 @@ def main(control):
                     session.automation.recording.stop.set()
                     session.shutdown()
         finally:
+            if xctest_proc is not None:
+                try:
+                    xctest_proc.close()
+                except Exception:
+                    pass
+            if isolation_store is not None and isolation_lease is not None:
+                try:
+                    isolation_store.release(
+                        isolation_lease["device_key"],
+                        lease_id=isolation_lease["lease_id"],
+                        fence_token=isolation_lease["fence_token"],
+                    )
+                except Exception:
+                    pass
             if transport:
                 try:
                     transport.close()
