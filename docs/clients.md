@@ -9,7 +9,7 @@ Use the same private connection artifacts and bearer-token files as the basic cl
 }
 ```
 
-The registry supports one through eight sessions. Replace expired files and start a fresh client using the new registry. The client checks each live connection against the session ID from its artifact. Always use the capability schema returned by that runner. [Create and download session artifacts](../README.md#connect-and-hand-the-session-to-an-agent)
+The registry supports one through eight sessions. Replace expired files and start a fresh client using the new registry. The client checks each live connection against the session ID from its artifact. Always use the capability schema returned by that runner. [Create and download session artifacts](../README.md#quick-start)
 
 ## Command line
 
