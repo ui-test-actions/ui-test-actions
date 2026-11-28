@@ -73,6 +73,14 @@ public final class SessionIme extends InputMethodService {
             reply.setResultData(Base64.encodeToString(bytes, Base64.NO_WRAP));
             return OK;
         }
+        if ("text.clear".equals(operation)) {
+            InputConnection connection = getCurrentInputConnection();
+            if (connection == null) {
+                return NO_FOCUS;
+            }
+            connection.performContextMenuAction(android.R.id.selectAll);
+            return connection.commitText("", 1) ? OK : REJECTED;
+        }
         String encoded = intent.getStringExtra("payload");
         if (encoded == null || encoded.length() > MAX_ENCODED_TEXT) {
             return REJECTED;
