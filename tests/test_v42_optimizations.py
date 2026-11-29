@@ -2435,5 +2435,380 @@ class TestIssue31WindowsJavaAccessBridge(unittest.TestCase):
         drv.jab.snapshot_hwnd.assert_called_once_with(0xBEEF, pid=9001, limit=300)
 
 
+class TestIssue47MacAccessibilityMemorySafety(unittest.TestCase):
+    def test_element_seen_retains_objects_preventing_use_after_free_in_cfequal(self):
+        import gc
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from desktop_driver import MacAccessibility
+
+        freed_ptrs = set()
+        live_ptrs = set()
+        next_ptr = [0x1000]
+
+        class _FakeAXEl:
+            def __init__(self, token, attrs):
+                self.token = token
+                self.attrs = attrs
+                self.ptr = next_ptr[0]
+                next_ptr[0] += 0x10
+                live_ptrs.add(self.ptr)
+
+            def __del__(self):
+                live_ptrs.discard(self.ptr)
+                freed_ptrs.add(self.ptr)
+
+        token_by_ptr = {}
+
+        def _make(token, attrs):
+            el = _FakeAXEl(token, attrs)
+            token_by_ptr[el.ptr] = token
+            return el
+
+        class _FakeCF:
+            def CFHash(self, ptr):
+                assert ptr not in freed_ptrs and ptr in live_ptrs, f"Use-after-free in CFHash: {hex(ptr)}"
+                # Force hash collisions across all elements so CFEqual is exercised on every node!
+                return 42
+
+            def CFEqual(self, a, b):
+                assert a not in freed_ptrs and a in live_ptrs, f"Use-after-free in CFEqual arg0: {hex(a)}"
+                assert b not in freed_ptrs and b in live_ptrs, f"Use-after-free in CFEqual arg1: {hex(b)}"
+                return token_by_ptr.get(a) == token_by_ptr.get(b)
+
+        ax = object.__new__(MacAccessibility)
+        ax.cf = _FakeCF()
+        ax.objc = SimpleNamespace(
+            pyobjc_id=lambda item: item.ptr,
+            autorelease_pool=lambda: nullcontext(),
+        )
+        ax.appkit = SimpleNamespace()
+        ax.ax = SimpleNamespace()
+        ax._frontmost_readings = lambda: {"pid": 777, "name": "Kira"}
+
+        # Freshly allocate AXUIElement wrappers on every attribute read, simulating PyObjC AXChildren
+        # and AXVisibleChildren returning distinct wrappers for identical underlying AX elements.
+        def _fake_value(element, attr):
+            if attr == "AXFocusedWindow":
+                return _make("win", {"AXRole": "AXWindow", "AXTitle": "Kira"})
+            if attr == "AXChildren":
+                if element.token == "win":
+                    gc.collect()
+                    return [_make(f"btn-{i}", {"AXRole": "AXButton", "AXTitle": f"Btn {i}"}) for i in range(6)]
+                return []
+            if attr == "AXVisibleChildren":
+                if element.token == "win":
+                    gc.collect()
+                    return [_make(f"btn-{i}", {"AXRole": "AXButton", "AXTitle": f"Btn {i}"}) for i in range(6)]
+                return []
+            if attr in ("AXContents", "AXSheets", "AXWindows"):
+                return []
+            return element.attrs.get(attr)
+
+        ax.app = lambda pid: _make("app", {"AXRole": "AXApplication", "AXTitle": "Kira"})
+        ax.value = _fake_value
+        ax.bounds = lambda el: {"x": 0, "y": 0, "width": 800, "height": 600}
+
+        res = ax.tree(limit=50)
+        # 1 window + 6 deduplicated buttons (AXVisibleChildren duplicates must be skipped without UAF!)
+        self.assertEqual(len(res["nodes"]), 7)
+        self.assertEqual([n["name"] for n in res["nodes"][1:]], [f"Btn {i}" for i in range(6)])
+        # After tree() exits, seen.clear() must release all retained wrappers!
+        gc.collect()
+        self.assertEqual(len(live_ptrs), 0)
+
+    def test_bounds_rejects_wrong_cftype_before_axvaluegetvalue(self):
+        from types import SimpleNamespace
+        from desktop_driver import MacAccessibility
+
+        ax_get_called = []
+        ax = object.__new__(MacAccessibility)
+        ax._ax_value_type_id = 99
+        ax.objc = SimpleNamespace(pyobjc_id=lambda obj: 0x2000 if obj == "bad_cf" else 0)
+        ax.cf = SimpleNamespace(CFGetTypeID=lambda ptr: 7)  # Not 99 (not AXValueRef!)
+        ax.native = SimpleNamespace(AXValueGetValue=lambda *a: ax_get_called.append(a) or True)
+        ax.value = lambda el, attr: "bad_cf"
+
+        self.assertIsNone(ax.bounds(object()))
+        self.assertEqual(ax_get_called, [])
+
+    def test_dismiss_macos_host_network_prompt_skips_ax_crawl_when_quartz_finds_no_prompt_window(self):
+        from desktop_driver import dismiss_macos_host_network_prompt
+
+        with patch("desktop_driver._probe_macos_usernotificationcenter_pid", return_value=(None, True)), \
+             patch("desktop_driver.MacAccessibility") as mock_mac_ax:
+            self.assertFalse(dismiss_macos_host_network_prompt())
+            mock_mac_ax.assert_not_called()
+
+
+class TestIssue46MacOSWebKitScrollAndClickSafety(unittest.TestCase):
+    def test_macos_tree_clips_webkit_descendants_to_enclosing_window_and_scrollarea(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from desktop_driver import MacAccessibility
+
+        class _El:
+            def __init__(self, role, name="", bounds=None, children=()):
+                self.attrs = {"AXRole": role, "AXTitle": name, "AXEnabled": True, "AXHidden": False}
+                self._bounds = bounds
+                self._children = list(children)
+
+        # Exact Mobile Release Kit 1024x768 layout: Dock sits at y=706..768 below window bottom y=705.
+        btn_visible = _El("AXButton", "GitHub", bounds={"x": 9, "y": 650, "width": 159, "height": 42})
+        btn_dock = _El("AXButton", "Build files", bounds={"x": 9, "y": 742, "width": 159, "height": 42})
+        btn_peek = _El("AXButton", "Peeking Action", bounds={"x": 243, "y": 695, "width": 172, "height": 40})
+        btn_far = _El("AXButton", "Check local Git access", bounds={"x": 243, "y": 2759, "width": 172, "height": 40})
+        web = _El("AXWebArea", "GitHub · Mobile Release Kit",
+                  bounds={"x": 0, "y": 63, "width": 1007, "height": 5597},
+                  children=[btn_visible, btn_dock, btn_peek, btn_far])
+        scroll = _El("AXScrollArea", "", bounds={"x": 0, "y": 63, "width": 1024, "height": 642}, children=[web])
+        win = _El("AXWindow", "Mobile Release Kit", bounds={"x": 0, "y": 31, "width": 1024, "height": 674}, children=[scroll])
+        app = _El("AXApplication", "Mobile Release Kit")
+
+        ax = object.__new__(MacAccessibility)
+        ax.objc = SimpleNamespace(autorelease_pool=lambda: nullcontext())
+        ax.cf = None
+        ax.appkit = SimpleNamespace()
+        ax.ax = SimpleNamespace()
+        ax._frontmost_readings = lambda: {"pid": 9945, "name": "Mobile Release Kit"}
+        ax.app = lambda pid: app
+        ax.value = lambda el, attr: (
+            win if (el is app and attr == "AXFocusedWindow")
+            else (el._children if attr == "AXChildren" else ([] if attr in ("AXVisibleChildren", "AXContents", "AXSheets", "AXWindows") else el.attrs.get(attr)))
+        )
+        ax.bounds = lambda el: dict(el._bounds) if el._bounds else None
+
+        res = ax.tree(limit=100)
+        by_name = {n["name"]: n for n in res["nodes"] if n["name"]}
+
+        # Fully inside scrollarea y=63..705 -> visible, exact bounds
+        self.assertTrue(by_name["GitHub"]["visible"])
+        self.assertEqual(by_name["GitHub"]["bounds"], {"x": 9, "y": 650, "width": 159, "height": 42})
+
+        # Below window bottom y=705 over Dock -> offscreen, visible=False, bounds=None, raw_bounds kept
+        self.assertFalse(by_name["Build files"]["visible"])
+        self.assertTrue(by_name["Build files"].get("offscreen"))
+        self.assertIsNone(by_name["Build files"]["bounds"])
+        self.assertEqual(by_name["Build files"]["raw_bounds"], {"x": 9, "y": 742, "width": 159, "height": 42})
+
+        # Far below scrollarea (y=2759) -> offscreen, visible=False, raw_bounds kept for scroll direction
+        self.assertFalse(by_name["Check local Git access"]["visible"])
+        self.assertTrue(by_name["Check local Git access"].get("offscreen"))
+        self.assertIsNone(by_name["Check local Git access"]["bounds"])
+        self.assertEqual(by_name["Check local Git access"]["raw_bounds"], {"x": 243, "y": 2759, "width": 172, "height": 40})
+
+        # Partially peeking at window bottom (y=695..735) -> clipped strictly to y=695..705, NEVER into Dock!
+        self.assertTrue(by_name["Peeking Action"]["visible"])
+        self.assertEqual(by_name["Peeking Action"]["bounds"], {"x": 243, "y": 695, "width": 172, "height": 10})
+        self.assertEqual(by_name["Peeking Action"]["raw_bounds"], {"x": 243, "y": 695, "width": 172, "height": 40})
+
+    def test_click_offscreen_element_by_id_snapshot_id_returns_422_not_409_stale_snapshot(self):
+        from automation import Automation
+
+        class _DesktopLikeDriver:
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "pointer.scroll"}
+
+            def try_semantic_click(self, node, snapshot=None, *, force=False):
+                # Mirrors DesktopDriver on macOS: method exists on class but returns None for non-Linux.
+                return None
+
+            def execute(self, command, params):
+                if command == "tree.snapshot":
+                    return {
+                        "nodes": [
+                            {"id": "mac:9945:0", "parent_id": None, "role": "window", "name": "Mobile Release Kit",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9945:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 0, "y": 31, "width": 1024, "height": 674}},
+                            {"id": "mac:9945:0.0", "parent_id": "mac:9945:0", "role": "scrollarea", "name": "",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9945:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 0, "y": 63, "width": 1024, "height": 642}},
+                            {"id": "mac:9945:0.0.0", "parent_id": "mac:9945:0.0", "role": "button",
+                             "name": "Check local Git access", "label": "Check local Git access",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9945:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 243, "y": 2759, "width": 172, "height": 40}},
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _DesktopLikeDriver()
+        session = MagicMock()
+        session.target = "macos"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1024, 768)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st, find_rep = auto.execute({
+            "request_id": "find-1",
+            "command": "element.find",
+            "params": {"selector": {"label": "Check local Git access", "role": "button", "enabled": True}},
+        })
+        self.assertEqual(st, 200)
+        snap_id = find_rep["result"]["snapshot_id"]
+        node_id = find_rep["result"]["nodes"][0]["id"]
+
+        st2, click_rep = auto.execute({
+            "request_id": "click-1",
+            "command": "element.click",
+            "params": {"id": node_id, "snapshot_id": snap_id},
+        })
+        # Must report 422 element_not_actionable (offscreen), NEVER 409 stale_snapshot!
+        self.assertEqual(st2, 422)
+        self.assertEqual(click_rep["error"]["code"], "element_not_actionable")
+        self.assertEqual(click_rep["error"]["details"]["reason"], "offscreen")
+
+    def test_scroll_into_view_does_not_stop_below_window_bottom_and_click_never_hits_dock(self):
+        from automation import Automation
+
+        class _DockHazardWebKitDriver:
+            def __init__(self):
+                self.scrolls = 0
+                self.clicks = []
+                # Scroll 0..4: far offscreen; Scroll 5: y=710 (inside 1024x768 screen, BELOW window bottom 705 over FaceTime Dock!);
+                # Scroll 6: y=320 (cleanly inside scrollarea y=63..705).
+                self.y_by_scroll = [2759, 2349, 1939, 1529, 1119, 710, 320]
+                self.tree_reads_after_scroll6 = 0
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "pointer.scroll"}
+
+            def try_semantic_click(self, node, snapshot=None, *, force=False):
+                return None
+
+            def execute(self, command, params):
+                if command == "pointer.scroll":
+                    self.scrolls = min(len(self.y_by_scroll) - 1, self.scrolls + 1)
+                    return {"scrolled": True}
+                if command == "pointer.click":
+                    self.clicks.append((params["x"], params["y"]))
+                    return {"clicked": True}
+                if command == "tree.snapshot":
+                    y = self.y_by_scroll[self.scrolls]
+                    return {
+                        "nodes": [
+                            {"id": "mac:9478:0", "parent_id": None, "role": "window", "name": "Mobile Release Kit",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9478:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 0, "y": 31, "width": 1024, "height": 674}},
+                            {"id": "mac:9478:0.0", "parent_id": "mac:9478:0", "role": "scrollarea", "name": "",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9478:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 0, "y": 63, "width": 1024, "height": 642}},
+                            {"id": "mac:9478:0.0.0", "parent_id": "mac:9478:0.0", "role": "webarea",
+                             "name": "GitHub · Mobile Release Kit", "owner_app": "Mobile Release Kit",
+                             "window_id": "mac:9478:0", "visible": True, "enabled": True,
+                             "bounds": {"x": 0, "y": 63, "width": 1007, "height": 5597}},
+                            {"id": "mac:9478:0.0.0.2", "parent_id": "mac:9478:0.0.0", "role": "button",
+                             "name": "Check local Git access", "label": "Check local Git access",
+                             "owner_app": "Mobile Release Kit", "window_id": "mac:9478:0",
+                             "visible": True, "enabled": True,
+                             "bounds": {"x": 243, "y": y, "width": 172, "height": 40}},
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _DockHazardWebKitDriver()
+        session = MagicMock()
+        session.target = "macos"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1024, 768)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, scroll_rep = auto.execute({
+                "request_id": "scroll-1",
+                "command": "element.scroll_into_view",
+                "params": {
+                    "selector": {"label": "Check local Git access", "role": "button", "enabled": True},
+                    "max_scrolls": 10,
+                },
+            })
+        self.assertEqual(st, 200)
+        # Must NOT stop at scroll 5 (y=710 over FaceTime Dock); must continue to scroll 6 (y=320 inside window)!
+        self.assertEqual(scroll_rep["result"]["scrolls"], 6)
+        snap_id = scroll_rep["result"]["snapshot_id"]
+        node_id = scroll_rep["result"]["node"]["id"]
+
+        st2, click_rep = auto.execute({
+            "request_id": "click-after-scroll",
+            "command": "element.click",
+            "params": {"id": node_id, "snapshot_id": snap_id},
+        })
+        self.assertEqual(st2, 200)
+        self.assertTrue(click_rep["ok"])
+        self.assertEqual(len(drv.clicks), 1)
+        cx, cy = drv.clicks[0]
+        self.assertEqual(cx, 329)
+        self.assertGreaterEqual(cy, 63)
+        self.assertLessEqual(cy, 705)
+
+    def test_click_by_id_reports_foreground_changed_when_another_app_steals_focus(self):
+        from automation import Automation
+
+        class _FocusLostDriver:
+            def __init__(self):
+                self.reads = 0
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click"}
+
+            def execute(self, command, params):
+                if command == "tree.snapshot":
+                    self.reads += 1
+                    if self.reads == 1:
+                        return {
+                            "nodes": [
+                                {"id": "mac:9945:0", "parent_id": None, "role": "window", "name": "Mobile Release Kit",
+                                 "owner_app": "Mobile Release Kit", "window_id": "mac:9945:0",
+                                 "visible": True, "enabled": True, "bounds": {"x": 0, "y": 31, "width": 1024, "height": 674}},
+                                {"id": "mac:9945:0.1", "parent_id": "mac:9945:0", "role": "button",
+                                 "name": "Check local Git access", "label": "Check local Git access",
+                                 "owner_app": "Mobile Release Kit", "window_id": "mac:9945:0",
+                                 "visible": True, "enabled": True, "bounds": {"x": 243, "y": 320, "width": 172, "height": 40}},
+                            ],
+                            "truncated": False,
+                        }
+                    # Another app stole foreground before click!
+                    return {
+                        "nodes": [
+                            {"id": "mac:12339:0", "parent_id": None, "role": "window", "name": "",
+                             "owner_app": "FaceTime", "window_id": "mac:12339:0",
+                             "visible": True, "enabled": True, "bounds": {"x": 192, "y": 59, "width": 640, "height": 647}},
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _FocusLostDriver()
+        session = MagicMock()
+        session.target = "macos"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1024, 768)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st, find_rep = auto.execute({
+            "request_id": "find-fg",
+            "command": "element.find",
+            "params": {"selector": {"label": "Check local Git access", "role": "button", "enabled": True}},
+        })
+        self.assertEqual(st, 200)
+        st2, click_rep = auto.execute({
+            "request_id": "click-fg",
+            "command": "element.click",
+            "params": {"id": find_rep["result"]["nodes"][0]["id"], "snapshot_id": find_rep["result"]["snapshot_id"]},
+        })
+        self.assertEqual(st2, 409)
+        self.assertEqual(click_rep["error"]["code"], "stale_snapshot")
+        self.assertEqual(click_rep["error"]["details"]["reason"], "foreground_changed")
+        self.assertEqual(click_rep["error"]["details"]["expected_owner_app"], "Mobile Release Kit")
+        self.assertEqual(click_rep["error"]["details"]["observed_owner_app"], "FaceTime")
+
+
 if __name__ == "__main__":
     unittest.main()
