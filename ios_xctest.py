@@ -187,7 +187,7 @@ class XCTestClient:
 
     def snapshot(self, viewport, *, bundle_id: str = "", limit: int = 2500, include_hidden: bool = True,
                  include_remote: bool = True, max_depth: int = 48,
-                 extra_bundles: list[str] | None = None) -> dict:
+                 extra_bundles: list[str] | None = None, window_filter: str | None = None) -> dict:
         t0 = time.monotonic()
         raw = self.snapshot_raw(
             bundle_id=bundle_id, include_remote=include_remote, max_depth=max_depth,
@@ -197,7 +197,7 @@ class XCTestClient:
         vp = _resolve_xctest_viewport(raw, fallback_viewport=viewport)
         self.last_viewport = vp
         t_norm0 = time.monotonic()
-        tree = source_tree(roots, vp, limit=limit, include_hidden=include_hidden)
+        tree = source_tree(roots, vp, limit=limit, include_hidden=include_hidden, window_filter=window_filter)
         t_done = time.monotonic()
         tree["performance"] = {
             "engine": "ios_xctest",
@@ -348,7 +348,7 @@ class XCTestRunnerProcess:
 
 
 def looks_like_remote_ios_sheet(tree: dict) -> bool:
-    """Detect whether an AXe tree contains a cross-process iOS sheet/picker whose inner content is hidden."""
+    """Detect whether an AXe tree contains a cross-process iOS sheet/picker/share/camera surface."""
     nodes = tree.get("nodes") or []
     if not nodes:
         return True
@@ -358,6 +358,14 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
     has_cancel = False
     has_remote_marker = False
     has_file_cells = False
+    has_photo_tabs = False
+    has_share_chrome = False
+    has_camera_chrome = False
+    remote_owner_tokens = (
+        "documentsapp", "documentmanager", "fileproviderui", "mobileslideshow",
+        "photos", "sharingviewservice", "shareui", "sharesheet",
+        "camera", "viewservice", "uiservice", "springboard",
+    )
     for n in nodes:
         lbl = (n.get("label") or n.get("name") or "").strip().lower()
         role = n.get("role") or ""
@@ -368,11 +376,18 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
             has_browse_tab = True
         if role in ("tab", "button") and lbl == "recents":
             has_recents_tab = True
+        if role in ("tab", "button") and lbl in ("photos", "albums", "collections"):
+            has_photo_tabs = True
+        if lbl in ("airdrop", "save to files", "add to reading list"):
+            has_share_chrome = True
+        if "would like to access the camera" in lbl or lbl in ("take photo", "use photo", "retake", "shutter"):
+            has_camera_chrome = True
         if lbl == "dismiss popup":
             has_dismiss_popup = True
         if lbl == "cancel":
             has_cancel = True
-        if "documentsapp" in str(n.get("owner_app") or "").lower() or "documentmanager" in str(n.get("owner_app") or "").lower():
+        owner_low = str(n.get("owner_app") or "").lower()
+        if any(tok in owner_low for tok in remote_owner_tokens):
             has_remote_marker = True
         if role in ("listitem", "button", "text") and ("." in lbl and any(lbl.endswith(ext) for ext in (".txt", ".pdf", ".png", ".jpg", ".json", ".csv"))):
             has_file_cells = True
@@ -380,6 +395,8 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
     if (has_browse_tab and has_recents_tab and not has_file_cells) or (has_remote_marker and not has_file_cells):
         return True
     if has_dismiss_popup and has_cancel and not has_file_cells:
+        return True
+    if (has_photo_tabs and has_cancel) or has_share_chrome or has_camera_chrome:
         return True
     return False
 

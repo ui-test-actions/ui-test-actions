@@ -27,8 +27,16 @@ final class UitaXCTestRunner: XCTestCase {
         "com.apple.DocumentManagerUICore",
         "com.apple.UIKit.DocumentBrowser",
         "com.apple.FileProviderUI",
-        "com.apple.QuickLookUIService",
         "com.apple.mobileslideshow",
+        "com.apple.mobileslideshow.photospicker",
+        "com.apple.Photos.PhotosPicker",
+        "com.apple.PhotosUIService",
+        "com.apple.SharingViewService",
+        "com.apple.UIKit.ShareUI",
+        "com.apple.ShareSheet",
+        "com.apple.camera",
+        "com.apple.CameraViewService",
+        "com.apple.QuickLookUIService",
         "com.apple.SafariViewService",
         "com.apple.PassbookUIService",
         "com.apple.springboard",
@@ -233,10 +241,14 @@ final class UitaXCTestRunner: XCTestCase {
                     coord.press(forDuration: duration)
                 } else if count == 2 {
                     coord.doubleTap()
+                } else if count > 2 {
+                    for _ in 0..<count {
+                        coord.tap()
+                    }
                 } else {
                     coord.tap()
                 }
-                self.sendJSON(conn, status: 200, object: ["ok": true, "x": x, "y": y])
+                self.sendJSON(conn, status: 200, object: ["ok": true, "x": x, "y": y, "count": count])
 
             case ("POST", "/drag"):
                 guard let x1 = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
@@ -314,6 +326,47 @@ final class UitaXCTestRunner: XCTestCase {
             return n
         }
 
+        func containsModalElement(_ snap: XCUIElementSnapshot, depth: Int = 0) -> Bool {
+            if depth > 8 { return false }
+            let f = snap.frame
+            let hasFrame = f.size.width.isFinite && f.size.height.isFinite && f.size.width > 1.0 && f.size.height > 1.0
+            if hasFrame && (snap.elementType == .alert || snap.elementType == .sheet || snap.elementType == .dialog || snap.elementType == .popover) {
+                return true
+            }
+            for child in snap.children {
+                if containsModalElement(child, depth: depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func hasVisibleRemoteContent(_ snap: XCUIElementSnapshot, depth: Int = 0) -> Bool {
+            if depth > 8 { return false }
+            if depth > 0 {
+                let f = snap.frame
+                if f.size.width.isFinite && f.size.height.isFinite && f.size.width > 1.0 && f.size.height > 1.0 {
+                    if !snap.label.isEmpty || !snap.title.isEmpty {
+                        return true
+                    }
+                    switch snap.elementType {
+                    case .alert, .sheet, .dialog, .popover, .button, .cell, .image,
+                         .staticText, .textField, .searchField, .collectionView, .table,
+                         .navigationBar, .toolbar:
+                        return true
+                    default:
+                        break
+                    }
+                }
+            }
+            for child in snap.children {
+                if hasVisibleRemoteContent(child, depth: depth + 1) {
+                    return true
+                }
+            }
+            return false
+        }
+
         func snapshotBundle(_ bid: String, isRemote: Bool) {
             if bid.isEmpty || seenBundles.contains(bid) { return }
             if isRemote && Date().timeIntervalSince(t0) > budgetSeconds {
@@ -331,6 +384,10 @@ final class UitaXCTestRunner: XCTestCase {
                 return
             }
             if let snap = try? app.snapshot() {
+                if isRemote && !hasVisibleRemoteContent(snap) {
+                    diagnostics[bid] = ["state": state.rawValue, "skipped": "no_visible_content"]
+                    return
+                }
                 var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote)
                 serialized["owner_app"] = bid
                 serialized["is_remote_host"] = isRemote
@@ -350,18 +407,25 @@ final class UitaXCTestRunner: XCTestCase {
             snapshotBundle(bundleId, isRemote: false)
         }
         if includeRemote {
-            // Probe known high-priority foreground sheet hosts FIRST (e.g. DocumentManagerUICore.Service),
-            // then any additional live UI hosts discovered via launchctl.
+            // Probe live launchctl-discovered remote UI services (extraBundles) FIRST,
+            // then known high-priority foreground sheet/picker/share/camera hosts and SpringBoard modals.
             let priorityHosts = [
                 "com.apple.DocumentManagerUICore.Service",
                 "com.apple.DocumentsApp",
                 "com.apple.DocumentManagerUICore",
                 "com.apple.FileProviderUI",
-                "com.apple.SafariViewService",
-                "com.apple.PassbookUIService",
+                "com.apple.mobileslideshow",
+                "com.apple.mobileslideshow.photospicker",
+                "com.apple.Photos.PhotosPicker",
+                "com.apple.PhotosUIService",
+                "com.apple.SharingViewService",
+                "com.apple.UIKit.ShareUI",
+                "com.apple.ShareSheet",
+                "com.apple.camera",
+                "com.apple.CameraViewService",
                 "com.apple.springboard",
             ]
-            let rawCandidates = priorityHosts + extraBundles + Self.remoteSystemBundles
+            let rawCandidates = extraBundles + priorityHosts + Self.remoteSystemBundles
             var ordered: [String] = []
             var seenCand = Set<String>()
             for c in rawCandidates {
@@ -370,7 +434,7 @@ final class UitaXCTestRunner: XCTestCase {
                     ordered.append(c)
                 }
             }
-            for host in ordered.prefix(12) {
+            for host in ordered.prefix(20) {
                 if Date().timeIntervalSince(t0) > budgetSeconds {
                     diagnostics[host] = ["skipped": "budget_exceeded"]
                     continue
@@ -378,9 +442,7 @@ final class UitaXCTestRunner: XCTestCase {
                 if host == "com.apple.springboard" {
                     let app = XCUIApplication(bundleIdentifier: host)
                     if let snap = try? app.snapshot() {
-                        let hasModal = snap.children.contains { child in
-                            child.elementType == .alert || child.elementType == .sheet || child.elementType == .dialog || child.elementType == .popover
-                        }
+                        let hasModal = containsModalElement(snap)
                         if hasModal {
                             var serialized = serializeSnapshot(snap, ownerBundle: host, depth: 0, maxDepth: maxDepth, isRemote: true)
                             serialized["owner_app"] = host
