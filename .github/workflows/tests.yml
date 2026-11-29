@@ -80,7 +80,8 @@ jobs:
           Set-Content -Path (Join-Path $dir "JabSmoke.java") -Value $javaSrc -Encoding UTF8
           & javac (Join-Path $dir "JabSmoke.java")
           $pySrc = @'
-          import time
+          import os, sys, time
+          sys.path.insert(0, os.getcwd())
           from desktop_driver import DesktopDriver
           from windows_jab import find_jab_dll
           dll = find_jab_dll()
