@@ -83,6 +83,13 @@ printf '%s' "$TOKEN" | openssl dgst -sha256 | awk '{print $NF}'
 - **Android — `a11y_daemon` fallback:** If an OEM physical device blocks test APK installation (`INSTALL_FAILED_USER_RESTRICTED`), enable **Install via USB** / **USB Debugging (Security Settings)** in Developer Options, or `ui-test-actions` will fall back automatically to `uiautomator dump`.
 - **Android — Compose dialogs / system sheets:** Use `scope="all"` on `tree.snapshot` (or `ui.windows()`) to inspect cross-window Material 3 `AlertDialog`, `DocumentsUI`, and permission prompts.
 - **iOS — Cross-process `UIDocumentPickerViewController` / Share Sheet:** Supply `ios-xctest-run` (or `ios-xctest-url`) alongside `ios-axe-path` so `ui-test-actions` escalates out-of-process XPC sheets automatically to `UitaXCTestRunner`.
-- **iOS — Local Network permission dialog for Python:** When using the default Simulator window controller without AXe, dismiss any macOS prompt with **Don't Allow** and click inside the Simulator before sending text.
+- **iOS — Local Network permission dialog for Python (Issue #30):** On hosted `macos-15` runners, macOS can present `Allow "Python" to find devices on local networks?` (`UserNotificationCenter`). `alert.present` now populates `title`, `message`, and `owner_app` from macOS `statictext` children, and `dismiss-host-network-prompt: '1'` (enabled by default in `action.yml`; set `'0'` to opt out) automatically denies this specific runner-owned Python prompt during macOS/iOS session startup.
+- **Windows — Java / Compose Multiplatform Desktop semantics via Java Access Bridge (Issue #31):** Compose Multiplatform Desktop and Swing/AWT windows (`SunAwtFrame`, `SunAwtDialog`) expose only a bare frame to Windows UI Automation. `ui-test-actions` automatically switches to the built-in **Java Access Bridge (JAB)** provider (`windows_jab.py`, `engine: "windows_jab"`) when a JVM window is active and `WindowsAccessBridge-64.dll` is present. To enable full semantic trees for JVM/Compose apps on Windows:
+  1. Include the **`jdk.accessibility`** module in custom `jlink` / Compose desktop runtimes.
+  2. Enable Java Access Bridge on the Windows runner before launching the app:
+     ```powershell
+     & "$env:JAVA_HOME\bin\jabswitch.exe" -enable
+     ```
+  3. Optionally override the DLL path with `UI_TEST_WINDOWS_JAB_DLL` if the JDK is not on `PATH` / `JAVA_HOME`.
 - **Physical Devices — Multiple connected devices:** Omitting `device` when more than one device is online intentionally fails closed with the candidate list. Pass the explicit ADB serial or iOS UDID and enable `device-isolation: '1'` on shared hosts. See [`docs/physical-devices.md`](physical-devices.md).
 - **Replay Divergence:** Follow [`docs/failure-investigation.md`](failure-investigation.md) to capture full state evidence and reproduce the failing prefix deterministically.

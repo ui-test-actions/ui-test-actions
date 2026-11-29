@@ -539,7 +539,7 @@ class Automation:
 
     def _settle_ui(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None):
         def _capture():
-            return self.capture_tree(force_refresh=True)
+            return self.capture_tree(force_refresh=True, _settle_poll=True)
 
         res = settle_ui(
             _capture,
@@ -852,7 +852,7 @@ class Automation:
     def capture_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True,
                      format="full", interactive_only=False, visible_only=False, max_depth=None,
                      scope_selector=None, properties=None, max_text_len=120, ref_all=False,
-                     force_refresh=False, wait_idle_ms=0, _record_history=True):
+                     force_refresh=False, wait_idle_ms=0, _record_history=True, _settle_poll=False):
         driver_params = {"limit": limit}
         if window_id is not None:
             driver_params["window_id"] = window_id
@@ -866,6 +866,8 @@ class Automation:
             driver_params["force_refresh"] = True
         if wait_idle_ms:
             driver_params["wait_idle_ms"] = wait_idle_ms
+        if _settle_poll:
+            driver_params["_settle_poll"] = True
         t0 = time.monotonic()
         data = self.driver.execute("tree.snapshot", driver_params)
         total_ms = round((time.monotonic() - t0) * 1000, 2)
@@ -1148,7 +1150,7 @@ class Automation:
         state = params.get("state", "present")
         expected = params.get("expected")
 
-        def observe():
+        def observe(*, force_refresh=False):
             if has_short_ref:
                 try:
                     prev_node, _ = self.history.resolve_ref(params["ref"])
@@ -1157,7 +1159,7 @@ class Automation:
                                        details={"ref": params["ref"], "reason": str(err)}) from None
                 except LookupError:
                     prev_node = None
-                fresh = self.capture_tree()
+                fresh = self.capture_tree(force_refresh=force_refresh)
                 by_id, children_by_id = build_index(fresh["nodes"])
                 node = by_id.get(prev_node["id"]) if prev_node else None
                 matches = [node] if node else []
@@ -1167,7 +1169,7 @@ class Automation:
                 if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
                     raise CommandError("stale_snapshot", "Refresh the element snapshot before asserting on it.", 409,
                                        details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
-                fresh = self.capture_tree()
+                fresh = self.capture_tree(force_refresh=force_refresh)
                 by_id, children_by_id = build_index(fresh["nodes"])
                 node = by_id.get(params["id"])
                 matches = [node] if node else []
@@ -1177,6 +1179,7 @@ class Automation:
                     window_id=params.get("window_id"),
                     scope=params.get("scope"),
                     include_hidden=params.get("include_hidden", True),
+                    force_refresh=force_refresh,
                 )
                 matches, by_id, children_by_id = self._select_matches(snapshot_out, selector)
 
@@ -1198,9 +1201,11 @@ class Automation:
             deadline = time.monotonic() + timeout_ms / 1000.0
             started = time.monotonic()
             last_obs = None
+            attempt = 0
             while True:
                 self.check_live()
-                obs = observe()
+                obs = observe(force_refresh=(attempt > 0))
+                attempt += 1
                 last_obs = obs
                 self.check_live()
                 if obs["satisfied"]:
@@ -1807,13 +1812,16 @@ class Automation:
                 "enabled": n.get("enabled", True), "bounds": n.get("bounds"),
             })
         btn_label_set = {b["label"] for b in buttons}
-        texts = [
-            unified_label(n.get("label"), n.get("name"), n.get("text"))
-            for n in scope_nodes
-            if n.get("role") in ("text", "heading") and n.get("visible")
-            and unified_label(n.get("label"), n.get("name"), n.get("text"))
-            and unified_label(n.get("label"), n.get("name"), n.get("text")) not in btn_label_set
-        ]
+        texts = []
+        seen_texts = set()
+        for n in scope_nodes:
+            if n.get("role") not in ("text", "statictext", "heading") or not n.get("visible"):
+                continue
+            txt = unified_label(n.get("label"), n.get("name"), n.get("text"))
+            if not txt or txt in btn_label_set or txt in seen_texts:
+                continue
+            seen_texts.add(txt)
+            texts.append(txt)
         kind = ("dialog" if inferred_dialog else (modal_node.get("role") if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
         has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close") for b in buttons)
         bounds = (modal_node.get("bounds") if modal_node else None) or (modal_win.get("bounds") if modal_win else None)

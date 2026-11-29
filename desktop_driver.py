@@ -92,8 +92,15 @@ class DesktopDriver:
             and Path("/usr/lib/python3/dist-packages/pyatspi").is_dir()
         )
         self.ax = None
+        self.jab = None
         self._win_worker = None
         self._linux_worker = None
+        if target == "windows":
+            try:
+                from windows_jab import WindowsJavaAccessBridge
+                self.jab = WindowsJavaAccessBridge()
+            except Exception:
+                self.jab = None
         if target == "macos":
             try:
                 from ApplicationServices import AXIsProcessTrusted
@@ -103,6 +110,12 @@ class DesktopDriver:
                 pass
 
     def close(self):
+        if getattr(self, "jab", None) is not None:
+            try:
+                self.jab.close()
+            except Exception:
+                pass
+            self.jab = None
         for attr in ("_win_worker", "_linux_worker"):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -525,22 +538,47 @@ class DesktopDriver:
         limit = max(1, min(int(params.get("limit") or 600), 2500))
         t0 = time.monotonic()
         if self.win:
-            data = self._query_line_worker(
-                "_win_worker",
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE_SERVER],
-                limit,
-                timeout=12.0,
-            )
-            if data is not None:
+            fg_hwnd, fg_pid, fg_class = self.win.foreground_window_info()
+            jab = getattr(self, "jab", None)
+            jab_data = None
+            is_jvm_fg = False
+            if fg_hwnd and fg_class:
+                try:
+                    from windows_jab import is_jvm_window_class
+                    is_jvm_fg = is_jvm_window_class(fg_class)
+                except Exception:
+                    is_jvm_fg = False
+            if is_jvm_fg and jab is not None and getattr(jab, "available", False):
+                try:
+                    jab_data = jab.snapshot_hwnd(fg_hwnd, pid=fg_pid, limit=limit)
+                except Exception:
+                    jab_data = None
+            if jab_data and jab_data.get("nodes"):
                 t1 = time.monotonic()
-                engine = "windows_uia_worker"
+                data = jab_data
+                engine = "windows_jab"
             else:
-                encoded = os_command(
-                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
+                data = self._query_line_worker(
+                    "_win_worker",
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE_SERVER],
+                    limit,
+                    timeout=12.0,
                 )
-                t1 = time.monotonic()
-                data = json.loads(encoded.decode("utf-8-sig"))
-                engine = "windows_uia"
+                if data is not None:
+                    t1 = time.monotonic()
+                    engine = "windows_uia_worker"
+                else:
+                    encoded = os_command(
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
+                    )
+                    t1 = time.monotonic()
+                    data = json.loads(encoded.decode("utf-8-sig"))
+                    engine = "windows_uia"
+                if is_jvm_fg and isinstance(data, dict) and len(data.get("nodes") or ()) <= 3:
+                    data["jab_hint"] = (
+                        "Foreground window is a JVM window (" + fg_class + ") exposing only a shallow UIA frame. "
+                        "Bundle jdk.accessibility and enable Java Access Bridge (`jabswitch -enable`) for full semantics."
+                    )
         elif self.ax:
             data = self.ax.tree(limit=limit)
             t1 = time.monotonic()
@@ -596,6 +634,7 @@ class WindowsDesktop:
             (self.user, "IsWindowVisible", wt.BOOL, wt.HWND),
             (self.user, "GetWindowTextLengthW", ctypes.c_int, wt.HWND),
             (self.user, "GetWindowTextW", ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int),
+            (self.user, "GetClassNameW", ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int),
             (self.user, "GetWindowRect", wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT)),
             (self.user, "GetWindowThreadProcessId", wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD)),
             (self.user, "ShowWindow", wt.BOOL, wt.HWND, ctypes.c_int),
@@ -687,6 +726,20 @@ class WindowsDesktop:
         for flags, delta in ((0x0800, -dy), (0x1000, dx)):
             if delta:
                 self.user.mouse_event(flags, 0, 0, (delta * 120) & 0xffffffff, 0)
+
+    def foreground_window_info(self):
+        """Return (hwnd, pid, class_name) for the current foreground Windows HWND."""
+        try:
+            hwnd = self.user.GetForegroundWindow()
+            if not hwnd:
+                return 0, 0, ""
+            pid = wintypes.DWORD(0)
+            self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            cls_buf = ctypes.create_unicode_buffer(256)
+            length = self.user.GetClassNameW(hwnd, cls_buf, len(cls_buf))
+            return int(hwnd), int(pid.value), cls_buf.value[:length] if length > 0 else ""
+        except Exception:
+            return 0, 0, ""
 
     def windows(self):
         result = []
@@ -1017,11 +1070,27 @@ class MacAccessibility:
             pid = readings["pid"]
             if pid is None:
                 return {"nodes": [], "truncated": False}
+            owner_app = str(readings.get("name") or "")
+            if not owner_app:
+                try:
+                    ra_cls = getattr(self.appkit, "NSRunningApplication", None)
+                    ra = ra_cls.runningApplicationWithProcessIdentifier_(pid) if ra_cls is not None else None
+                    if ra is not None:
+                        loc = getattr(ra, "localizedName", None)
+                        owner_app = str((loc() if callable(loc) else "") or "")
+                        if not owner_app:
+                            bid_fn = getattr(ra, "bundleIdentifier", None)
+                            owner_app = str((bid_fn() if callable(bid_fn) else "") or "")
+                except Exception:
+                    owner_app = ""
             app = self.app(pid)
+            if not owner_app:
+                owner_app = self.string(app, "AXTitle", 256)
             root = self.value(app, "AXFocusedWindow") or self.value(app, "AXMainWindow")
             if root is None:
                 app_wins = self.value(app, "AXWindows") or ()
                 root = app_wins[0] if len(app_wins) > 0 else app
+            root_window_id = f"mac:{pid}:0"
             deadline = time.monotonic() + 8
             seen = {}
             self._element_seen(root, seen)
@@ -1051,7 +1120,10 @@ class MacAccessibility:
                     "enabled": True if enabled is None else bool(enabled),
                     "visible": bounds is not None and not bool(self.value(item, "AXHidden")),
                     "bounds": bounds,
+                    "window_id": root_window_id,
                 }
+                if owner_app:
+                    node["owner_app"] = owner_app
                 if not secure:
                     aid = self.string(item, "AXIdentifier", 256)
                     if aid:
@@ -1519,6 +1591,71 @@ def linux_tree_serve():
             payload = {"nodes": [], "truncated": False}
         sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
         sys.stdout.flush()
+
+
+def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None):
+    """Safely deny the macOS runner's 'Allow Python to find devices on local networks?' system prompt.
+
+    Only acts when the foreground macOS AX tree specifically displays a local-network prompt for
+    Python with a visible 'Don't Allow' / 'Don’t Allow' button, never touching user-app dialogs.
+    """
+    if ax is None and driver is not None:
+        ax = getattr(driver, "ax", None) or getattr(getattr(driver, "window", None), "ax", None)
+    if ax is None:
+        if platform.system() != "Darwin":
+            return False
+        try:
+            from ApplicationServices import AXIsProcessTrusted
+            if not AXIsProcessTrusted():
+                return False
+            ax = MacAccessibility()
+        except Exception:
+            return False
+    try:
+        snap = ax.tree(limit=120)
+    except Exception:
+        return False
+    nodes = snap.get("nodes") or []
+    if not nodes:
+        return False
+    has_python_lan_prompt = False
+    deny_btn = None
+    for n in nodes:
+        if not n.get("visible", True):
+            continue
+        role = str(n.get("role") or "").lower()
+        lbl = str(n.get("label") or n.get("name") or n.get("text") or "").strip()
+        low = lbl.lower()
+        if role in ("statictext", "text", "heading", "window", "dialog", "alert"):
+            if "find devices on local networks" in low and "python" in low:
+                has_python_lan_prompt = True
+        if role == "button" and n.get("enabled", True) and n.get("bounds"):
+            if low in ("don’t allow", "don't allow"):
+                deny_btn = n
+    if not has_python_lan_prompt or deny_btn is None:
+        return False
+    b = deny_btn["bounds"]
+    cx, cy = b["x"] + b["width"] // 2, b["y"] + b["height"] // 2
+    if click_fn is not None:
+        click_fn(cx, cy)
+        return True
+    if driver is not None and hasattr(driver, "click"):
+        driver.click({"x": cx, "y": cy})
+        time.sleep(0.25)
+        return True
+    if driver is not None and hasattr(driver, "window") and hasattr(driver.window, "click"):
+        driver.window.click({"x": cx, "y": cy})
+        time.sleep(0.25)
+        return True
+    try:
+        import Quartz
+        for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+            ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (cx, cy), Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        time.sleep(0.25)
+        return True
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":

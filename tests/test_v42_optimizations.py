@@ -1365,5 +1365,391 @@ class TestIssue26IosCameraRecovery(unittest.TestCase):
         self.assertIn("let rawCandidates = extraBundles + priorityHosts + Self.remoteSystemBundles", swift)
 
 
+class TestIssue28IosHybridLatencyAndDeadlines(unittest.TestCase):
+    def _make_sim(self, xctest=None):
+        import os
+
+        mobile = MagicMock()
+        mobile.device = "SIM-HYBRID-UDID"
+        mobile.app_ids = {"me.parlor.ios.debug"}
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, mobile, xctest=xctest)
+        sim.viewport = (393, 852)
+        sim.sim_bridge = MagicMock(enabled=False)
+        return sim
+
+    def test_ordinary_snapshot_and_settle_poll_do_not_escalate_to_xctest_for_idle_baseline_services(self):
+        xctest = MagicMock()
+        sim = self._make_sim(xctest=xctest)
+        sim.observe = MagicMock(return_value=[{
+            "role": "AXApplication", "pid": 100, "frame": {"x": 0, "y": 0, "width": 393, "height": 852},
+            "children": [{"role": "AXButton", "AXLabel": "Party Room", "frame": {"x": 20, "y": 100, "width": 200, "height": 44}}],
+        }])
+        # Idle iOS system services already sitting in launchctl before any sheet opens!
+        sim._pid_map = MagicMock(return_value={
+            100: "me.parlor.ios.debug",
+            200: "com.apple.SharingViewService",
+            201: "com.apple.QuickLookUIService",
+        })
+
+        snap1 = sim.execute("tree.snapshot", {"limit": 260, "include_hidden": False})
+        self.assertEqual(xctest.snapshot.call_count, 0)
+        self.assertIn("stages_ms", snap1["performance"])
+        self.assertIn("axe_ms", snap1["performance"]["stages_ms"])
+        self.assertIn("normalize_ms", snap1["performance"]["stages_ms"])
+
+        # Repeated ordinary snapshots & settle polls must also NOT pay XCTest overhead!
+        snap2 = sim.execute("tree.snapshot", {"_settle_poll": True})
+        self.assertEqual(xctest.snapshot.call_count, 0)
+        self.assertIn("stages_ms", snap2["performance"])
+
+        # When a NEW remote UIViewService PID spawns (e.g. Share Sheet opens), XCTest escalates!
+        from ios_axe import source_tree
+        share_roots = [
+            {
+                "role": "Application", "owner_app": "me.parlor.ios.debug", "is_remote_host": False,
+                "frame": {"x": 0, "y": 0, "width": 393, "height": 852}, "children": [],
+            },
+            {
+                "role": "Application", "owner_app": "com.apple.UIKit.ShareUI", "is_remote_host": True,
+                "frame": {"x": 0, "y": 300, "width": 393, "height": 552},
+                "children": [{"role": "Button", "AXLabel": "Copy", "frame": {"x": 20, "y": 360, "width": 120, "height": 44}}],
+            },
+        ]
+        xctest.snapshot.side_effect = lambda vp, **kw: {
+            **source_tree(share_roots, vp),
+            "performance": {"engine": "ios_xctest", "probed_bundles": ["me.parlor.ios.debug", "com.apple.UIKit.ShareUI"]},
+        }
+        sim._pid_map.return_value = {
+            100: "me.parlor.ios.debug",
+            200: "com.apple.SharingViewService",
+            201: "com.apple.QuickLookUIService",
+            350: "com.apple.UIKit.ShareUI",
+        }
+        snap3 = sim.execute("tree.snapshot", {})
+        self.assertEqual(xctest.snapshot.call_count, 1)
+        self.assertIn("xctest_ms", snap3["performance"]["stages_ms"])
+        self.assertTrue(any(n.get("label") == "Copy" for n in snap3["nodes"]))
+
+    def test_axe_serve_readline_times_out_and_resets_hung_process(self):
+        sim = self._make_sim(xctest=None)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = MagicMock()
+        fake_proc.stdout.fileno.return_value = 99
+        sim._serve_proc = fake_proc
+
+        with patch("ios_axe.select.select", return_value=([], [], [])):
+            res = sim._axe_serve("describe-ui", timeout=0.05)
+        self.assertIsNone(res)
+        self.assertIsNone(sim._serve_proc)
+
+
+class TestIssue29AndroidComposeDialogDismissWait(unittest.TestCase):
+    def test_element_wait_forces_refresh_on_retry_iterations_after_dialog_dismisses(self):
+        from automation import Automation
+
+        class _StaleCacheUntilRefreshDriver:
+            def __init__(self):
+                self.force_flags = []
+
+            def capabilities(self):
+                return {"tree.snapshot", "element.wait"}
+
+            def execute(self, command, params):
+                if command == "tree.snapshot":
+                    forced = bool(params.get("force_refresh", False))
+                    self.force_flags.append(forced)
+                    if not forced:
+                        # Stale cached dialog snapshot before Compose dismissed the AlertDialog
+                        return {
+                            "nodes": [
+                                {"id": "1", "parent_id": None, "role": "button", "label": "Delete",
+                                 "text": "Delete", "visible": True, "enabled": True,
+                                 "bounds": {"x": 200, "y": 400, "width": 120, "height": 48}},
+                            ],
+                            "truncated": False,
+                        }
+                    # Fresh post-dismiss main-window tree showing updated confirmation text!
+                    return {
+                        "nodes": [
+                            {"id": "2", "parent_id": None, "role": "text", "label": "Dialog: confirmed",
+                             "text": "Dialog: confirmed", "resource_id": "gallery.dialog.state",
+                             "visible": True, "enabled": True,
+                             "bounds": {"x": 40, "y": 300, "width": 300, "height": 40}},
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(command)
+
+        drv = _StaleCacheUntilRefreshDriver()
+        session = MagicMock()
+        session.target = "android"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1080, 2400)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, rep = auto.execute({
+                "request_id": "wait-after-dialog-1",
+                "command": "element.wait",
+                "params": {
+                    "selector": {"resource_id": "gallery.dialog.state", "text": "Dialog: confirmed"},
+                    "state": "present",
+                    "timeout_ms": 5000,
+                },
+            })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["result"]["matched"], 1)
+        self.assertEqual(drv.force_flags, [False, True])
+
+    def test_daemon_java_only_caches_when_event_seq_unchanged_and_enforces_ttl(self):
+        src = (Path(__file__).resolve().parent.parent / "mobile_a11y" / "DaemonInstrumentation.java").read_text(encoding="utf-8")
+        self.assertIn("CACHE_MAX_AGE_MS", src)
+        self.assertIn("seqAfter == seqBefore", src)
+        self.assertIn("cachedSeq = seqBefore;", src)
+
+
+class TestIssue30MacOSHostNetworkPromptAndAlertText(unittest.TestCase):
+    def test_alert_present_extracts_title_message_and_owner_from_macos_statictext_nodes(self):
+        from automation import Automation
+
+        class _MacPromptDriver:
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "alert.present", "alert.deny"}
+
+            def execute(self, command, params):
+                if command == "tree.snapshot":
+                    return {
+                        "nodes": [
+                            {
+                                "id": "mac:412:0", "parent_id": None, "role": "window", "name": "alert",
+                                "label": "alert", "text": "", "visible": True, "enabled": True,
+                                "owner_app": "UserNotificationCenter", "window_id": "mac:412:0",
+                                "bounds": {"x": 380, "y": 240, "width": 260, "height": 220},
+                            },
+                            {
+                                "id": "mac:412:0.0", "parent_id": "mac:412:0", "role": "statictext",
+                                "name": "Allow “Python” to find devices on local networks?",
+                                "label": "Allow “Python” to find devices on local networks?",
+                                "text": "", "visible": True, "enabled": True,
+                                "owner_app": "UserNotificationCenter", "window_id": "mac:412:0",
+                                "bounds": {"x": 400, "y": 270, "width": 220, "height": 40},
+                            },
+                            {
+                                "id": "mac:412:0.1", "parent_id": "mac:412:0", "role": "statictext",
+                                "name": "This will allow the app to discover, connect to, and collect data from devices on your networks.",
+                                "label": "This will allow the app to discover, connect to, and collect data from devices on your networks.",
+                                "text": "", "visible": True, "enabled": True,
+                                "owner_app": "UserNotificationCenter", "window_id": "mac:412:0",
+                                "bounds": {"x": 400, "y": 320, "width": 220, "height": 50},
+                            },
+                            {
+                                "id": "mac:412:0.2", "parent_id": "mac:412:0", "role": "button",
+                                "name": "Don’t Allow", "label": "Don’t Allow",
+                                "text": "", "visible": True, "enabled": True,
+                                "owner_app": "UserNotificationCenter", "window_id": "mac:412:0",
+                                "bounds": {"x": 400, "y": 400, "width": 100, "height": 32},
+                            },
+                            {
+                                "id": "mac:412:0.3", "parent_id": "mac:412:0", "role": "button",
+                                "name": "Allow", "label": "Allow",
+                                "text": "", "visible": True, "enabled": True,
+                                "owner_app": "UserNotificationCenter", "window_id": "mac:412:0",
+                                "bounds": {"x": 510, "y": 400, "width": 100, "height": 32},
+                            },
+                        ],
+                        "truncated": False,
+                    }
+                return {}
+
+        drv = _MacPromptDriver()
+        session = MagicMock()
+        session.target = "macos"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1024, 768)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st, rep = auto.execute({"request_id": "alert-1", "command": "alert.present", "params": {}})
+        self.assertEqual(st, 200)
+        res = rep["result"]
+        self.assertTrue(res["present"])
+        self.assertEqual(res["title"], "Allow “Python” to find devices on local networks?")
+        self.assertIn("discover, connect to, and collect data", res["message"])
+        self.assertEqual(res["owner_app"], "UserNotificationCenter")
+        self.assertEqual(res["window_id"], "mac:412:0")
+
+    def test_dismiss_macos_host_network_prompt_only_clicks_python_local_network_prompt(self):
+        from desktop_driver import dismiss_macos_host_network_prompt
+
+        clicked = []
+        fake_ax = MagicMock()
+        fake_ax.tree.return_value = {
+            "nodes": [
+                {"id": "0", "role": "window", "name": "alert", "visible": True, "enabled": True,
+                 "bounds": {"x": 380, "y": 240, "width": 260, "height": 220}},
+                {"id": "1", "role": "statictext", "name": "Allow “Python” to find devices on local networks?",
+                 "visible": True, "enabled": True, "bounds": {"x": 400, "y": 270, "width": 220, "height": 40}},
+                {"id": "2", "role": "button", "name": "Don’t Allow", "visible": True, "enabled": True,
+                 "bounds": {"x": 400, "y": 400, "width": 100, "height": 32}},
+            ],
+        }
+        self.assertTrue(dismiss_macos_host_network_prompt(ax=fake_ax, click_fn=lambda x, y: clicked.append((x, y))))
+        self.assertEqual(clicked, [(450, 416)])
+
+        # Must NOT dismiss an unrelated user app dialog!
+        clicked.clear()
+        fake_ax.tree.return_value = {
+            "nodes": [
+                {"id": "1", "role": "statictext", "name": "Delete project permanently?", "visible": True, "enabled": True},
+                {"id": "2", "role": "button", "name": "Don’t Allow", "visible": True, "enabled": True,
+                 "bounds": {"x": 400, "y": 400, "width": 100, "height": 32}},
+            ],
+        }
+        self.assertFalse(dismiss_macos_host_network_prompt(ax=fake_ax, click_fn=lambda x, y: clicked.append((x, y))))
+        self.assertEqual(clicked, [])
+
+
+class TestIssue31WindowsJavaAccessBridge(unittest.TestCase):
+    def test_walk_jab_tree_maps_compose_swing_roles_states_password_and_releases_objects(self):
+        import ctypes
+        from windows_jab import (
+            AccessibleActions,
+            AccessibleContextInfo,
+            AccessibleTextInfo,
+            is_jvm_window_class,
+            perform_jab_action,
+            walk_jab_tree,
+        )
+
+        self.assertTrue(is_jvm_window_class("SunAwtFrame"))
+        self.assertTrue(is_jvm_window_class("SunAwtDialog"))
+        self.assertFalse(is_jvm_window_class("Chrome_WidgetWin_1"))
+
+        tree_defs = {
+            100: dict(name="Kira", role="frame", states="enabled,visible,showing", bounds=(0, 0, 1200, 800), children=[101, 102, 103]),
+            101: dict(name="Send Message", role="push button", states="enabled,visible,showing,focusable", bounds=(40, 100, 160, 44), actions=["click"]),
+            102: dict(name="API Key", role="password text", states="enabled,visible,showing,editable", bounds=(40, 170, 300, 36), text="super-secret"),
+            103: dict(name="Message Input", role="text", states="enabled,visible,showing,editable,focused", bounds=(40, 230, 300, 36), text="Hello Kira"),
+        }
+        released = []
+        performed = []
+
+        class _FakeJabDll:
+            def isJavaWindow(self, hwnd):
+                return 1 if hwnd == 0xCAFE else 0
+
+            def getAccessibleContextFromHWND(self, hwnd, vm_ptr, ac_ptr):
+                vm_ptr._obj.value = 7
+                ac_ptr._obj.value = 100
+                return 1
+
+            def getAccessibleContextInfo(self, vm_id, ac, info_ptr):
+                spec = tree_defs[ac]
+                info = info_ptr._obj
+                info.name = spec["name"]
+                info.role = spec["role"]
+                info.role_en_US = spec["role"]
+                info.states = spec["states"]
+                info.states_en_US = spec["states"]
+                info.childrenCount = len(spec.get("children", ()))
+                x, y, w, h = spec["bounds"]
+                info.x, info.y, info.width, info.height = x, y, w, h
+                info.accessibleAction = 1 if spec.get("actions") else 0
+                info.accessibleText = 1 if spec.get("text") else 0
+                return 1
+
+            def getAccessibleChildFromContext(self, vm_id, ac, idx):
+                return tree_defs[ac]["children"][idx]
+
+            def getAccessibleTextInfo(self, vm_id, ac, tinfo_ptr, x, y):
+                txt = tree_defs[ac].get("text", "")
+                tinfo_ptr._obj.charCount = len(txt)
+                return 1
+
+            def getAccessibleTextRange(self, vm_id, ac, start, end, buf, buf_len):
+                txt = tree_defs[ac].get("text", "")[start : end + 1]
+                buf.value = txt
+                return 1
+
+            def getAccessibleActions(self, vm_id, ac, acts_ptr):
+                acts = tree_defs[ac].get("actions", [])
+                acts_ptr._obj.actionsCount = len(acts)
+                for i, a in enumerate(acts):
+                    acts_ptr._obj.actionInfo[i].name = a
+                return 1
+
+            def doAccessibleActions(self, vm_id, ac, todo_ptr, fail_ptr):
+                performed.append((vm_id, ac, todo_ptr._obj.actions[0].name))
+                fail_ptr._obj.value = -1
+                return 1
+
+            def releaseJavaObject(self, vm_id, ac):
+                released.append((vm_id, ac))
+
+        dll = _FakeJabDll()
+        res = walk_jab_tree(dll, 0xCAFE, pid=4321, limit=50)
+        self.assertIsNotNone(res)
+        self.assertEqual(len(res["nodes"]), 4)
+        self.assertFalse(res["truncated"])
+        by_id = {n["id"]: n for n in res["nodes"]}
+        btn = by_id["jab:4321:0.0"]
+        pwd = by_id["jab:4321:0.1"]
+        inp = by_id["jab:4321:0.2"]
+
+        self.assertEqual(btn["role"], "button")
+        self.assertEqual(btn["label"], "Send Message")
+        self.assertEqual(btn["actions"], ["click"])
+        self.assertTrue(btn["visible"])
+
+        # Password fields MUST be redacted!
+        self.assertTrue(pwd["properties"]["password"])
+        self.assertEqual(pwd["name"], "")
+        self.assertEqual(pwd["text"], "")
+        self.assertEqual(pwd["label"], "")
+
+        # Editable text field preserves text & focused state
+        self.assertEqual(inp["role"], "textbox")
+        self.assertEqual(inp["text"], "Hello Kira")
+        self.assertTrue(inp["properties"]["focused"])
+        self.assertTrue(inp["properties"]["editable"])
+
+        # Every fetched Java AccessibleContext must be released!
+        self.assertEqual(sorted(released), [(7, 100), (7, 101), (7, 102), (7, 103)])
+
+        # doAccessibleActions invokes named action cleanly
+        self.assertTrue(perform_jab_action(dll, 0xCAFE, [0], "click"))
+        self.assertEqual(performed, [(7, 101, "click")])
+
+    def test_desktop_driver_routes_sunawtframe_to_windows_jab_provider(self):
+        drv = object.__new__(DesktopDriver)
+        drv.win = MagicMock()
+        drv.win.foreground_window_info.return_value = (0xBEEF, 9001, "SunAwtFrame")
+        drv.ax = None
+        drv._win_worker = None
+        drv._linux_worker = None
+        drv.jab = MagicMock()
+        drv.jab.available = True
+        drv.jab.snapshot_hwnd.return_value = {
+            "nodes": [
+                {"id": "jab:9001:0", "parent_id": None, "role": "window", "name": "Kira", "visible": True, "enabled": True},
+                {"id": "jab:9001:0.0", "parent_id": "jab:9001:0", "role": "button", "name": "Settings", "visible": True, "enabled": True},
+            ],
+            "truncated": False,
+        }
+        out = drv.tree({"limit": 300})
+        self.assertEqual(out["performance"]["engine"], "windows_jab")
+        self.assertEqual(len(out["nodes"]), 2)
+        drv.jab.snapshot_hwnd.assert_called_once_with(0xBEEF, pid=9001, limit=300)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -169,7 +169,8 @@ class XCTestClient:
         return json.loads(raw.decode("utf-8"))
 
     def snapshot_raw(self, *, bundle_id: str = "", include_remote: bool = True, max_depth: int = 48,
-                     extra_bundles: list[str] | None = None) -> dict:
+                     extra_bundles: list[str] | None = None, budget_ms: int | None = None,
+                     timeout: float = 10.0) -> dict:
         from urllib.parse import quote
         q = f"/snapshot?include_remote={'1' if include_remote else '0'}&max_depth={int(max_depth)}"
         if bundle_id:
@@ -178,8 +179,10 @@ class XCTestClient:
             cleaned = [b.strip() for b in extra_bundles if b and b.strip()][:24]
             if cleaned:
                 q += f"&extra_bundles={quote(','.join(cleaned))}"
+        if budget_ms is not None:
+            q += f"&budget_ms={max(500, min(6000, int(budget_ms)))}"
         t0 = time.monotonic()
-        _, raw = self._request("GET", q, timeout=18.0)
+        _, raw = self._request("GET", q, timeout=timeout)
         rt_ms = round((time.monotonic() - t0) * 1000, 2)
         data = json.loads(raw.decode("utf-8"))
         data["_host_roundtrip_ms"] = rt_ms
@@ -187,11 +190,12 @@ class XCTestClient:
 
     def snapshot(self, viewport, *, bundle_id: str = "", limit: int = 2500, include_hidden: bool = True,
                  include_remote: bool = True, max_depth: int = 48,
-                 extra_bundles: list[str] | None = None, window_filter: str | None = None) -> dict:
+                 extra_bundles: list[str] | None = None, window_filter: str | None = None,
+                 budget_ms: int | None = None, timeout: float = 10.0) -> dict:
         t0 = time.monotonic()
         raw = self.snapshot_raw(
             bundle_id=bundle_id, include_remote=include_remote, max_depth=max_depth,
-            extra_bundles=extra_bundles,
+            extra_bundles=extra_bundles, budget_ms=budget_ms, timeout=timeout,
         )
         roots = raw.get("roots") or []
         vp = _resolve_xctest_viewport(raw, fallback_viewport=viewport)

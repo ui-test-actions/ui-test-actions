@@ -54,6 +54,7 @@ public final class DaemonInstrumentation extends Instrumentation {
     private static final int MAX_NODES = 4000;
     private static final int MAX_DEPTH = 48;
     private static final int READ_THREADS = 8;
+    private static final long CACHE_MAX_AGE_MS = 350L;
     private static final int RELEVANT_EVENTS =
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
             | AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -74,6 +75,7 @@ public final class DaemonInstrumentation extends Instrumentation {
     private UiAutomation automation;
     private ExecutorService readPool;
     private long cachedSeq = -1L;
+    private long cachedAtUptimeMs = 0L;
     private String cachedJson = null;
 
     @Override
@@ -496,13 +498,19 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
         long seqBefore = eventSeq.get();
         if (!forceRefresh && includeHidden && maxDepth == MAX_DEPTH
-                && cachedJson != null && cachedSeq == seqBefore) {
+                && cachedJson != null && cachedSeq == seqBefore
+                && (t0 - cachedAtUptimeMs) <= CACHE_MAX_AGE_MS) {
             long elapsed = SystemClock.uptimeMillis() - t0;
             // Inject fresh cache_hit=true envelope quickly
             return cachedJson.replace("\"cache_hit\":false", "\"cache_hit\":true")
                     .replace("\"total_ms\":0", "\"total_ms\":" + elapsed);
         }
 
+        if (forceRefresh) {
+            cachedSeq = -1L;
+            cachedAtUptimeMs = 0L;
+            cachedJson = null;
+        }
         boolean cacheInvalidated = false;
         if (forceRefresh || cachedSeq != seqBefore) {
             cacheInvalidated = clearAccessibilityCache(automation);
@@ -640,9 +648,17 @@ public final class DaemonInstrumentation extends Instrumentation {
         long tDone = SystemClock.uptimeMillis();
         sb.append("],\"serialize_ms\":").append(tDone - tTraverse).append('}');
         String json = sb.toString();
-        if (includeHidden && maxDepth == MAX_DEPTH) {
-            cachedSeq = eventSeq.get();
+        long seqAfter = eventSeq.get();
+        // Only cache when no accessibility event arrived mid-traversal; stamping seqAfter onto
+        // a pre-transition tree would poison subsequent polls until the next unrelated event.
+        if (includeHidden && maxDepth == MAX_DEPTH && seqAfter == seqBefore) {
+            cachedSeq = seqBefore;
+            cachedAtUptimeMs = tDone;
             cachedJson = json;
+        } else {
+            cachedSeq = -1L;
+            cachedAtUptimeMs = 0L;
+            cachedJson = null;
         }
         return json.replace("\"total_ms\":0", "\"total_ms\":" + (tDone - t0));
     }

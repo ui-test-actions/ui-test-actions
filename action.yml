@@ -61,6 +61,9 @@ inputs:
   ios-xctest-run:
     description: Optional path to a prebuilt UitaRunnerUITests .xctestrun file to start inside the session lifecycle
     default: ''
+  dismiss-host-network-prompt:
+    description: Automatically deny the macOS runner's 'Allow Python to find devices on local networks?' host prompt on startup (1 or 0)
+    default: '1'
   device-isolation:
     description: Enable decentralized per-device file-lock isolation (recommended for shared/self-hosted runners)
     default: '0'
@@ -128,6 +131,7 @@ runs:
         UI_TEST_IOS_AXE: ${{ inputs.ios-axe-path }}
         UI_TEST_IOS_XCTEST_URL: ${{ inputs.ios-xctest-url }}
         UI_TEST_IOS_XCTEST_RUN: ${{ inputs.ios-xctest-run }}
+        UI_TEST_DISMISS_HOST_NETWORK_PROMPT: ${{ inputs.dismiss-host-network-prompt }}
         UI_TEST_DEVICE_ISOLATION: ${{ inputs.device-isolation }}
         UI_TEST_AGENT_ID: ${{ inputs.agent-id }}
         UI_TEST_FILE_EXCHANGE: ${{ inputs.file-exchange }}

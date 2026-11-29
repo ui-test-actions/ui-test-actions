@@ -1,9 +1,9 @@
 name: Fast automation regressions
 on:
   push:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   pull_request:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,6 +39,92 @@ jobs:
           python -m pip install websockets==15.0.1
           python -m unittest discover -s verification/mobile-lan -v
           cc -Wall -Wextra -Werror -fsyntax-only verification/mobile-lan/frame-port.c
+      - name: Compile Android accessibility daemon
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          ANDROID_JAR=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/platforms/android-*/android.jar | sort -V | tail -n 1)
+          mkdir -p "$RUNNER_TEMP/a11y-classes"
+          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d "$RUNNER_TEMP/a11y-classes" mobile_a11y/DaemonInstrumentation.java
+      - name: Verify live Windows Java Access Bridge provider on Swing JVM window
+        if: matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          $jabswitch = Join-Path $env:JAVA_HOME "bin\jabswitch.exe"
+          if (-not (Test-Path $jabswitch)) { $jabswitch = (Get-Command jabswitch.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $jabswitch) { throw "jabswitch.exe not found on windows-2025 runner" }
+          & $jabswitch -enable
+          $javaSrc = @'
+          import javax.swing.*;
+          import java.awt.*;
+          public class JabSmoke {
+              public static void main(String[] args) {
+                  SwingUtilities.invokeLater(() -> {
+                      JFrame f = new JFrame("Kira JAB Smoke");
+                      f.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+                      f.setLayout(new FlowLayout());
+                      JButton b = new JButton("Kira Action");
+                      JTextField tf = new JTextField("Hello JAB", 14);
+                      JPasswordField pf = new JPasswordField("top-secret", 14);
+                      f.add(b); f.add(tf); f.add(pf);
+                      f.setSize(420, 200);
+                      f.setLocation(80, 80);
+                      f.setAlwaysOnTop(true);
+                      f.setVisible(true);
+                      f.toFront();
+                  });
+              }
+          }
+          '@
+          $dir = Join-Path $env:RUNNER_TEMP "jab-smoke"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Set-Content -Path (Join-Path $dir "JabSmoke.java") -Value $javaSrc -Encoding UTF8
+          & javac (Join-Path $dir "JabSmoke.java")
+          $pySrc = @'
+          import time
+          from desktop_driver import DesktopDriver
+          from windows_jab import find_jab_dll
+          dll = find_jab_dll()
+          assert dll is not None, 'WindowsAccessBridge-64.dll not found'
+          print('Found JAB DLL:', dll, flush=True)
+          drv = DesktopDriver(None, 'windows')
+          try:
+              assert drv.jab is not None and drv.jab.available, f'JAB unavailable: {getattr(drv.jab, "error", None)}'
+              found_ok = False
+              last_tree = None
+              for _ in range(30):
+                  wins = drv.win.windows()
+                  target = next((w for w in wins if 'Kira JAB Smoke' in w.get('title', '')), None)
+                  if target:
+                      hwnd = int(target['id'], 16)
+                      drv.win.user.SetForegroundWindow(hwnd)
+                      time.sleep(0.25)
+                      tree = drv.tree({'limit': 200})
+                      last_tree = tree
+                      if tree.get('performance', {}).get('engine') == 'windows_jab' and len(tree.get('nodes', [])) >= 4:
+                          labels = {n.get('label') or n.get('name') for n in tree['nodes']}
+                          texts = {n.get('text') for n in tree['nodes']}
+                          pwds = [n for n in tree['nodes'] if n.get('properties', {}).get('password')]
+                          print('JAB engine nodes:', len(tree['nodes']), 'labels:', sorted(x for x in labels if x), flush=True)
+                          assert 'Kira Action' in labels, f'Missing JButton in {labels}'
+                          assert 'Hello JAB' in texts or 'Hello JAB' in labels, f'Missing JTextField in {texts}/{labels}'
+                          assert pwds and all(p.get('text') == '' and p.get('name') == '' for p in pwds), f'Password not redacted: {pwds}'
+                          found_ok = True
+                          break
+                  time.sleep(0.3)
+              assert found_ok, f'Live JAB tree verification failed: {last_tree}'
+              print('LIVE_WINDOWS_JAB_SMOKE_PASSED', flush=True)
+          finally:
+              drv.close()
+          '@
+          $pyFile = Join-Path $dir "verify_jab.py"
+          Set-Content -Path $pyFile -Value $pySrc -Encoding UTF8
+          $proc = Start-Process -FilePath "java" -ArgumentList @("-cp", $dir, "JabSmoke") -PassThru
+          try {
+              & python $pyFile
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+              if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
       - name: Build iOS XCTest runner project
         if: matrix.runner == 'macos-15'
         run: |
