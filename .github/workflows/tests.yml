@@ -1,9 +1,9 @@
 name: Fast automation regressions
 on:
   push:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   pull_request:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -126,7 +126,7 @@ jobs:
           } finally {
               if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
           }
-      - name: Build iOS XCTest runner project
+      - name: Build iOS XCTest runner project and Simulator snapshot bridge
         if: matrix.runner == 'macos-15'
         run: |
           xcodebuild build-for-testing \
@@ -137,3 +137,6 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/uita-xctest-build" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
+          xcrun --sdk iphonesimulator clang -arch "$(uname -m)" -mios-simulator-version-min=15.0 \
+            -fobjc-arc -framework Foundation -framework CoreGraphics \
+            ios_sim_bridge/uita_sim_bridge.m -o "$RUNNER_TEMP/uita-sim-bridge-check"

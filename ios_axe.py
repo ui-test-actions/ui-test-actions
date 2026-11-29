@@ -308,7 +308,9 @@ class AxeSimulator:
         self.capture_size = None
         self.target_scope = {"scope": "active"}
         self._serve_proc = None
+        self._serve_buf = bytearray()
         self._serve_failed = False
+        self._serve_consecutive_timeouts = 0
         self._pid_cache = (0.0, {})
         self._device_meta_cache = None
         self._last_engine = "axe_oneshot"
@@ -332,34 +334,76 @@ class AxeSimulator:
         }
 
     @staticmethod
-    def _readline_bounded(stream, timeout_s):
-        """Read one line from a subprocess pipe without ever blocking past timeout_s."""
+    def _readline_bounded(stream, timeout_s, buf=None):
+        """Read one newline-terminated line using byte-level deadline reads.
+
+        Unlike select() + buffered stream.readline(), this enforces timeout_s across
+        partial replies and multi-chunk JSON lines so a stalled pipe can never hang.
+        """
+        if buf is None:
+            buf = bytearray()
+        nl = buf.find(b"\n")
+        if nl != -1:
+            line = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            return line.decode("utf-8", errors="replace")
         if timeout_s is not None and hasattr(stream, "fileno"):
             try:
                 fd = stream.fileno()
-                ready, _, _ = select.select([fd], [], [], max(0.05, float(timeout_s)))
-                if not ready:
-                    return None
             except (OSError, ValueError, TypeError):
-                pass
-        return stream.readline()
+                fd = None
+            if isinstance(fd, int) and fd >= 0:
+                deadline = time.monotonic() + max(0.05, float(timeout_s))
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    try:
+                        ready, _, _ = select.select([fd], [], [], remaining)
+                    except (OSError, ValueError, TypeError):
+                        break
+                    if not ready:
+                        return None
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        return None
+                    if not chunk:
+                        if buf:
+                            line = bytes(buf)
+                            buf.clear()
+                            return line.decode("utf-8", errors="replace")
+                        return ""
+                    buf.extend(chunk)
+                    nl = buf.find(b"\n")
+                    if nl != -1:
+                        line = bytes(buf[: nl + 1])
+                        del buf[: nl + 1]
+                        return line.decode("utf-8", errors="replace")
+        raw = stream.readline()
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace")
+        return raw
 
-    def _start_serve(self, timeout=5.0):
+    def _start_serve(self, timeout=4.0):
         if self._serve_failed or self._serve_proc and self._serve_proc.poll() is None:
             return
         try:
+            self._serve_buf = bytearray()
             proc = subprocess.Popen(
                 [self.binary, "serve", "--udid", self.mobile.device],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, bufsize=1,
+                bufsize=0,
             )
-            ready = self._readline_bounded(proc.stdout, timeout)
+            ready = self._readline_bounded(proc.stdout, timeout, self._serve_buf)
             if ready and '"ready"' in ready:
                 self._serve_proc = proc
                 return
             try:
                 proc.terminate()
-                proc.wait(timeout=1.5)
+                proc.wait(timeout=0.4)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
@@ -369,18 +413,26 @@ class AxeSimulator:
         except (OSError, subprocess.SubprocessError):
             self._serve_failed = True
 
-    def _axe_serve(self, *args, timeout=8.0):
-        self._start_serve()
+    def _axe_serve(self, *args, timeout=6.0):
+        self._start_serve(timeout=min(4.0, max(0.5, float(timeout))))
         if not self._serve_proc or self._serve_proc.poll() is not None:
             return None
         line = " ".join(shlex.quote(str(a)) for a in args) + "\n"
         try:
-            self._serve_proc.stdin.write(line)
-            self._serve_proc.stdin.flush()
-            reply = self._readline_bounded(self._serve_proc.stdout, timeout)
+            stdin = self._serve_proc.stdin
+            try:
+                stdin.write(line.encode("utf-8"))
+            except TypeError:
+                stdin.write(line)
+            stdin.flush()
+            reply = self._readline_bounded(self._serve_proc.stdout, timeout, self._serve_buf)
             if not reply:
+                self._serve_consecutive_timeouts += 1
                 self._reset_serve()
+                if self._serve_consecutive_timeouts >= 2:
+                    self._serve_failed = True
                 return None
+            self._serve_consecutive_timeouts = 0
             # AXe serve returns `axe.output.command-result` JSON envelopes:
             # {"schema": "...", "didError": false, "data": {"result": ...}}
             try:
@@ -405,37 +457,43 @@ class AxeSimulator:
     def _reset_serve(self):
         proc = self._serve_proc
         self._serve_proc = None
+        self._serve_buf = bytearray()
         if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin:
                     proc.stdin.close()
-                proc.wait(timeout=2)
+                proc.wait(timeout=0.35)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
                 except OSError:
                     pass
 
-    def _axe_oneshot(self, *args, timeout=12, stdin=None):
+    def _axe_oneshot(self, *args, timeout=10, stdin=None):
         self._last_engine = "axe_oneshot"
-        return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
+        return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=max(0.5, float(timeout)))
 
-    def axe(self, *args, timeout=12, stdin=None):
+    def axe(self, *args, timeout=10, stdin=None):
+        deadline = time.monotonic() + max(0.5, float(timeout))
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
-            served = self._axe_serve(*args, timeout=min(float(timeout), 8.0))
+            serve_timeout = min(max(0.5, float(timeout) * 0.6), 6.0)
+            served = self._axe_serve(*args, timeout=serve_timeout)
             if served is not None:
                 self._last_engine = "axe_serve"
                 return served
-        return self._axe_oneshot(*args, timeout=timeout, stdin=stdin)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.4:
+            raise subprocess.TimeoutExpired([self.binary, *args], timeout)
+        return self._axe_oneshot(*args, timeout=min(float(timeout), remaining), stdin=stdin)
 
-    def _pid_map(self, *, force=False):
+    def _pid_map(self, *, force=False, timeout=4.0):
         now = time.monotonic()
         cached_at, mapping = self._pid_cache
         if not force and now - cached_at < 15.0 and mapping:
             return mapping
         result = {}
         try:
-            out = self.mobile.simctl("spawn", "launchctl", "list", timeout=6).decode("utf-8", errors="replace")
+            out = self.mobile.simctl("spawn", "launchctl", "list", timeout=max(0.5, float(timeout))).decode("utf-8", errors="replace")
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) >= 3 and parts[0].isdigit():
@@ -448,7 +506,8 @@ class AxeSimulator:
                         m2 = re.match(r"application\.([A-Za-z0-9_.-]+?)\.\d+\.\d+$", label)
                         result[pid] = m2[1] if m2 else re.sub(r"\[.*$", "", label)
         except (OSError, RuntimeError, subprocess.SubprocessError):
-            pass
+            if mapping:
+                return mapping
         self._pid_cache = (now, result)
         return result
 
@@ -498,12 +557,20 @@ class AxeSimulator:
             return decoded
         return None
 
-    def observe(self, *, force_oneshot=False):
+    def observe(self, *, force_oneshot=False, timeout=10.0):
+        t_budget = max(1.0, float(timeout))
+        deadline = time.monotonic() + t_budget
         try:
-            source = self._axe_oneshot("describe-ui") if force_oneshot else self.axe("describe-ui")
+            source = self._axe_oneshot("describe-ui", timeout=t_budget) if force_oneshot else self.axe("describe-ui", timeout=t_budget)
+        except subprocess.TimeoutExpired as error:
+            self._reset_serve()
+            raise CommandError("driver_timeout", f"AXe describe-ui timed out after {t_budget:.1f}s: {error}", 504,
+                               details={"failed_stage": "axe_describe_ui", "timeout_s": round(t_budget, 2)},
+                               retryable=True, retry_after_ms=500) from None
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             self._reset_serve()
             raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
+                               details={"failed_stage": "axe_describe_ui"},
                                retryable=True, retry_after_ms=500) from None
         roots = None
         try:
@@ -513,14 +580,25 @@ class AxeSimulator:
         # If axe serve returned an unrecognized schema/empty payload, fall back cleanly to one-shot describe-ui!
         if roots is None and not force_oneshot and self._last_engine == "axe_serve":
             self._use_serve = False
+            rem = deadline - time.monotonic()
+            if rem <= 0.5:
+                raise CommandError("driver_timeout", "AXe describe-ui fallback exceeded deadline.", 504,
+                                   details={"failed_stage": "axe_describe_ui"},
+                                   retryable=True, retry_after_ms=500)
             try:
-                source = self._axe_oneshot("describe-ui")
+                source = self._axe_oneshot("describe-ui", timeout=rem)
                 roots = self._parse_roots(source)
+            except subprocess.TimeoutExpired as error:
+                raise CommandError("driver_timeout", f"AXe describe-ui timed out: {error}", 504,
+                                   details={"failed_stage": "axe_describe_ui"},
+                                   retryable=True, retry_after_ms=500) from None
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
+                                   details={"failed_stage": "axe_describe_ui"},
                                    retryable=True, retry_after_ms=500) from None
         if roots is None:
             raise CommandError("app_not_ready", "AXe did not return an active application hierarchy.", 503,
+                               details={"failed_stage": "axe_parse_roots"},
                                retryable=True, retry_after_ms=300)
         return roots
 
@@ -995,32 +1073,64 @@ class AxeSimulator:
         self._axe_oneshot("batch", "--step", step, "--step", step)
         return {"taps": 2, "x": int(x), "y": int(y), "method": "axe_batch_double_tap", "interval_ms": gap_ms}
 
+    @staticmethod
+    def _snapshot_budget_s(*, settle_poll=False):
+        if settle_poll:
+            return 8.0
+        raw = os.environ.get("UI_TEST_IOS_SNAPSHOT_BUDGET_MS")
+        if raw:
+            try:
+                return max(5.0, min(30.0, int(raw) / 1000.0))
+            except ValueError:
+                pass
+        return 22.0
+
     def _capture_tree_with_xctest(self, *, scope="active", window_filter=None, include_hidden=True,
                                   limit=2500, max_depth=48, force_xctest=False, settle_poll=False):
         t0 = time.monotonic()
+        budget_s = self._snapshot_budget_s(settle_poll=settle_poll)
+        deadline = t0 + budget_s
         stages_ms = {}
         roots = None
         engine = None
         bridge_has_remote = False
         observe_error = None
         if scope != "all" and getattr(self, "sim_bridge", None) is not None and self.sim_bridge.enabled:
-            tb0 = time.monotonic()
-            bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
-            stages_ms["sim_bridge_ms"] = round((time.monotonic() - tb0) * 1000, 2)
-            if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
-                roots = bresp["roots"]
-                bridge_has_remote = bool(bresp.get("hasRemote"))
-                engine = "ios_sim_bridge"
-                self._last_engine = engine
+            rem = deadline - time.monotonic()
+            if rem > 2.0:
+                tb0 = time.monotonic()
+                try:
+                    bresp = self.sim_bridge.snapshot(
+                        max_depth=max_depth,
+                        max_nodes=limit,
+                        deadline=min(deadline, tb0 + 3.5),
+                    )
+                except TypeError:
+                    bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
+                stages_ms["sim_bridge_ms"] = round((time.monotonic() - tb0) * 1000, 2)
+                if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
+                    roots = bresp["roots"]
+                    bridge_has_remote = bool(bresp.get("hasRemote"))
+                    engine = "ios_sim_bridge"
+                    self._last_engine = engine
         if roots is None:
             ta0 = time.monotonic()
+            rem = deadline - ta0
+            axe_timeout = min(10.0 if not settle_poll else 5.5, max(1.0, rem - (4.0 if getattr(self, "xctest", None) is not None else 0.5)))
             try:
-                roots = self.observe()
+                try:
+                    roots = self.observe(timeout=axe_timeout)
+                except TypeError:
+                    roots = self.observe()
                 engine = self._last_engine
             except CommandError as err:
                 stages_ms["axe_ms"] = round((time.monotonic() - ta0) * 1000, 2)
-                if getattr(self, "xctest", None) is None or err.code not in ("app_not_ready", "driver_not_ready"):
-                    raise
+                if getattr(self, "xctest", None) is None or err.code not in ("app_not_ready", "driver_not_ready", "driver_timeout"):
+                    details = dict(err.details or {})
+                    details["stages_ms"] = dict(stages_ms)
+                    details["budget_ms"] = int(budget_s * 1000)
+                    raise CommandError(err.code, str(err), err.status, details=details,
+                                       retryable=err.retryable, retry_after_ms=err.retry_after_ms) from None
                 observe_error = err
                 engine = "observe_failed"
             else:
@@ -1030,7 +1140,14 @@ class AxeSimulator:
         tree = None
         if roots is not None:
             tp0 = time.monotonic()
-            pid_map = self._pid_map(force=False)
+            rem_pid = deadline - tp0
+            if rem_pid >= 1.5:
+                try:
+                    pid_map = self._pid_map(force=False, timeout=min(3.0, rem_pid - 0.5))
+                except TypeError:
+                    pid_map = self._pid_map(force=False)
+            else:
+                pid_map = self._pid_cache[1] or {}
             stages_ms["pid_map_ms"] = round((time.monotonic() - tp0) * 1000, 2)
             tn0 = time.monotonic()
             tree = source_tree(
@@ -1077,10 +1194,11 @@ class AxeSimulator:
                         self._baseline_remote_pids = current_pairs
 
             should_probe_xctest = explicit_xctest or (not settle_poll and (bool(new_remote_bundles) or recent_remote))
-            if should_probe_xctest:
+            rem_xc = deadline - time.monotonic()
+            if should_probe_xctest and rem_xc >= 1.8:
                 tx0 = time.monotonic()
                 extra_bundles = (
-                    self._remote_candidate_bundles(force=explicit_xctest)
+                    self._remote_candidate_bundles(force=explicit_xctest and rem_xc >= 4.0)
                     if explicit_xctest or recent_remote
                     else new_remote_bundles
                 )
@@ -1091,8 +1209,11 @@ class AxeSimulator:
                             if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
                                 fg_bundle = w["owner_app"]
                                 break
-                    xc_budget = 3500 if (explicit_xctest or observe_error is not None) else 2000
-                    xc_timeout = 10.0 if (explicit_xctest or observe_error is not None) else 5.0
+                    rem_after_cand = max(1.2, deadline - time.monotonic())
+                    xc_budget = min(3500 if (explicit_xctest or observe_error is not None) else 2000,
+                                    max(500, int((rem_after_cand - 0.6) * 1000)))
+                    xc_timeout = min(10.0 if (explicit_xctest or observe_error is not None) else 5.0,
+                                     rem_after_cand)
                     xc_kwargs = dict(
                         bundle_id=fg_bundle,
                         limit=limit,
@@ -1144,9 +1265,25 @@ class AxeSimulator:
                         tree["performance"]["stages_ms"] = dict(stages_ms)
                         tree["performance"]["total_ms"] = round((time.monotonic() - t0) * 1000, 2)
                     print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
+            elif should_probe_xctest and tree is not None:
+                tree["performance"]["xctest_skipped"] = "snapshot_budget_exhausted"
+                tree["performance"]["stages_ms"] = dict(stages_ms)
+                tree["performance"]["total_ms"] = round((time.monotonic() - t0) * 1000, 2)
 
         if tree is None:
-            raise observe_error
+            err = observe_error or CommandError("driver_timeout", "iOS snapshot timed out.", 504, retryable=True, retry_after_ms=500)
+            details = dict(err.details or {})
+            details["stages_ms"] = dict(stages_ms)
+            details["budget_ms"] = int(budget_s * 1000)
+            details.setdefault("failed_stage", "xctest_fallback" if "xctest_ms" in stages_ms else "axe_describe_ui")
+            raise CommandError(
+                err.code,
+                str(err),
+                err.status,
+                details=details,
+                retryable=True if err.retryable is None else err.retryable,
+                retry_after_ms=err.retry_after_ms or 500,
+            ) from None
         return tree
 
     def wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=250):
