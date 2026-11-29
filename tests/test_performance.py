@@ -23,7 +23,7 @@ class NativeMetricsTest(unittest.TestCase):
             value = simulator_metrics(commands, "com.example.actual")
             process.assert_called_once_with(123)
         self.assertTrue(value["running"])
-        commands.assert_called_once_with("spawn", "launchctl", "list", timeout=7)
+        commands.assert_called_once_with("spawn", "launchctl", "list", timeout=14)
 
     def test_android_preserves_os_pss_rss_and_recent_cpu(self):
         shell = Mock(side_effect=[

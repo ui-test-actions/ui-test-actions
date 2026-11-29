@@ -254,7 +254,11 @@ final class UitaXCTestRunner: XCTestCase {
                 // UIAlertController is presented can trigger XCTest's automatic UI-interruption
                 // handler (dismissing the alert) followed by a second tap at the same (x, y) on the
                 // uncovered underlying screen.
-                if duration < 0.15 && count == 1,
+                // When target explicitly reports in_modal == false, skip modal queries and dispatch
+                // directly via SpringBoard screen coordinates so externally-launched Compose/UIKit
+                // apps reliably receive taps without XCTest quiescence drops.
+                let explicitNonModal = (targetInfo?["in_modal"] as? Bool) == false
+                if duration < 0.15 && count == 1 && !explicitNonModal,
                    let modalMatch = self.findModalButton(
                        bundleId: effectiveBundleId,
                        x: x,
@@ -270,7 +274,7 @@ final class UitaXCTestRunner: XCTestCase {
                         "label": modalMatch.label,
                     ]
                 } else {
-                    let (coord, method, resolvedBundle) = self.screenCoordinate(x: x, y: y, bundleId: effectiveBundleId)
+                    let (coord, method, resolvedBundle) = self.screenCoordinate(x: x, y: y)
                     dispatchMethod = method
                     targetBundleUsed = resolvedBundle
                     if duration >= 0.15 {
@@ -434,20 +438,9 @@ final class UitaXCTestRunner: XCTestCase {
     }
 
     private func screenCoordinate(x: Double, y: Double, bundleId: String = "") -> (XCUICoordinate, String, String) {
-        let pt = CGPoint(x: x, y: y)
-        if !bundleId.isEmpty && bundleId != "com.apple.springboard" {
-            let app = XCUIApplication(bundleIdentifier: bundleId)
-            if app.state == .runningForeground {
-                let f = app.frame
-                if f.origin.x.isFinite && f.origin.y.isFinite && f.size.width.isFinite && f.size.height.isFinite
-                    && f.size.width > 0 && f.size.height > 0
-                    && abs(f.origin.x) <= 1.0 && abs(f.origin.y) <= 1.0
-                    && f.insetBy(dx: -1.0, dy: -1.0).contains(pt) {
-                    let coord = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
-                    return (coord, "xcui_app_coordinate_tap", bundleId)
-                }
-            }
-        }
+        // Always anchor non-modal screen coordinates on SpringBoard: externally launched apps
+        // (simctl launch, including Compose Multiplatform / Skia MTKView apps) can drop taps
+        // when XCUICoordinate is rooted on XCUIApplication(bundleIdentifier: appBundleId).
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let coord = springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
         return (coord, "xcui_springboard_coordinate_tap", "com.apple.springboard")

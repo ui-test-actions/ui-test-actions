@@ -533,6 +533,86 @@ class DesktopDriver:
             setattr(self, attr, None)
             return None
 
+    def _linux_atspi_do_action(self, node_id, action_name="click", *, timeout=5.0):
+        """Invoke an AT-SPI Action on a live node via the persistent Linux AT-SPI worker."""
+        if self.win or self.ax:
+            return None
+        proc = getattr(self, "_linux_worker", None)
+        if proc is None or proc.poll() is not None:
+            proc = self._start_line_worker(
+                ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                ready_timeout=10.0,
+            )
+            self._linux_worker = proc
+        if proc is None:
+            return None
+        safe_id = str(node_id).strip()
+        safe_act = re.sub(r"[^a-zA-Z0-9_.-]", "", str(action_name or "click")) or "click"
+        try:
+            proc.stdin.write(f"DO_ACTION {safe_id} {safe_act}\n")
+            proc.stdin.flush()
+            if platform.system() != "Windows":
+                import select
+                if not select.select([proc.stdout], [], [], timeout)[0]:
+                    raise TimeoutError("Linux AT-SPI DO_ACTION timed out")
+            reply = proc.stdout.readline()
+            if not reply:
+                raise ConnectionResetError("Linux AT-SPI worker closed stdout")
+            parsed = json.loads(reply.lstrip("\ufeff"))
+            if isinstance(parsed, dict) and parsed.get("ok"):
+                return {
+                    "ok": True,
+                    "method": "linux_atspi_action",
+                    "action": parsed.get("action") or safe_act,
+                    "node_id": safe_id,
+                }
+            return None
+        except (OSError, ValueError, TimeoutError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            self._linux_worker = None
+            return None
+
+    @staticmethod
+    def _should_use_linux_atspi_action_click(node, snapshot=None, *, force=False):
+        if not isinstance(node, dict) or not str(node.get("id") or "").startswith("atspi:"):
+            return False
+        native = node.get("native") if isinstance(node.get("native"), dict) else {}
+        atspi_actions = native.get("atspi_actions") or node.get("actions") or []
+        action_lows = {str(a).strip().lower() for a in atspi_actions if a}
+        if not (action_lows & {"click", "press", "activate", "toggle", "jump"}):
+            return False
+        if force or os.environ.get("UI_TEST_LINUX_ATSPI_ACTION_CLICK") == "1":
+            return True
+        toolkit = str(native.get("toolkit") or "").lower()
+        owner = str(node.get("owner_app") or "").lower()
+        # Java ATK Wrapper (libatk-wrapper-java) shifts DESKTOP_COORDS/WINDOW_COORDS for nested
+        # Compose/Swing panes; always prefer AT-SPI Action.doAction("click") for Java/JAW toolkits.
+        if any(tok in toolkit for tok in ("jaw", "java", "swing", "awt", "compose")):
+            return True
+        if any(tok in owner for tok in ("java", "swing", "awt")):
+            return True
+        # Also use AT-SPI Action when a child node's reported bounds extend outside its root window bounds.
+        nb = node.get("bounds")
+        if isinstance(nb, dict) and isinstance(snapshot, dict):
+            roots = [n for n in (snapshot.get("nodes") or ()) if n.get("parent_id") is None and isinstance(n.get("bounds"), dict)]
+            if roots:
+                rb = roots[0]["bounds"]
+                cx = nb["x"] + nb["width"] // 2
+                cy = nb["y"] + nb["height"] // 2
+                if not (rb["x"] <= cx <= rb["x"] + rb["width"] and rb["y"] <= cy <= rb["y"] + rb["height"]):
+                    return True
+        return False
+
+    def try_semantic_click(self, node, snapshot=None, *, force=False):
+        """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper)."""
+        if not self.win and not self.ax:
+            if self._should_use_linux_atspi_action_click(node, snapshot, force=force):
+                return self._linux_atspi_do_action(node["id"], "click")
+        return None
+
     def tree(self, params=None):
         params = params or {}
         limit = max(1, min(int(params.get("limit") or 600), 2500))
@@ -1513,7 +1593,7 @@ class MacAccessibility:
             return {}
 
 
-def linux_tree(limit=300):
+def linux_tree(limit=300, *, ref_store=None):
     from collections import deque
 
     import pyatspi
@@ -1523,26 +1603,49 @@ def linux_tree(limit=300):
     try:
         desktop = pyatspi.Registry.getDesktop(0)
         for app in desktop:
+            app_name = ""
+            toolkit_name = ""
+            try:
+                app_name = str(getattr(app, "name", "") or "")
+            except Exception:
+                pass
+            try:
+                toolkit_name = str(getattr(app, "toolkitName", "") or "")
+            except Exception:
+                pass
             for window in app:
                 if window.getState().contains(pyatspi.STATE_SHOWING):
-                    roots.append(window)
+                    roots.append((window, app_name, toolkit_name))
     except Exception:
         raise RuntimeError("Could not query the Linux accessibility bus") from None
-    active = [window for window in roots if window.getState().contains(pyatspi.STATE_ACTIVE)]
+    active = [entry for entry in roots if entry[0].getState().contains(pyatspi.STATE_ACTIVE)]
     if active:
         roots = active
-    queue = deque((str(i), item) for i, item in enumerate(roots))
+    queue = deque((str(i), item, app_name, toolkit_name) for i, (item, app_name, toolkit_name) in enumerate(roots))
     nodes = []
     truncated = False
+    click_action_names = {"click", "press", "activate", "toggle", "jump"}
     # Visit the editor and sibling controls before large nested menu trees.
     while queue and len(nodes) < limit:
-        path, item = queue.popleft()
+        path, item, app_name, toolkit_name = queue.popleft()
         try:
             state = item.getState()
             role = item.getRoleName()
             protected = item.getRole() == pyatspi.ROLE_PASSWORD_TEXT
+            node_id = "atspi:" + path
+            atspi_actions = []
+            if not protected:
+                try:
+                    act_iface = item.queryAction()
+                    n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
+                    for ai in range(n_act):
+                        aname = act_iface.getName(ai)
+                        if aname:
+                            atspi_actions.append(str(aname))
+                except Exception:
+                    pass
             values = {
-                "id": "atspi:" + path, "role": role, "name": "" if protected else (item.name or "")[:512],
+                "id": node_id, "role": role, "name": "" if protected else (item.name or "")[:512],
                 "parent_id": "atspi:" + path.rsplit(".", 1)[0] if "." in path else None,
                 "text": "", "enabled": state.contains(pyatspi.STATE_ENABLED),
                 "visible": state.contains(pyatspi.STATE_SHOWING), "bounds": None,
@@ -1554,6 +1657,19 @@ def linux_tree(limit=300):
                     "password": protected,
                 },
             }
+            if app_name:
+                values["owner_app"] = app_name[:256]
+            if atspi_actions:
+                values["actions"] = atspi_actions
+                if any(a.lower() in click_action_names for a in atspi_actions):
+                    values["properties"]["clickable"] = True
+            native_meta = {}
+            if toolkit_name:
+                native_meta["toolkit"] = toolkit_name[:128]
+            if atspi_actions:
+                native_meta["atspi_actions"] = atspi_actions
+            if native_meta:
+                values["native"] = native_meta
             try:
                 rect = item.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
                 if values["visible"] and rect.width > 0 and rect.height > 0:
@@ -1569,7 +1685,9 @@ def linux_tree(limit=300):
                 room = limit - len(nodes) - len(queue) - 1
                 count = min(max(0, room), item.childCount)
                 truncated = truncated or count < item.childCount
-                queue.extend((f"{path}.{i}", item[i]) for i in range(count))
+                queue.extend((f"{path}.{i}", item[i], app_name, toolkit_name) for i in range(count))
+            if ref_store is not None:
+                ref_store[node_id] = item
             nodes.append(values)
         except Exception:
             # A dynamic application can remove a node while the tree is being read.
@@ -1577,11 +1695,83 @@ def linux_tree(limit=300):
     return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
 
+def _linux_atspi_perform_action(item, action_name="click"):
+    if item is None:
+        return {"ok": False, "error": "node_not_found"}
+    try:
+        act = item.queryAction()
+        n = min(int(getattr(act, "nActions", 0) or 0), 32)
+    except Exception:
+        return {"ok": False, "error": "no_action_interface"}
+    want = str(action_name or "click").strip().lower()
+    fallback_order = ("click", "press", "activate", "toggle", "jump")
+    chosen_idx = None
+    chosen_name = None
+    names = []
+    for idx in range(n):
+        try:
+            nm = str(act.getName(idx) or "")
+        except Exception:
+            nm = ""
+        names.append((idx, nm))
+        if nm.strip().lower() == want:
+            chosen_idx, chosen_name = idx, nm
+            break
+    if chosen_idx is None:
+        for cand in fallback_order:
+            for idx, nm in names:
+                if nm.strip().lower() == cand:
+                    chosen_idx, chosen_name = idx, nm
+                    break
+            if chosen_idx is not None:
+                break
+    if chosen_idx is None:
+        return {"ok": False, "error": "action_not_found"}
+    try:
+        ok = bool(act.doAction(chosen_idx))
+        return {"ok": ok, "action": chosen_name}
+    except Exception:
+        return {"ok": False, "error": "do_action_failed"}
+
+
+def _linux_resolve_node_by_path(node_id):
+    import pyatspi
+
+    raw = str(node_id or "").removeprefix("atspi:")
+    parts = [int(p) for p in raw.split(".") if p.isdigit()]
+    if not parts:
+        return None
+    roots = []
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+        for app in desktop:
+            for window in app:
+                if window.getState().contains(pyatspi.STATE_SHOWING):
+                    roots.append(window)
+    except Exception:
+        return None
+    active = [w for w in roots if w.getState().contains(pyatspi.STATE_ACTIVE)]
+    if active:
+        roots = active
+    if parts[0] >= len(roots):
+        return None
+    cur = roots[parts[0]]
+    for idx in parts[1:]:
+        try:
+            if idx >= cur.childCount:
+                return None
+            cur = cur[idx]
+        except Exception:
+            return None
+    return cur
+
+
 def linux_tree_serve():
     import sys
 
     import pyatspi  # noqa: F401 - warm import once for persistent worker
 
+    last_refs = {}
     sys.stdout.write("READY\n")
     sys.stdout.flush()
     for line in sys.stdin:
@@ -1590,12 +1780,27 @@ def linux_tree_serve():
             continue
         if cmd == "QUIT":
             break
-        limit = 300
         parts = cmd.split()
+        if parts[0] == "DO_ACTION" and len(parts) >= 2:
+            node_id = parts[1]
+            action_name = parts[2] if len(parts) >= 3 else "click"
+            item = last_refs.get(node_id)
+            if item is None:
+                item = _linux_resolve_node_by_path(node_id)
+            try:
+                payload = _linux_atspi_perform_action(item, action_name)
+                payload["node_id"] = node_id
+            except Exception:
+                payload = {"ok": False, "error": "do_action_exception", "node_id": node_id}
+            sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+            continue
+        limit = 300
         if len(parts) >= 2 and parts[0] == "SNAPSHOT" and parts[1].isdigit():
             limit = int(parts[1])
         try:
-            payload = linux_tree(limit=limit)
+            last_refs.clear()
+            payload = linux_tree(limit=limit, ref_store=last_refs)
         except Exception:
             payload = {"nodes": [], "truncated": False}
         sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
