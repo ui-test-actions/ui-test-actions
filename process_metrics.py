@@ -110,12 +110,40 @@ def android_metrics(shell, identifier):
 
 
 def simulator_metrics(simctl, identifier):
-    listings = simctl("spawn", "launchctl", "list", timeout=7).decode("utf-8", errors="replace")
+    from contract import CommandError
+
+    listings = None
+    last_timeout = None
+    for attempt, timeout_s in enumerate((14, 12)):
+        try:
+            listings = simctl("spawn", "launchctl", "list", timeout=timeout_s).decode("utf-8", errors="replace")
+            break
+        except subprocess.TimeoutExpired as exc:
+            last_timeout = exc
+            if attempt == 0:
+                continue
+    if listings is None:
+        raise CommandError(
+            "driver_timeout",
+            f"Simulator launchctl list timed out while checking '{identifier}'.",
+            504,
+            details={
+                "failed_stage": "simulator_launchctl_list",
+                "id": identifier,
+                "timeout_s": getattr(last_timeout, "timeout", 12),
+            },
+            retryable=True,
+            retry_after_ms=500,
+        ) from None
     process = re.search(rf"^(\d+)\s+-?\d+\s+UIKitApplication:{re.escape(identifier)}\[",
                         listings, re.MULTILINE)
     result = {"id": identifier, "running": process is not None, "source": "simulator:launchctl"}
     if process:
-        sample = mac_process(int(process[1]))
+        pid = int(process[1])
+        try:
+            sample = mac_process(pid)
+        except (OSError, subprocess.SubprocessError):
+            sample = {"pid": pid, "source": "simulator:launchctl"}
         if sample is None:
             result["running"] = False
         else:

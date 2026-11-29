@@ -159,11 +159,22 @@ class UI:
     def act(self, parameters):
         if "selector" not in parameters:
             return self.call(parameters["command"], parameters.get("params", {}))
-        selector = {**parameters["selector"], "visible": True, "enabled": True}
+        raw_selector = dict(parameters["selector"])
+        index = raw_selector.pop("index", None)
+        selector = {**raw_selector, "visible": True, "enabled": True}
         seen = self.call("element.find", {"selector": selector})
-        if seen["matched"] != 1:
-            raise ExplorationError(f"The click selector resolved to {seen['matched']} actionable elements.")
-        return self.call("element.click", {"id": seen["nodes"][0]["id"], "snapshot_id": seen["snapshot_id"]})
+        nodes = seen.get("nodes") or []
+        if index is not None:
+            if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index < len(nodes)):
+                raise ExplorationError(
+                    f"The click selector index {index} is out of range for {seen['matched']} actionable elements."
+                )
+            target = nodes[index]
+        else:
+            if seen["matched"] != 1:
+                raise ExplorationError(f"The click selector resolved to {seen['matched']} actionable elements.")
+            target = nodes[0]
+        return self.call("element.click", {"id": target["id"], "snapshot_id": seen["snapshot_id"]})
 
 
 class Exploration(UI):

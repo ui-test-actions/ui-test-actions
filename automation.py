@@ -364,7 +364,10 @@ class Automation:
                         err_obj = {"code": code, "message": message}
                     elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
                         code, message, status = "driver_timeout", "The platform command timed out.", 504
-                        err_obj = {"code": code, "message": message, "retryable": True}
+                        details = {"command": name, "failed_stage": type(error).__name__}
+                        if isinstance(error, subprocess.TimeoutExpired) and getattr(error, "timeout", None) is not None:
+                            details["timeout_s"] = error.timeout
+                        err_obj = {"code": code, "message": message, "retryable": True, "details": details}
                     else:
                         code, message, status = "driver_error", "The platform command failed.", 502
                         err_obj = {"code": code, "message": message}
@@ -1201,10 +1204,23 @@ class Automation:
             deadline = time.monotonic() + timeout_ms / 1000.0
             started = time.monotonic()
             last_obs = None
+            last_transient_error = None
             attempt = 0
             while True:
                 self.check_live()
-                obs = observe(force_refresh=(attempt > 0))
+                try:
+                    obs = observe(force_refresh=(attempt > 0))
+                    last_transient_error = None
+                except CommandError as err:
+                    attempt += 1
+                    if err.retryable and time.monotonic() < deadline:
+                        last_transient_error = err
+                        remaining = deadline - time.monotonic()
+                        if remaining > 0:
+                            retry_wait = (err.retry_after_ms / 1000.0) if err.retry_after_ms else interval
+                            time.sleep(min(remaining, max(interval, min(retry_wait, 1.0))))
+                            continue
+                    raise
                 attempt += 1
                 last_obs = obs
                 self.check_live()
@@ -1213,6 +1229,8 @@ class Automation:
                     return obs
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if last_obs is None and last_transient_error is not None:
+                        raise last_transient_error
                     elapsed = round((time.monotonic() - started) * 1000, 1)
                     if state != "absent" and last_obs["matched"] == 0:
                         raise CommandError(
@@ -1271,8 +1289,48 @@ class Automation:
             meta["bounds"] = dict(node["bounds"])
         return meta
 
-    def click_element(self, params):
-        node, current = self._resolve_target_node(params, require_actionable=True)
+    def click_element(self, params, *, force_semantic=False):
+        try_semantic_fn = getattr(self.driver, "try_semantic_click", None)
+        is_simple_click = (
+            params.get("button", "left") == "left"
+            and params.get("count", 1) == 1
+            and not params.get("hold_ms")
+        )
+        # Resolve target; if driver supports semantic Action clicks (e.g. Linux AT-SPI for
+        # Java ATK Wrapper / Compose whose reported extents can shift offscreen), allow
+        # semantic activation even if shifted bounds fall outside the clipped viewport.
+        try:
+            node, current = self._resolve_target_node(params, require_actionable=True)
+        except CommandError as err:
+            if not (callable(try_semantic_fn) and is_simple_click and err.code == "element_not_actionable"):
+                raise
+            node, current = self._resolve_target_node(params, require_actionable=False)
+            if not node.get("enabled", True) or not node.get("visible", True) or node.get("occluded"):
+                raise
+            self.check_live()
+            sem = try_semantic_fn(node, current, force=force_semantic)
+            if not (isinstance(sem, dict) and sem.get("ok")):
+                raise
+            self.snapshot = None
+            self.history.expire_refs()
+            b = node.get("bounds") or {}
+            tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
+            ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
+            self.trace.click(node, current["nodes"], tx, ty)
+            return sem
+
+        if callable(try_semantic_fn) and is_simple_click:
+            self.check_live()
+            sem = try_semantic_fn(node, current, force=force_semantic)
+            if isinstance(sem, dict) and sem.get("ok"):
+                self.snapshot = None
+                self.history.expire_refs()
+                b = node.get("bounds") or {}
+                tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
+                ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
+                self.trace.click(node, current["nodes"], tx, ty)
+                return sem
+
         x, y, _ = self._clipped_center(node)
         self.check_live()
         click_params = {"x": x, "y": y}
@@ -1437,7 +1495,8 @@ class Automation:
         args = params.get("args", {})
         target = {k: params[k] for k in ("id", "snapshot_id", "ref", "selector", "index") if k in params}
         if action == "click":
-            return self.click_element(target)
+            force_sem = str(args.get("method") or "").lower() in ("action", "atspi", "semantic", "jab")
+            return self.click_element(target, force_semantic=force_sem)
         if action == "long_click":
             return self.click_element({**target, "hold_ms": args.get("duration_ms", 800)})
         if action == "toggle":

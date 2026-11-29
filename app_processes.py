@@ -35,6 +35,16 @@ class DesktopApps:
                 raise ValueError("A configured desktop application working directory is unavailable.")
             self.apps[identifier] = ([binary, *argv[1:]], cwd)
 
+    @property
+    def supports_semantic_click_target(self):
+        return bool(getattr(self.driver, "supports_semantic_click_target", False))
+
+    def try_semantic_click(self, node, snapshot=None, *, force=False):
+        fn = getattr(self.driver, "try_semantic_click", None)
+        if callable(fn):
+            return fn(node, snapshot, force=force)
+        return None
+
     def capabilities(self):
         commands = set(self.driver.capabilities())
         if self.apps:

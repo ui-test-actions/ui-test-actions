@@ -469,14 +469,16 @@ class AxeSimulator:
                 except OSError:
                     pass
 
-    def _axe_oneshot(self, *args, timeout=10, stdin=None):
+    def _axe_oneshot(self, *args, timeout=14, stdin=None):
         self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=max(0.5, float(timeout)))
 
-    def axe(self, *args, timeout=10, stdin=None):
-        deadline = time.monotonic() + max(0.5, float(timeout))
+    def axe(self, *args, timeout=16, stdin=None):
+        total = max(1.0, float(timeout))
+        deadline = time.monotonic() + total
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
-            serve_timeout = min(max(0.5, float(timeout) * 0.6), 6.0)
+            # Give axe serve enough room for heavy UIKit menus/keyboards while reserving time for a one-shot fallback.
+            serve_timeout = min(max(1.0, total * 0.55), 10.0)
             served = self._axe_serve(*args, timeout=serve_timeout)
             if served is not None:
                 self._last_engine = "axe_serve"
@@ -484,7 +486,7 @@ class AxeSimulator:
         remaining = deadline - time.monotonic()
         if remaining <= 0.4:
             raise subprocess.TimeoutExpired([self.binary, *args], timeout)
-        return self._axe_oneshot(*args, timeout=min(float(timeout), remaining), stdin=stdin)
+        return self._axe_oneshot(*args, timeout=min(total, remaining), stdin=stdin)
 
     def _pid_map(self, *, force=False, timeout=4.0):
         now = time.monotonic()
@@ -948,15 +950,41 @@ class AxeSimulator:
         return None
 
     def _app_status_probe(self, identifier, *, force_oneshot=False):
-        from process_metrics import simulator_metrics
-        metrics = simulator_metrics(self.mobile.simctl, identifier)
+        from process_metrics import mac_process, simulator_metrics
+
+        metrics = None
+        try:
+            metrics = simulator_metrics(self.mobile.simctl, identifier)
+        except (CommandError, subprocess.TimeoutExpired, OSError, RuntimeError) as err:
+            # If simctl spawn launchctl list transiently timed out on a busy host, fall back to
+            # cached PID mapping (if still alive via mac_process) before surfacing driver_timeout.
+            cached_at, mapping = self._pid_cache
+            cached_pid = next((p for p, bid in mapping.items() if bid == identifier), None)
+            if cached_pid is not None and (time.monotonic() - cached_at) < 120.0:
+                try:
+                    sample = mac_process(cached_pid)
+                except (OSError, subprocess.SubprocessError):
+                    sample = None
+                if sample is not None:
+                    metrics = {"id": identifier, "running": True, **sample, "source": "pid_cache+macos:ps"}
+            if metrics is None:
+                if isinstance(err, CommandError):
+                    raise
+                raise CommandError(
+                    "driver_timeout" if isinstance(err, subprocess.TimeoutExpired) else "driver_not_ready",
+                    f"Unable to query simulator process status for '{identifier}': {err}",
+                    504 if isinstance(err, subprocess.TimeoutExpired) else 503,
+                    details={"failed_stage": "simulator_launchctl_list", "id": identifier},
+                    retryable=True,
+                    retry_after_ms=500,
+                ) from None
         pid = metrics.get("pid")
         foreground = False
         observed = not metrics["running"]
         source = "simctl" if not metrics["running"] else None
         if pid:
             try:
-                roots = self.observe(force_oneshot=force_oneshot)
+                roots = self.observe(force_oneshot=force_oneshot, timeout=14.0)
                 observed = True
                 source = "axe_oneshot" if force_oneshot else self._last_engine
                 foreground = any(root.get("pid") == pid for root in roots if isinstance(root, dict))
@@ -1076,14 +1104,14 @@ class AxeSimulator:
     @staticmethod
     def _snapshot_budget_s(*, settle_poll=False):
         if settle_poll:
-            return 8.0
+            return 10.0
         raw = os.environ.get("UI_TEST_IOS_SNAPSHOT_BUDGET_MS")
         if raw:
             try:
-                return max(5.0, min(30.0, int(raw) / 1000.0))
+                return max(5.0, min(32.0, int(raw) / 1000.0))
             except ValueError:
                 pass
-        return 22.0
+        return 26.0
 
     def _capture_tree_with_xctest(self, *, scope="active", window_filter=None, include_hidden=True,
                                   limit=2500, max_depth=48, force_xctest=False, settle_poll=False):
@@ -1116,7 +1144,9 @@ class AxeSimulator:
         if roots is None:
             ta0 = time.monotonic()
             rem = deadline - ta0
-            axe_timeout = min(10.0 if not settle_poll else 5.5, max(1.0, rem - (4.0 if getattr(self, "xctest", None) is not None else 0.5)))
+            has_xctest = getattr(self, "xctest", None) is not None
+            max_axe = (6.5 if settle_poll else (14.0 if has_xctest else 18.0))
+            axe_timeout = min(max_axe, max(1.0, rem - (4.0 if has_xctest else 0.5)))
             try:
                 try:
                     roots = self.observe(timeout=axe_timeout)

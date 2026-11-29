@@ -1558,7 +1558,7 @@ class TestIssue33StandaloneIosXctestModalActivation(unittest.TestCase):
                 "y": y,
                 "count": count,
                 "injected_touch_sequences": 1,
-                "dispatch_method": "xcui_modal_element_tap" if (target and target.get("in_modal")) else "xcui_app_coordinate_tap",
+                "dispatch_method": "xcui_modal_element_tap" if (target and target.get("in_modal")) else "xcui_springboard_coordinate_tap",
             }
 
         drv.client.tap = fake_tap
@@ -1616,7 +1616,7 @@ class TestIssue33StandaloneIosXctestModalActivation(unittest.TestCase):
         self.assertTrue(target["in_modal"])
         self.assertEqual(target["label"], "Cancel")
 
-        # Non-modal button click sends in_modal=False
+        # Non-modal button click sends in_modal=False and uses SpringBoard coordinate dispatch (#41)
         st2, rep2 = auto.execute({
             "request_id": "click-normal-btn-2",
             "command": "element.click",
@@ -1624,19 +1624,289 @@ class TestIssue33StandaloneIosXctestModalActivation(unittest.TestCase):
         })
         self.assertEqual(st2, 200)
         self.assertFalse(tap_calls[1][5]["in_modal"])
-        self.assertEqual(rep2["result"]["dispatch_method"], "xcui_app_coordinate_tap")
+        self.assertEqual(rep2["result"]["dispatch_method"], "xcui_springboard_coordinate_tap")
 
-    def test_xctest_runner_swift_implements_modal_element_activation_and_touch_telemetry(self):
+    def test_xctest_runner_swift_implements_modal_element_activation_and_springboard_non_modal_taps(self):
         src = (
             Path(__file__).resolve().parent.parent
             / "ios_xctest" / "RunnerTests" / "UitaXCTestRunner.swift"
         ).read_text(encoding="utf-8")
         self.assertIn("findModalButton(", src)
         self.assertIn('"xcui_modal_element_tap"', src)
-        self.assertIn('"xcui_app_coordinate_tap"', src)
+        self.assertIn('"xcui_springboard_coordinate_tap"', src)
+        self.assertIn("explicitNonModal", src)
         self.assertIn('"injected_touch_sequences"', src)
         self.assertIn('"dispatch_method"', src)
         self.assertIn("modalMatch.button.tap()", src)
+
+
+class TestIssue38IosAppStatusTimeoutAndFallback(unittest.TestCase):
+    def test_simulator_metrics_retries_timeout_and_raises_typed_driver_timeout_with_stage(self):
+        import subprocess
+        from contract import CommandError
+        from process_metrics import simulator_metrics
+
+        # Attempt 1 times out, attempt 2 succeeds
+        calls = []
+
+        def flaky_simctl(*args, timeout=None):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(["xcrun", "simctl"], timeout)
+            return b"4249\t0\tUIKitApplication:com.ukkera.pos.local[abcd]\n"
+
+        with patch("process_metrics.mac_process", return_value={"pid": 4249, "state": "S", "cpu_ms": 12.0, "rss_bytes": 1024}):
+            res = simulator_metrics(flaky_simctl, "com.ukkera.pos.local")
+        self.assertTrue(res["running"])
+        self.assertEqual(res["pid"], 4249)
+        self.assertEqual(calls, [14, 12])
+
+        # Persistent timeout must raise typed 504 CommandError with failed_stage
+        def always_timeout(*args, timeout=None):
+            raise subprocess.TimeoutExpired(["xcrun", "simctl"], timeout)
+
+        with self.assertRaises(CommandError) as ctx:
+            simulator_metrics(always_timeout, "com.ukkera.pos.local")
+        self.assertEqual(ctx.exception.code, "driver_timeout")
+        self.assertEqual(ctx.exception.status, 504)
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.details["failed_stage"], "simulator_launchctl_list")
+
+    def test_app_status_probe_uses_pid_cache_fallback_when_launchctl_times_out(self):
+        import subprocess
+
+        mobile = MagicMock()
+        mobile.device = "SIM-UDID"
+        mobile.app_ids = {"com.ukkera.pos.local"}
+        mobile.simctl.side_effect = subprocess.TimeoutExpired(["xcrun", "simctl"], 14)
+        with tempfile.NamedTemporaryFile() as fake_axe:
+            sim = AxeSimulator(fake_axe.name, mobile)
+            sim.sim_bridge.enabled = False
+            sim._pid_cache = (time.monotonic(), {4249: "com.ukkera.pos.local"})
+            sim.observe = MagicMock(return_value=[{"pid": 4249, "role": "Application", "frame": {"x": 0, "y": 0, "width": 393, "height": 852}}])
+            with patch("process_metrics.mac_process", return_value={"pid": 4249, "state": "S", "cpu_ms": 5.0, "rss_bytes": 2048}):
+                status = sim._app_status("com.ukkera.pos.local")
+        self.assertTrue(status["running"])
+        self.assertTrue(status["foreground"])
+        self.assertEqual(status["pid"], 4249)
+        self.assertEqual(status["state"], "foreground")
+
+
+class TestIssue39WorkflowReplaySelectorIndex(unittest.TestCase):
+    def test_ui_act_honors_selector_index_and_checks_bounds(self):
+        from explore import ExplorationError, UI
+
+        calls = []
+
+        class _FakeClient:
+            def command(self, name, params):
+                calls.append((name, params))
+                if name == "element.find":
+                    return {
+                        "ok": True,
+                        "result": {
+                            "matched": 3,
+                            "snapshot_id": "snap-idx-1",
+                            "nodes": [
+                                {"id": "n0", "role": "button", "label": "Set up provider"},
+                                {"id": "n1", "role": "button", "label": "Set up provider"},
+                                {"id": "n2", "role": "button", "label": "Set up provider"},
+                            ],
+                        },
+                    }
+                if name == "element.click":
+                    return {"ok": True, "result": {"ok": True, "clicked": params["id"]}}
+                raise AssertionError(name)
+
+        ui = UI(_FakeClient())
+        res = ui.act({"selector": {"label": "Set up provider", "index": 1}})
+        self.assertEqual(res["clicked"], "n1")
+        self.assertEqual(calls[0][1]["selector"], {"label": "Set up provider", "visible": True, "enabled": True})
+        self.assertEqual(calls[1], ("element.click", {"id": "n1", "snapshot_id": "snap-idx-1"}))
+
+        with self.assertRaises(ExplorationError):
+            ui.act({"selector": {"label": "Set up provider", "index": 5}})
+
+        with self.assertRaises(ExplorationError) as ctx:
+            ui.act({"selector": {"label": "Set up provider"}})
+        self.assertIn("resolved to 3 actionable elements", str(ctx.exception))
+
+
+class TestIssue40IosMenuKeyboardWaitRetry(unittest.TestCase):
+    def test_element_wait_retries_transient_retryable_driver_timeout_before_deadline(self):
+        from automation import Automation
+        from contract import CommandError
+
+        class _TransientTimeoutDriver:
+            def __init__(self):
+                self.calls = 0
+
+            def capabilities(self):
+                return {"tree.snapshot", "element.wait"}
+
+            def execute(self, command, params):
+                self.calls += 1
+                if self.calls == 1:
+                    raise CommandError(
+                        "driver_timeout",
+                        "AXe describe-ui timed out during UIMenu animation.",
+                        504,
+                        details={"failed_stage": "axe_describe_ui"},
+                        retryable=True,
+                        retry_after_ms=50,
+                    )
+                return {
+                    "nodes": [
+                        {"id": "m1", "parent_id": None, "role": "button", "label": "Load sample workspace",
+                         "text": "Load sample workspace", "visible": True, "enabled": True,
+                         "bounds": {"x": 150, "y": 240, "width": 200, "height": 44}},
+                    ],
+                    "truncated": False,
+                }
+
+        drv = _TransientTimeoutDriver()
+        session = MagicMock()
+        session.target = "ios"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (402, 874)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, rep = auto.execute({
+                "request_id": "wait-uimenu-1",
+                "command": "element.wait",
+                "params": {
+                    "selector": {"label": "Load sample workspace"},
+                    "state": "present",
+                    "timeout_ms": 5000,
+                },
+            })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["result"]["matched"], 1)
+        self.assertEqual(drv.calls, 2)
+
+
+class TestIssue42LinuxAtspiActionClick(unittest.TestCase):
+    def test_linux_atspi_action_click_used_for_java_atk_wrapper_and_preserves_gtk_coordinates(self):
+        from app_processes import DesktopApps
+        from automation import Automation
+        from desktop_driver import _linux_atspi_perform_action
+
+        # Unit test _linux_atspi_perform_action directly with a mock pyatspi Accessible
+        did = []
+
+        class _FakeActionIface:
+            nActions = 2
+
+            def getName(self, idx):
+                return ["focus", "click"][idx]
+
+            def doAction(self, idx):
+                did.append(idx)
+                return True
+
+        class _FakeAccessible:
+            def queryAction(self):
+                return _FakeActionIface()
+
+        act_res = _linux_atspi_perform_action(_FakeAccessible(), "click")
+        self.assertEqual(act_res, {"ok": True, "action": "click"})
+        self.assertEqual(did, [1])
+
+        # End-to-end Automation.click_element through DesktopApps(DesktopDriver)
+        drv = object.__new__(DesktopDriver)
+        drv.win = None
+        drv.ax = None
+        drv.jab = None
+        drv.target = "linux"
+        drv._win_worker = None
+        drv._linux_worker = None
+        drv.click = MagicMock(return_value=None)
+        drv.execute = MagicMock(side_effect=lambda cmd, p: (
+            drv._tree_payload if cmd == "tree.snapshot" else (drv.click(p) or {"ok": True})
+        ))
+        drv.capabilities = lambda: {"tree.snapshot", "pointer.click"}
+        drv._linux_atspi_do_action = MagicMock(return_value={
+            "ok": True, "method": "linux_atspi_action", "action": "click", "node_id": "atspi:0.1.0",
+        })
+        wrapper = DesktopApps(drv, "{}")
+
+        session = MagicMock()
+        session.target = "linux"
+        session.driver = wrapper
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1280, 800)
+        session.startup = {}
+        auto = Automation(session, wrapper)
+
+        # Case 1: Java ATK Wrapper node (even with shifted/offscreen bounds!) uses AT-SPI Action.doAction("click")
+        drv._tree_payload = {
+            "nodes": [
+                {"id": "atspi:0", "parent_id": None, "role": "frame", "name": "Kira", "visible": True, "enabled": True,
+                 "bounds": {"x": 152, "y": 100, "width": 970, "height": 650},
+                 "native": {"toolkit": "JAW"}},
+                {"id": "atspi:0.1.0", "parent_id": "atspi:0", "role": "push button",
+                 "name": "Model: Auto · no model. Change model",
+                 "label": "Model: Auto · no model. Change model",
+                 "visible": True, "enabled": True,
+                 "bounds": {"x": 1400, "y": 219, "width": 165, "height": 24},
+                 "actions": ["click"],
+                 "native": {"toolkit": "JAW", "atspi_actions": ["click"]},
+                 "properties": {"clickable": True}},
+            ],
+            "truncated": False,
+        }
+        st, rep = auto.execute({
+            "request_id": "jaw-click-1",
+            "command": "element.click",
+            "params": {"selector": {"label_contains": "Change model"}},
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["result"]["method"], "linux_atspi_action")
+        drv._linux_atspi_do_action.assert_called_once_with("atspi:0.1.0", "click")
+        drv.click.assert_not_called()
+
+        # Case 2: Standard GTK button inside window bounds continues using normal coordinate pointer.click
+        drv._linux_atspi_do_action.reset_mock()
+        drv._tree_payload = {
+            "nodes": [
+                {"id": "atspi:0", "parent_id": None, "role": "frame", "name": "GTK App", "visible": True, "enabled": True,
+                 "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+                 "native": {"toolkit": "gtk"}},
+                {"id": "atspi:0.0", "parent_id": "atspi:0", "role": "push button", "name": "Save", "label": "Save",
+                 "visible": True, "enabled": True,
+                 "bounds": {"x": 100, "y": 100, "width": 80, "height": 32},
+                 "actions": ["click"],
+                 "native": {"toolkit": "gtk", "atspi_actions": ["click"]},
+                 "properties": {"clickable": True}},
+            ],
+            "truncated": False,
+        }
+        st2, rep2 = auto.execute({
+            "request_id": "gtk-click-2",
+            "command": "element.click",
+            "params": {"selector": {"label": "Save"}},
+        })
+        self.assertEqual(st2, 200)
+        drv._linux_atspi_do_action.assert_not_called()
+        drv.click.assert_called_once()
+
+        # Case 3: Explicit element.perform_action {action: "click", args: {method: "action"}} forces AT-SPI Action on GTK too
+        drv._linux_atspi_do_action.return_value = {
+            "ok": True, "method": "linux_atspi_action", "action": "click", "node_id": "atspi:0.0",
+        }
+        st3, rep3 = auto.execute({
+            "request_id": "gtk-action-3",
+            "command": "element.perform_action",
+            "params": {"action": "click", "args": {"method": "action"}, "selector": {"label": "Save"}},
+        })
+        self.assertEqual(st3, 200)
+        self.assertEqual(rep3["result"]["method"], "linux_atspi_action")
+        drv._linux_atspi_do_action.assert_called_once_with("atspi:0.0", "click")
 
 
 class TestIssue29AndroidComposeDialogDismissWait(unittest.TestCase):
