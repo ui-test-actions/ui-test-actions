@@ -219,9 +219,10 @@ final class UitaXCTestRunner: XCTestCase {
                 let bundleId = query["bundle_id"] ?? self.defaultBundleId
                 let includeRemote = (query["include_remote"] ?? "1") != "0"
                 let maxDepth = Int(query["max_depth"] ?? "48") ?? 48
+                let budgetMs = Int(query["budget_ms"] ?? "2500") ?? 2500
                 let extraRaw = query["extra_bundles"] ?? ""
                 let extraBundles = extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles)
+                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles, budgetMs: budgetMs)
                 self.sendJSON(conn, status: 200, object: payload)
 
             case ("GET", "/screenshot"):
@@ -310,9 +311,10 @@ final class UitaXCTestRunner: XCTestCase {
         return springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
     }
 
-    private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = []) -> [String: Any] {
+    private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = [], budgetMs: Int = 2500) -> [String: Any] {
         let t0 = Date()
-        let budgetSeconds: TimeInterval = 6.5
+        let clampedBudgetMs = max(500, min(6000, budgetMs))
+        let budgetSeconds: TimeInterval = Double(clampedBudgetMs) / 1000.0
         var roots: [[String: Any]] = []
         var probedBundles: [String] = []
         var diagnostics: [String: Any] = [:]

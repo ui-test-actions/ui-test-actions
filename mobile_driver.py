@@ -1318,11 +1318,29 @@ class MobileDriver:
                     wait_idle_ms=wait_idle_ms,
                     max_depth=max_depth,
                 )
+                effective_filter = None if scope == "all" else window_filter
                 parsed = parse_daemon_tree(
                     raw,
-                    window_filter=None if scope == "all" else window_filter,
+                    window_filter=effective_filter,
                     include_hidden=include_hidden,
                 )
+                # If a previously targeted popup/dialog window disappeared, automatically clear stale
+                # target_scope window_id and re-parse against the live windows so element.wait recovers.
+                if (
+                    effective_filter
+                    and not parsed.get("nodes")
+                    and params.get("window_id") is None
+                    and self.target_scope.get("window_id") == effective_filter
+                ):
+                    live_ids = {w.get("id") for w in parsed.get("windows", [])}
+                    live_owners = {w.get("owner_app") for w in parsed.get("windows", [])}
+                    if effective_filter not in live_ids and effective_filter not in live_owners:
+                        self.target_scope.pop("window_id", None)
+                        parsed = parse_daemon_tree(
+                            raw,
+                            window_filter=self.target_scope.get("owner_app"),
+                            include_hidden=include_hidden,
+                        )
                 total_ms = round((time.monotonic() - t_start) * 1000, 2)
                 perf = parsed.get("performance") or {}
                 perf["transport_ms"] = round(

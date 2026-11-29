@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shlex
 import subprocess
 from tempfile import TemporaryDirectory
@@ -313,6 +314,8 @@ class AxeSimulator:
         self._last_engine = "axe_oneshot"
         self._active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
         self._use_serve = os.environ.get("UI_TEST_AXE_SERVE", "1") != "0"
+        self._baseline_remote_pids = None
+        self._last_remote_seen_at = 0.0
         self.sim_bridge = IosSimulatorSnapshotBridge(mobile.device)
 
     def capabilities(self):
@@ -328,7 +331,20 @@ class AxeSimulator:
             "app.terminate", "app.kill", "app.wait_ready",
         }
 
-    def _start_serve(self):
+    @staticmethod
+    def _readline_bounded(stream, timeout_s):
+        """Read one line from a subprocess pipe without ever blocking past timeout_s."""
+        if timeout_s is not None and hasattr(stream, "fileno"):
+            try:
+                fd = stream.fileno()
+                ready, _, _ = select.select([fd], [], [], max(0.05, float(timeout_s)))
+                if not ready:
+                    return None
+            except (OSError, ValueError, TypeError):
+                pass
+        return stream.readline()
+
+    def _start_serve(self, timeout=5.0):
         if self._serve_failed or self._serve_proc and self._serve_proc.poll() is None:
             return
         try:
@@ -337,16 +353,23 @@ class AxeSimulator:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, bufsize=1,
             )
-            ready = proc.stdout.readline()
+            ready = self._readline_bounded(proc.stdout, timeout)
             if ready and '"ready"' in ready:
                 self._serve_proc = proc
                 return
-            proc.terminate()
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             self._serve_failed = True
         except (OSError, subprocess.SubprocessError):
             self._serve_failed = True
 
-    def _axe_serve(self, *args):
+    def _axe_serve(self, *args, timeout=8.0):
         self._start_serve()
         if not self._serve_proc or self._serve_proc.poll() is not None:
             return None
@@ -354,9 +377,9 @@ class AxeSimulator:
         try:
             self._serve_proc.stdin.write(line)
             self._serve_proc.stdin.flush()
-            reply = self._serve_proc.stdout.readline()
+            reply = self._readline_bounded(self._serve_proc.stdout, timeout)
             if not reply:
-                self._serve_proc = None
+                self._reset_serve()
                 return None
             # AXe serve returns `axe.output.command-result` JSON envelopes:
             # {"schema": "...", "didError": false, "data": {"result": ...}}
@@ -376,7 +399,7 @@ class AxeSimulator:
                 return b"{}"
             return reply.encode("utf-8")
         except (OSError, BrokenPipeError):
-            self._serve_proc = None
+            self._reset_serve()
             return None
 
     def _reset_serve(self):
@@ -393,13 +416,13 @@ class AxeSimulator:
                 except OSError:
                     pass
 
-    def _axe_oneshot(self, *args, timeout=20, stdin=None):
+    def _axe_oneshot(self, *args, timeout=12, stdin=None):
         self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=timeout)
 
-    def axe(self, *args, timeout=20, stdin=None):
+    def axe(self, *args, timeout=12, stdin=None):
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
-            served = self._axe_serve(*args)
+            served = self._axe_serve(*args, timeout=min(float(timeout), 8.0))
             if served is not None:
                 self._last_engine = "axe_serve"
                 return served
@@ -429,9 +452,9 @@ class AxeSimulator:
         self._pid_cache = (now, result)
         return result
 
-    def _remote_candidate_bundles(self):
-        """Return currently running iOS UI view-service / system-sheet bundle IDs from launchctl."""
-        mapping = self._pid_map(force=True)
+    def _remote_candidate_entries(self, *, force=True):
+        """Return currently running iOS UI view-service / system-sheet (pid, bundle_id) pairs."""
+        mapping = self._pid_map(force=force)
         ui_keywords = (
             "documentsapp", "documentmanager", "fileproviderui", "docbrowser",
             "documentbrowser", "uiviewservice", "viewservice", "uiservice", "picker",
@@ -440,7 +463,7 @@ class AxeSimulator:
         )
         found = []
         seen = set()
-        for label in mapping.values():
+        for pid, label in mapping.items():
             clean = re.sub(r"\[.*$", "", str(label or "")).strip()
             low = clean.lower()
             if not low or "." not in low:
@@ -452,8 +475,12 @@ class AxeSimulator:
             if any(k in low for k in ui_keywords):
                 if clean not in seen:
                     seen.add(clean)
-                    found.append(clean)
+                    found.append((pid, clean))
         return found
+
+    def _remote_candidate_bundles(self, *, force=True):
+        """Return currently running iOS UI view-service / system-sheet bundle IDs from launchctl."""
+        return [bid for _, bid in self._remote_candidate_entries(force=force)]
 
     def _parse_roots(self, source):
         if len(source) > 4_000_000:
@@ -969,59 +996,94 @@ class AxeSimulator:
         return {"taps": 2, "x": int(x), "y": int(y), "method": "axe_batch_double_tap", "interval_ms": gap_ms}
 
     def _capture_tree_with_xctest(self, *, scope="active", window_filter=None, include_hidden=True,
-                                  limit=2500, max_depth=48, force_xctest=False):
+                                  limit=2500, max_depth=48, force_xctest=False, settle_poll=False):
         t0 = time.monotonic()
+        stages_ms = {}
         roots = None
         engine = None
         bridge_has_remote = False
         observe_error = None
         if scope != "all" and getattr(self, "sim_bridge", None) is not None and self.sim_bridge.enabled:
+            tb0 = time.monotonic()
             bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
+            stages_ms["sim_bridge_ms"] = round((time.monotonic() - tb0) * 1000, 2)
             if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
                 roots = bresp["roots"]
                 bridge_has_remote = bool(bresp.get("hasRemote"))
                 engine = "ios_sim_bridge"
                 self._last_engine = engine
         if roots is None:
+            ta0 = time.monotonic()
             try:
                 roots = self.observe()
                 engine = self._last_engine
             except CommandError as err:
+                stages_ms["axe_ms"] = round((time.monotonic() - ta0) * 1000, 2)
                 if getattr(self, "xctest", None) is None or err.code not in ("app_not_ready", "driver_not_ready"):
                     raise
                 observe_error = err
                 engine = "observe_failed"
+            else:
+                stages_ms["axe_ms"] = round((time.monotonic() - ta0) * 1000, 2)
 
         t1 = time.monotonic()
         tree = None
         if roots is not None:
+            tp0 = time.monotonic()
+            pid_map = self._pid_map(force=False)
+            stages_ms["pid_map_ms"] = round((time.monotonic() - tp0) * 1000, 2)
+            tn0 = time.monotonic()
             tree = source_tree(
                 roots, self.viewport, limit=limit,
-                pid_map=self._pid_map(), include_hidden=include_hidden,
+                pid_map=pid_map, include_hidden=include_hidden,
                 window_filter=None if scope == "all" else window_filter,
             )
             t2 = time.monotonic()
+            stages_ms["normalize_ms"] = round((t2 - tn0) * 1000, 2)
             tree["performance"] = {
                 "engine": engine,
                 "extract_ms": round((t1 - t0) * 1000, 2),
-                "normalize_ms": round((t2 - t1) * 1000, 2),
+                "normalize_ms": stages_ms["normalize_ms"],
                 "total_ms": round((t2 - t0) * 1000, 2),
                 "cache_hit": False,
+                "stages_ms": dict(stages_ms),
             }
 
         if getattr(self, "xctest", None) is not None:
             from ios_xctest import looks_like_remote_ios_sheet
-            extra_bundles = self._remote_candidate_bundles()
-            should_probe_xctest = (
+            explicit_xctest = (
                 observe_error is not None
                 or force_xctest
                 or scope == "all"
                 or bool(window_filter)
                 or bridge_has_remote
                 or (tree is not None and looks_like_remote_ios_sheet(tree))
-                or bool(extra_bundles)
             )
+            new_remote_bundles = []
+            recent_remote = (time.monotonic() - getattr(self, "_last_remote_seen_at", 0.0)) <= 10.0
+            if not explicit_xctest and not settle_poll:
+                # Only trigger opportunistic XCTest escalation on ordinary scope="active" snapshots
+                # when a NEW remote UIViewService PID appears beyond the initial idle baseline
+                # (or shortly after a remote sheet was actively observed). Idle background daemons
+                # sitting in launchctl must NEVER stall ordinary snapshots or settle polls!
+                entries = self._remote_candidate_entries(force=False)
+                current_pairs = set(entries)
+                if getattr(self, "_baseline_remote_pids", None) is None:
+                    self._baseline_remote_pids = current_pairs
+                else:
+                    delta = current_pairs - self._baseline_remote_pids
+                    if delta:
+                        new_remote_bundles = [bid for _, bid in delta]
+                        self._baseline_remote_pids = current_pairs
+
+            should_probe_xctest = explicit_xctest or (not settle_poll and (bool(new_remote_bundles) or recent_remote))
             if should_probe_xctest:
+                tx0 = time.monotonic()
+                extra_bundles = (
+                    self._remote_candidate_bundles(force=explicit_xctest)
+                    if explicit_xctest or recent_remote
+                    else new_remote_bundles
+                )
                 try:
                     fg_bundle = self._active_bundle_id
                     if tree is not None:
@@ -1029,8 +1091,9 @@ class AxeSimulator:
                             if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
                                 fg_bundle = w["owner_app"]
                                 break
-                    xc_tree = self.xctest.snapshot(
-                        self.viewport,
+                    xc_budget = 3500 if (explicit_xctest or observe_error is not None) else 2000
+                    xc_timeout = 10.0 if (explicit_xctest or observe_error is not None) else 5.0
+                    xc_kwargs = dict(
                         bundle_id=fg_bundle,
                         limit=limit,
                         include_hidden=include_hidden,
@@ -1039,11 +1102,20 @@ class AxeSimulator:
                         extra_bundles=extra_bundles,
                         window_filter=None if scope == "all" else window_filter,
                     )
+                    if hasattr(self.xctest, "snapshot_raw"):
+                        xc_kwargs["budget_ms"] = xc_budget
+                        xc_kwargs["timeout"] = xc_timeout
+                    xc_tree = self.xctest.snapshot(self.viewport, **xc_kwargs)
+                    stages_ms["xctest_ms"] = round((time.monotonic() - tx0) * 1000, 2)
                     xc_probed = xc_tree.get("performance", {}).get("probed_bundles") or []
                     xc_has_remote = (
                         len(xc_probed) > 1
                         or any(w.get("is_remote") or w.get("modal") for w in (xc_tree.get("windows") or ()))
                     )
+                    if xc_has_remote:
+                        self._last_remote_seen_at = time.monotonic()
+                    elif recent_remote:
+                        self._last_remote_seen_at = 0.0
                     if xc_tree.get("nodes") or xc_tree.get("windows"):
                         if (
                             observe_error is not None
@@ -1054,14 +1126,23 @@ class AxeSimulator:
                             or (tree is not None and looks_like_remote_ios_sheet(tree))
                             or xc_has_remote
                         ):
-                            xc_tree.setdefault("performance", {})["escalated_from"] = engine
-                            xc_tree["performance"]["extra_bundles"] = extra_bundles
+                            perf = xc_tree.setdefault("performance", {})
+                            perf["escalated_from"] = engine
+                            perf["extra_bundles"] = extra_bundles
+                            perf["stages_ms"] = dict(stages_ms)
+                            perf["total_ms"] = round((time.monotonic() - t0) * 1000, 2)
                             if observe_error is not None:
-                                xc_tree["performance"]["recovered_from_error"] = observe_error.code
+                                perf["recovered_from_error"] = observe_error.code
                             return xc_tree
+                    if tree is not None:
+                        tree["performance"]["stages_ms"] = dict(stages_ms)
+                        tree["performance"]["total_ms"] = round((time.monotonic() - t0) * 1000, 2)
                 except (OSError, RuntimeError, ValueError) as xc_err:
+                    stages_ms["xctest_ms"] = round((time.monotonic() - tx0) * 1000, 2)
                     if tree is not None:
                         tree["performance"]["xctest_error"] = str(xc_err)
+                        tree["performance"]["stages_ms"] = dict(stages_ms)
+                        tree["performance"]["total_ms"] = round((time.monotonic() - t0) * 1000, 2)
                     print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
 
         if tree is None:
@@ -1155,6 +1236,7 @@ class AxeSimulator:
                 limit=params.get("limit", 2500),
                 max_depth=params.get("max_depth", 48),
                 force_xctest=(scope == "all"),
+                settle_poll=bool(params.get("_settle_poll")),
             )
         if command == "ui.windows":
             tree = self._capture_tree_with_xctest(scope="all", force_xctest=True, max_depth=16)

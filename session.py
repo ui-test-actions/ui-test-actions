@@ -870,6 +870,14 @@ def main(control):
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease) as session:
                 session.startup = startup_observation
+                if target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
+                    try:
+                        from desktop_driver import dismiss_macos_host_network_prompt
+                        if dismiss_macos_host_network_prompt(driver=driver):
+                            startup_observation["dismissed_host_network_prompt"] = True
+                            print("Dismissed macOS runner Python local-network prompt.", flush=True)
+                    except Exception:
+                        pass
                 cancelled = (control / "stop").exists
                 _initial_capture(session, startup, cancelled)
                 serving = threading.Thread(target=session.serve_forever, daemon=True)
