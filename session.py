@@ -297,6 +297,12 @@ class Session(ThreadingHTTPServer):
 
     def capture(self):
         from struct import unpack
+        if self.target == "macos" and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
+            try:
+                from desktop_driver import dismiss_macos_host_network_prompt
+                dismiss_macos_host_network_prompt(driver=self.automation.driver, fast_check=True)
+            except Exception:
+                pass
         png = self.backend.capture()
         if not png.startswith(b"\x89PNG\r\n\x1a\n"):
             raise RuntimeError("Backend returned an invalid PNG")
@@ -886,6 +892,14 @@ def main(control):
                     address = transport.start(session, cancelled)
                     if cancelled():
                         raise RuntimeError("Session startup was cancelled.")
+                    if target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
+                        try:
+                            from desktop_driver import dismiss_macos_host_network_prompt
+                            if dismiss_macos_host_network_prompt(driver=driver, fast_check=True):
+                                startup_observation["dismissed_host_network_prompt"] = True
+                                print("Dismissed macOS runner Python local-network prompt after transport start.", flush=True)
+                        except Exception:
+                            pass
                     session.control_dir = control
                     session.deadline = time.monotonic() + duration * 60
                     max_dur = min(180, max(duration, int(os.environ.get("UI_TEST_MAX_DURATION", str(min(180, duration + 60))))))

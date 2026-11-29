@@ -581,6 +581,13 @@ class DesktopDriver:
                     )
         elif self.ax:
             data = self.ax.tree(limit=limit)
+            if (
+                os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0"
+                and isinstance(data, dict)
+                and _find_macos_host_network_prompt_deny_button(data.get("nodes") or ()) is not None
+            ):
+                if dismiss_macos_host_network_prompt(ax=self.ax, driver=self, nodes=data.get("nodes")):
+                    data = self.ax.tree(limit=limit)
             t1 = time.monotonic()
             engine = "macos_ax"
         else:
@@ -1061,16 +1068,18 @@ class MacAccessibility:
                     pass
         return merged
 
-    def tree(self, limit=600):
+    def tree(self, limit=600, *, pid=None):
         from collections import deque
 
         limit = max(1, min(int(limit or 600), 2500))
         with self.objc.autorelease_pool():
-            readings = self._frontmost_readings()
-            pid = readings["pid"]
+            owner_app = ""
             if pid is None:
-                return {"nodes": [], "truncated": False}
-            owner_app = str(readings.get("name") or "")
+                readings = self._frontmost_readings()
+                pid = readings["pid"]
+                if pid is None:
+                    return {"nodes": [], "truncated": False}
+                owner_app = str(readings.get("name") or "")
             if not owner_app:
                 try:
                     ra_cls = getattr(self.appkit, "NSRunningApplication", None)
@@ -1593,35 +1602,29 @@ def linux_tree_serve():
         sys.stdout.flush()
 
 
-def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None):
-    """Safely deny the macOS runner's 'Allow Python to find devices on local networks?' system prompt.
+def _unwrap_desktop_driver(driver):
+    """Unwrap DesktopApps / SimulatorDriver wrappers to reach the underlying DesktopDriver."""
+    cur = driver
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if hasattr(cur, "ax") or hasattr(cur, "win"):
+            return cur
+        nxt = getattr(cur, "driver", None) or getattr(cur, "window", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return driver
 
-    Only acts when the foreground macOS AX tree specifically displays a local-network prompt for
-    Python with a visible 'Don't Allow' / 'Don’t Allow' button, never touching user-app dialogs.
-    """
-    if ax is None and driver is not None:
-        ax = getattr(driver, "ax", None) or getattr(getattr(driver, "window", None), "ax", None)
-    if ax is None:
-        if platform.system() != "Darwin":
-            return False
-        try:
-            from ApplicationServices import AXIsProcessTrusted
-            if not AXIsProcessTrusted():
-                return False
-            ax = MacAccessibility()
-        except Exception:
-            return False
-    try:
-        snap = ax.tree(limit=120)
-    except Exception:
-        return False
-    nodes = snap.get("nodes") or []
+
+def _find_macos_host_network_prompt_deny_button(nodes):
+    """Return the 'Don't Allow' button node if nodes represent macOS's runner Python local-network prompt."""
     if not nodes:
-        return False
+        return None
     has_python_lan_prompt = False
     deny_btn = None
     for n in nodes:
-        if not n.get("visible", True):
+        if not isinstance(n, dict) or not n.get("visible", True):
             continue
         role = str(n.get("role") or "").lower()
         lbl = str(n.get("label") or n.get("name") or n.get("text") or "").strip()
@@ -1632,30 +1635,109 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None):
         if role == "button" and n.get("enabled", True) and n.get("bounds"):
             if low in ("don’t allow", "don't allow"):
                 deny_btn = n
-    if not has_python_lan_prompt or deny_btn is None:
+    return deny_btn if (has_python_lan_prompt and deny_btn is not None) else None
+
+
+def _find_macos_usernotificationcenter_pid(ax=None):
+    """Fast (<1ms) check returning UserNotificationCenter's PID if it owns the foreground or an on-screen alert window."""
+    if ax is not None and hasattr(ax, "_frontmost_readings"):
+        try:
+            readings = ax._frontmost_readings()
+            name = str((readings or {}).get("name") or "").lower()
+            if "usernotificationcenter" in name and readings.get("pid"):
+                return int(readings["pid"])
+        except Exception:
+            pass
+    if platform.system() != "Darwin":
+        return None
+    try:
+        import Quartz
+        opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+        wins = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or ()
+        for w in wins:
+            owner = str(w.get("kCGWindowOwnerName") or "").lower()
+            layer = int(w.get("kCGWindowLayer") or 0)
+            if "usernotificationcenter" in owner and layer >= 0:
+                b = w.get("kCGWindowBounds") or {}
+                if float(b.get("Width") or 0) >= 120 and float(b.get("Height") or 0) >= 80:
+                    pid = w.get("kCGWindowOwnerPID")
+                    return int(pid) if pid else -1
+    except Exception:
+        pass
+    return None
+
+
+def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, nodes=None, fast_check=False):
+    """Safely deny the macOS runner's 'Allow Python to find devices on local networks?' system prompt.
+
+    Only acts when the macOS AX tree specifically displays a local-network prompt for Python
+    with a visible 'Don't Allow' / 'Don’t Allow' button, never touching user-app dialogs.
+    """
+    raw_driver = _unwrap_desktop_driver(driver)
+    if ax is None and raw_driver is not None:
+        ax = getattr(raw_driver, "ax", None) or getattr(getattr(raw_driver, "window", None), "ax", None)
+    unc_pid = _find_macos_usernotificationcenter_pid(ax) if nodes is None else None
+    if fast_check and nodes is None and unc_pid is None:
+        return False
+    if nodes is None:
+        if ax is None:
+            if platform.system() != "Darwin":
+                return False
+            try:
+                from ApplicationServices import AXIsProcessTrusted
+                if not AXIsProcessTrusted():
+                    return False
+                ax = MacAccessibility()
+            except Exception:
+                return False
+        try:
+            snap = ax.tree(limit=120)
+        except Exception:
+            snap = {}
+        nodes = snap.get("nodes") or []
+        if _find_macos_host_network_prompt_deny_button(nodes) is None and unc_pid and unc_pid > 0:
+            try:
+                snap = ax.tree(limit=120, pid=unc_pid)
+                nodes = snap.get("nodes") or []
+            except Exception:
+                pass
+    deny_btn = _find_macos_host_network_prompt_deny_button(nodes)
+    if deny_btn is None:
         return False
     b = deny_btn["bounds"]
     cx, cy = b["x"] + b["width"] // 2, b["y"] + b["height"] // 2
     if click_fn is not None:
         click_fn(cx, cy)
         return True
-    if driver is not None and hasattr(driver, "click"):
-        driver.click({"x": cx, "y": cy})
-        time.sleep(0.25)
-        return True
-    if driver is not None and hasattr(driver, "window") and hasattr(driver.window, "click"):
-        driver.window.click({"x": cx, "y": cy})
-        time.sleep(0.25)
-        return True
-    try:
-        import Quartz
-        for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
-            ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (cx, cy), Quartz.kCGMouseButtonLeft)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-        time.sleep(0.25)
-        return True
-    except Exception:
-        return False
+    clicked = False
+    if raw_driver is not None and hasattr(raw_driver, "click"):
+        raw_driver.click({"x": cx, "y": cy})
+        clicked = True
+    elif raw_driver is not None and hasattr(raw_driver, "window") and hasattr(raw_driver.window, "click"):
+        raw_driver.window.click({"x": cx, "y": cy})
+        clicked = True
+    else:
+        try:
+            import Quartz
+            for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+                ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (cx, cy), Quartz.kCGMouseButtonLeft)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            clicked = True
+        except Exception:
+            return False
+    if clicked:
+        # Wait briefly for UserNotificationCenter's alert fade-out before returning to capture/snapshot.
+        deadline = time.monotonic() + 0.6
+        time.sleep(0.2)
+        while ax is not None and time.monotonic() < deadline:
+            try:
+                after = ax.tree(limit=60)
+                if _find_macos_host_network_prompt_deny_button(after.get("nodes") or ()) is None:
+                    break
+            except Exception:
+                break
+            time.sleep(0.1)
+    return clicked
 
 
 if __name__ == "__main__":

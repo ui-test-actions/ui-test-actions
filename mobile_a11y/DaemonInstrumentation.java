@@ -142,7 +142,21 @@ public final class DaemonInstrumentation extends Instrumentation {
             if (readPool != null) {
                 readPool.shutdownNow();
             }
-            finish(0, new Bundle());
+            if (automation != null) {
+                try {
+                    automation.setOnAccessibilityEventListener(null);
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                finish(0, new Bundle());
+            } catch (Throwable ignored) {
+                // During session teardown (e.g. adb shell am instrument exit), the host
+                // IUiAutomationConnection binder may already be dead, causing
+                // UiAutomation.disconnect() inside Instrumentation.finish() to throw
+                // RuntimeException(DeadObjectException). Swallow it so the instrumentation
+                // thread exits cleanly without logging a FATAL EXCEPTION to crash logcat.
+            }
         }
     }
 

@@ -1808,6 +1808,89 @@ class TestIssue30MacOSHostNetworkPromptAndAlertText(unittest.TestCase):
         self.assertFalse(dismiss_macos_host_network_prompt(ax=fake_ax, click_fn=lambda x, y: clicked.append((x, y))))
         self.assertEqual(clicked, [])
 
+    def test_delayed_macos_prompt_dismissed_via_desktop_apps_wrapper_tree_and_screenshot(self):
+        from app_processes import DesktopApps
+        from desktop_driver import dismiss_macos_host_network_prompt
+
+        prompt_nodes = [
+            {"id": "mac:4539:0", "role": "window", "name": "alert", "visible": True, "enabled": True,
+             "owner_app": "UserNotificationCenter", "bounds": {"x": 380, "y": 240, "width": 260, "height": 220}},
+            {"id": "mac:4539:0.1", "role": "statictext", "name": "Allow “Python” to find devices on local networks?",
+             "visible": True, "enabled": True, "owner_app": "UserNotificationCenter",
+             "bounds": {"x": 400, "y": 270, "width": 220, "height": 40}},
+            {"id": "mac:4539:0.3", "role": "button", "name": "Don’t Allow", "visible": True, "enabled": True,
+             "owner_app": "UserNotificationCenter", "bounds": {"x": 400, "y": 400, "width": 100, "height": 32}},
+        ]
+        app_nodes = [
+            {"id": "mac:5000:0", "role": "window", "name": "Kira", "visible": True, "enabled": True,
+             "owner_app": "Kira", "bounds": {"x": 0, "y": 0, "width": 1024, "height": 768}},
+            {"id": "mac:5000:0.1", "role": "button", "name": "New chat", "visible": True, "enabled": True,
+             "owner_app": "Kira", "bounds": {"x": 20, "y": 100, "width": 160, "height": 40}},
+        ]
+
+        # DesktopDriver.tree() must auto-dismiss a delayed prompt and re-snapshot the underlying app!
+        drv = object.__new__(DesktopDriver)
+        drv.win = None
+        drv.jab = None
+        drv._win_worker = None
+        drv._linux_worker = None
+        drv.ax = MagicMock()
+        drv.ax.tree.side_effect = [
+            {"nodes": prompt_nodes, "truncated": False},
+            {"nodes": app_nodes, "truncated": False},
+            {"nodes": app_nodes, "truncated": False},
+        ]
+        clicks = []
+        drv.click = lambda p: clicks.append((p["x"], p["y"]))
+
+        with patch("desktop_driver.time.sleep", return_value=None):
+            res = drv.tree({"limit": 200})
+        self.assertEqual(clicks, [(450, 416)])
+        self.assertEqual(res["nodes"][0]["owner_app"], "Kira")
+
+        # Unwrapping DesktopApps(DesktopDriver) must reach drv.ax and drv.click (including fast_check=True)!
+        wrapper = DesktopApps(drv, "{}")
+        clicks.clear()
+        drv.ax._frontmost_readings.return_value = {"pid": 4539, "name": "UserNotificationCenter"}
+        drv.ax.tree.side_effect = [
+            {"nodes": prompt_nodes, "truncated": False},
+            {"nodes": app_nodes, "truncated": False},
+        ]
+        with patch("desktop_driver.time.sleep", return_value=None):
+            self.assertTrue(dismiss_macos_host_network_prompt(driver=wrapper, fast_check=True))
+        self.assertEqual(clicks, [(450, 416)])
+
+        # Session.capture() on macos invokes fast_check dismissal before grabbing the PNG!
+        sess = object.__new__(Session)
+        sess.target = "macos"
+        sess.backend = _DummyBackend()
+        sess.automation = MagicMock(driver=wrapper)
+        sess.size = (0, 0)
+        clicks.clear()
+        drv.ax.tree.side_effect = [
+            {"nodes": prompt_nodes, "truncated": False},
+            {"nodes": app_nodes, "truncated": False},
+        ]
+        with patch("desktop_driver.time.sleep", return_value=None):
+            png = sess.capture()
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(clicks, [(450, 416)])
+
+
+class TestIssue36AndroidDaemonDisconnectTeardown(unittest.TestCase):
+    def test_daemon_java_guards_instrumentation_finish_against_dead_uiautomation_binder(self):
+        src = (
+            Path(__file__).resolve().parent.parent
+            / "mobile_a11y" / "DaemonInstrumentation.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("automation.setOnAccessibilityEventListener(null);", src)
+        self.assertIn("finish(0, new Bundle());", src)
+        # Ensure finish(0, new Bundle()) is inside a try/catch block so DeadObjectException is never fatal
+        idx = src.index("finish(0, new Bundle());")
+        surrounding = src[max(0, idx - 120) : idx + 120]
+        self.assertIn("try {", surrounding)
+        self.assertIn("catch (Throwable", surrounding)
+
 
 class TestIssue31WindowsJavaAccessBridge(unittest.TestCase):
     def test_walk_jab_tree_maps_compose_swing_roles_states_password_and_releases_objects(self):
