@@ -1909,6 +1909,146 @@ class TestIssue42LinuxAtspiActionClick(unittest.TestCase):
         drv._linux_atspi_do_action.assert_called_once_with("atspi:0.0", "click")
 
 
+class TestIssue44IosSharePopoverOutsideTap(unittest.TestCase):
+    def test_share_popover_outside_tap_avoids_activity_rows_and_uses_upper_backdrop(self):
+        from automation import Automation
+
+        clicks = []
+        dismissed = {"flag": False}
+
+        class _SharePopoverDriver:
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "alert.present", "alert.dismiss"}
+
+            def execute(self, command, params):
+                if command == "pointer.click":
+                    clicks.append((params["x"], params["y"]))
+                    # Must NEVER land on Save to Files (y=220..280) or inside lower popover (y>=498)
+                    assert params["y"] < 170, f"Outside tap landed too low at y={params['y']}"
+                    assert params["y"] >= 68, f"Outside tap landed inside iOS Dynamic Island at y={params['y']}"
+                    dismissed["flag"] = True
+                    return {"ok": True}
+                if command == "tree.snapshot":
+                    if dismissed["flag"]:
+                        return {
+                            "nodes": [
+                                {"id": "0", "parent_id": None, "role": "application", "label": "NativeCmpKit",
+                                 "visible": True, "enabled": True, "window_id": "ios:win:0",
+                                 "bounds": {"x": 0, "y": 0, "width": 402, "height": 874}},
+                            ],
+                            "windows": [{"id": "ios:win:0", "type": "application", "modal": False, "active": True}],
+                            "truncated": False,
+                        }
+                    # Reproduce #44: inner popover reports y=498..865 while remote share activity "Save to Files" sits at y=225..275!
+                    return {
+                        "nodes": [
+                            {"id": "0", "parent_id": None, "role": "application", "label": "NativeCmpKit",
+                             "visible": True, "enabled": True, "occluded": True, "window_id": "ios:win:0",
+                             "bounds": {"x": 0, "y": 0, "width": 402, "height": 874}},
+                            {"id": "0.0.0.1", "parent_id": "0", "role": "popover", "label": "Reminders",
+                             "visible": True, "enabled": True, "window_id": "ios:win:0",
+                             "properties": {"modal": True},
+                             "bounds": {"x": 9, "y": 498, "width": 384, "height": 367}},
+                            {"id": "1", "parent_id": None, "role": "application", "label": "ShareUI",
+                             "owner_app": "com.apple.UIKit.ShareUI", "visible": True, "enabled": True,
+                             "window_id": "ios:win:1",
+                             "bounds": {"x": 0, "y": 0, "width": 402, "height": 874}},
+                            {"id": "1.0", "parent_id": "1", "role": "button", "label": "Save to Files",
+                             "owner_app": "com.apple.UIKit.ShareUI", "visible": True, "enabled": True,
+                             "window_id": "ios:win:1", "properties": {"clickable": True},
+                             "bounds": {"x": 20, "y": 225, "width": 362, "height": 50}},
+                        ],
+                        "windows": [
+                            {"id": "ios:win:0", "type": "application", "modal": False, "active": False},
+                            {"id": "ios:win:1", "type": "sheet", "modal": True, "is_remote": True,
+                             "owner_app": "com.apple.UIKit.ShareUI", "active": True,
+                             "bounds": {"x": 0, "y": 0, "width": 402, "height": 874}},
+                        ],
+                        "truncated": False,
+                    }
+                return {}
+
+        drv = _SharePopoverDriver()
+        session = MagicMock()
+        session.target = "ios"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (402, 874)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st, rep = auto.execute({"request_id": "alert-present-44", "command": "alert.present", "params": {}})
+        self.assertEqual(st, 200)
+        info = rep["result"]
+        self.assertTrue(info["present"])
+        self.assertTrue(info["dismissible_by_outside_tap"])
+        # Union bounds must include Save to Files at y=225, so outside_tap_point must be safely in the upper backdrop!
+        self.assertLessEqual(info["bounds"]["y"], 225)
+        self.assertLess(info["outside_tap_point"]["y"], 170)
+        self.assertGreaterEqual(info["outside_tap_point"]["y"], 68)
+
+        with patch("automation.time.sleep", return_value=None):
+            st2, rep2 = auto.execute({"request_id": "alert-dismiss-44", "command": "alert.dismiss", "params": {}})
+        self.assertEqual(st2, 200)
+        self.assertTrue(rep2["result"]["dismissed"])
+        self.assertEqual(rep2["result"]["method"], "outside_tap")
+        self.assertEqual(len(clicks), 1)
+        self.assertLess(clicks[0][1], 170)
+
+    def test_share_popover_prefers_close_button_from_remote_share_header_when_present(self):
+        from automation import Automation
+
+        clicks = []
+        dismissed = {"flag": False}
+
+        class _ShareWithCloseDriver:
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "alert.present", "alert.dismiss"}
+
+            def execute(self, command, params):
+                if command == "pointer.click":
+                    clicks.append((params["x"], params["y"]))
+                    dismissed["flag"] = True
+                    return {"ok": True}
+                if command == "tree.snapshot":
+                    if dismissed["flag"]:
+                        return {"nodes": [], "windows": [], "truncated": False}
+                    return {
+                        "nodes": [
+                            {"id": "0.1", "parent_id": None, "role": "popover", "label": "Share",
+                             "visible": True, "enabled": True, "window_id": "ios:win:0",
+                             "properties": {"modal": True},
+                             "bounds": {"x": 9, "y": 498, "width": 384, "height": 367}},
+                            {"id": "1.0", "parent_id": None, "role": "button", "label": "Close",
+                             "owner_app": "com.apple.UIKit.ShareUI", "visible": True, "enabled": True,
+                             "window_id": "ios:win:1", "properties": {"clickable": True},
+                             "bounds": {"x": 344, "y": 180, "width": 40, "height": 40}},
+                        ],
+                        "windows": [
+                            {"id": "ios:win:1", "type": "sheet", "modal": True, "is_remote": True,
+                             "owner_app": "com.apple.UIKit.ShareUI", "active": True},
+                        ],
+                        "truncated": False,
+                    }
+                return {}
+
+        drv = _ShareWithCloseDriver()
+        session = MagicMock()
+        session.target = "ios"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (402, 874)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, rep = auto.execute({"request_id": "alert-dismiss-close-44", "command": "alert.dismiss", "params": {}})
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["result"]["dismissed"])
+        self.assertEqual(rep["result"]["button"], "Close")
+        self.assertEqual(clicks, [(364, 200)])
+
+
 class TestIssue29AndroidComposeDialogDismissWait(unittest.TestCase):
     def test_element_wait_forces_refresh_on_retry_iterations_after_dialog_dismisses(self):
         from automation import Automation

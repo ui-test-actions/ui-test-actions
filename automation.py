@@ -1822,15 +1822,138 @@ class Automation:
             drag_params["hold_ms"] = params["hold_ms"]
         return self.dispatch("pointer.drag", drag_params)
 
+    @staticmethod
+    def _rect_contains_point(rect, x, y, *, pad=0):
+        if not isinstance(rect, dict):
+            return False
+        rx, ry = rect.get("x", 0), rect.get("y", 0)
+        rw, rh = rect.get("width", 0), rect.get("height", 0)
+        if rw <= 0 or rh <= 0:
+            return False
+        return (rx - pad) <= x <= (rx + rw + pad) and (ry - pad) <= y <= (ry + rh + pad)
+
+    @staticmethod
+    def _is_fullscreen_backdrop(rect, w, h):
+        if not isinstance(rect, dict) or w <= 0 or h <= 0:
+            return False
+        return rect.get("width", 0) >= int(w * 0.92) and rect.get("height", 0) >= int(h * 0.92)
+
+    def _compute_safe_outside_tap_point(self, surface_bounds, scope_nodes):
+        """Choose an outside-tap coordinate in the dimmed backdrop that avoids all modal content and iOS system chrome."""
+        w, h = self.session.size
+        if not surface_bounds or w <= 0 or h <= 0:
+            return None
+
+        # Collect forbidden rects for all visible non-backdrop modal/content nodes.
+        forbidden = []
+        if not self._is_fullscreen_backdrop(surface_bounds, w, h):
+            forbidden.append(surface_bounds)
+        content_roles = {
+            "button", "menuitem", "listitem", "cell", "text", "statictext", "heading",
+            "textbox", "image", "switch", "checkbox", "radio", "slider", "tab", "link",
+            "alert", "dialog", "popover", "sheet", "scrollarea", "list",
+        }
+        for n in scope_nodes:
+            if not n.get("visible", True):
+                continue
+            b = n.get("bounds")
+            if not isinstance(b, dict) or b.get("width", 0) <= 0 or b.get("height", 0) <= 0:
+                continue
+            if self._is_fullscreen_backdrop(b, w, h):
+                continue
+            lbl_low = unified_label(n.get("label"), n.get("name"), n.get("text")).strip().lower()
+            if lbl_low in ("dismiss popup", "popoverdismissregion"):
+                continue
+            if n.get("role") in content_roles or n.get("properties", {}).get("clickable"):
+                forbidden.append(b)
+
+        def _is_safe(px, py):
+            if not (8 <= px <= w - 8 and 8 <= py <= h - 8):
+                return False
+            return not any(self._rect_contains_point(r, px, py, pad=12) for r in forbidden)
+
+        is_ios = getattr(self.session, "target", None) == "ios"
+        safe_top = (68 if h >= 700 else 28) if is_ios else 16
+        safe_bottom = h - (36 if is_ios and h >= 700 else 16)
+
+        bx, by = surface_bounds["x"], surface_bounds["y"]
+        bw, bh = surface_bounds["width"], surface_bounds["height"]
+        candidates = []
+
+        # 1. Above the modal surface: prefer the upper dimmed backdrop (safely below iOS Dynamic Island/status bar,
+        #    well above where an expanded UIActivityViewController/sheet places its action rows).
+        if by > safe_top + 12:
+            preferred_y = min(by - 24, max(safe_top + 16, int(h * 0.11)))
+            y_options = [preferred_y, safe_top + 14, max(safe_top + 8, by - 32)]
+            x_options = [w // 2, max(24, int(w * 0.15)), min(w - 24, int(w * 0.85))]
+            for cy in y_options:
+                if safe_top <= cy < by:
+                    for cx in x_options:
+                        candidates.append((cx, cy))
+
+        # 2. Left of the modal surface (e.g. iPad popovers).
+        if bx > 40:
+            for cx in (max(16, min(bx - 24, int(w * 0.08))), max(16, bx // 2)):
+                for cy in (max(safe_top + 16, h // 2), max(safe_top + 16, int(h * 0.25))):
+                    candidates.append((cx, cy))
+
+        # 3. Right of the modal surface.
+        if bx + bw < w - 40:
+            right_edge = bx + bw
+            for cx in (min(w - 16, max(right_edge + 24, int(w * 0.92))), min(w - 16, (right_edge + w) // 2)):
+                for cy in (max(safe_top + 16, h // 2), max(safe_top + 16, int(h * 0.25))):
+                    candidates.append((cx, cy))
+
+        # 4. Below the modal surface.
+        if by + bh < safe_bottom - 24:
+            bottom_edge = by + bh
+            for cy in (min(safe_bottom - 8, bottom_edge + 28), min(safe_bottom - 8, (bottom_edge + safe_bottom) // 2)):
+                candidates.append((w // 2, cy))
+
+        for cx, cy in candidates:
+            if _is_safe(cx, cy):
+                return {"x": int(cx), "y": int(cy)}
+        return None
+
     def _inspect_alert(self):
         snapshot = self.capture_tree(scope="all")
         nodes = snapshot["nodes"]
         windows = snapshot.get("windows", [])
-        modal_node = next((n for n in reversed(nodes)
-                           if (n.get("role") in ("alert", "popover", "sheet", "dialog")
-                               or n.get("properties", {}).get("modal") is True)
-                           and not n.get("occluded")), None)
+        by_id, children_by_id = build_index(nodes)
+
+        def _is_modal_node(n):
+            return (
+                (n.get("role") in ("alert", "popover", "sheet", "dialog")
+                 or n.get("properties", {}).get("modal") is True)
+                and not n.get("occluded")
+            )
+
+        modal_nodes = [n for n in nodes if _is_modal_node(n)]
         modal_win = next((w for w in reversed(windows) if w.get("modal")), None)
+        modal_node = None
+        if modal_nodes:
+            # Prefer the outermost modal node in the top-most modal window so inner sub-containers
+            # (like iOS 26 UIActivityViewController's lower section) do not hide header Close buttons
+            # or under-report the full modal bounding box.
+            target_win_id = modal_nodes[-1].get("window_id")
+            same_win = [n for n in modal_nodes if n.get("window_id") == target_win_id]
+            same_win_ids = {n["id"] for n in same_win}
+            outermost = []
+            for cand in same_win:
+                cur_p = cand.get("parent_id")
+                has_modal_anc = False
+                seen_anc = set()
+                while cur_p and cur_p not in seen_anc:
+                    seen_anc.add(cur_p)
+                    if cur_p in same_win_ids:
+                        has_modal_anc = True
+                        break
+                    pnode = by_id.get(cur_p)
+                    cur_p = pnode.get("parent_id") if pnode else None
+                if not has_modal_anc:
+                    outermost.append(cand)
+            modal_node = outermost[-1] if outermost else same_win[-1]
+
         inferred_dialog = False
         w, h = self.session.size
         if not modal_node and not modal_win and nodes and w > 0 and h > 0:
@@ -1845,19 +1968,28 @@ class Automation:
         if not modal_node and not modal_win:
             return {"present": False, "snapshot_id": snapshot["snapshot_id"]}
 
-        by_id, children_by_id = build_index(nodes)
+        # Collect scope_nodes from modal_node descendants plus any visible non-occluded nodes
+        # in active remote/modal windows (e.g. UIActivityViewController's remote share host).
+        scope_nodes = []
+        seen_scope = set()
         if modal_node:
-            # Collect descendants of modal_node
-            scope_nodes = []
             queue = [modal_node]
-            seen = set()
             while queue:
                 cur = queue.pop(0)
-                if cur["id"] in seen:
+                if cur["id"] in seen_scope:
                     continue
-                seen.add(cur["id"])
+                seen_scope.add(cur["id"])
                 scope_nodes.append(cur)
                 queue.extend(children_by_id.get(cur["id"], ()))
+            remote_modal_win_ids = {
+                win["id"] for win in windows
+                if (win.get("is_remote") or win.get("modal")) and str(win.get("id", "")).startswith("ios:win:")
+            }
+            if remote_modal_win_ids:
+                for n in nodes:
+                    if n["id"] not in seen_scope and n.get("window_id") in remote_modal_win_ids and not n.get("occluded"):
+                        seen_scope.add(n["id"])
+                        scope_nodes.append(n)
         else:
             scope_nodes = [n for n in nodes if not n.get("occluded")]
 
@@ -1910,17 +2042,43 @@ class Automation:
             seen_texts.add(txt)
             texts.append(txt)
         kind = ("dialog" if inferred_dialog else (modal_node.get("role") if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
-        has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close") for b in buttons)
-        bounds = (modal_node.get("bounds") if modal_node else None) or (modal_win.get("bounds") if modal_win else None)
-        outside = None
-        w, h = self.session.size
-        if bounds and w > 0 and h > 0:
-            if bounds["y"] > 40:
-                outside = {"x": max(10, w // 2), "y": max(10, bounds["y"] // 2)}
-            elif bounds["x"] > 40:
-                outside = {"x": max(10, bounds["x"] // 2), "y": max(10, h // 2)}
-            elif bounds["x"] + bounds["width"] < w - 40:
-                outside = {"x": min(w - 10, bounds["x"] + bounds["width"] + 20), "y": max(10, h // 2)}
+        has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close", "dismiss popup") for b in buttons)
+
+        # Compute union bounds across modal_node, modal_win, and all visible non-backdrop modal content
+        # so outside_tap_point never lands inside an expanded or sibling sheet/popover region.
+        base_bounds = (modal_node.get("bounds") if modal_node else None) or (modal_win.get("bounds") if modal_win else None)
+        union_rects = []
+        for candidate_rect in (
+            modal_node.get("bounds") if modal_node else None,
+            modal_win.get("bounds") if modal_win else None,
+        ):
+            if isinstance(candidate_rect, dict) and candidate_rect.get("width", 0) > 0 and candidate_rect.get("height", 0) > 0:
+                if not self._is_fullscreen_backdrop(candidate_rect, w, h):
+                    union_rects.append(candidate_rect)
+        for n in scope_nodes:
+            if not n.get("visible", True):
+                continue
+            nb = n.get("bounds")
+            if not isinstance(nb, dict) or nb.get("width", 0) <= 0 or nb.get("height", 0) <= 0:
+                continue
+            if self._is_fullscreen_backdrop(nb, w, h):
+                continue
+            lbl_low = unified_label(n.get("label"), n.get("name"), n.get("text")).strip().lower()
+            if lbl_low in ("dismiss popup", "popoverdismissregion"):
+                continue
+            if n.get("role") in ("button", "menuitem", "listitem", "cell", "text", "statictext", "heading",
+                                 "alert", "dialog", "popover", "sheet") or n.get("properties", {}).get("clickable"):
+                union_rects.append(nb)
+        if union_rects:
+            min_x = min(r["x"] for r in union_rects)
+            min_y = min(r["y"] for r in union_rects)
+            max_x = max(r["x"] + r["width"] for r in union_rects)
+            max_y = max(r["y"] + r["height"] for r in union_rects)
+            bounds = {"x": min_x, "y": min_y, "width": max_x - min_x, "height": max_y - min_y}
+        else:
+            bounds = base_bounds
+
+        outside = self._compute_safe_outside_tap_point(bounds, scope_nodes)
         return {
             "present": True,
             "type": kind,
@@ -1960,16 +2118,23 @@ class Automation:
                 if chosen:
                     break
         elif name == "alert.dismiss":
-            for cand in ("Cancel", "Dismiss", "Close", "Done"):
+            for cand in ("Cancel", "Close", "Dismiss", "Done", "Dismiss popup"):
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
                     break
             if chosen is None and info.get("outside_tap_point"):
                 pt = info["outside_tap_point"]
                 self.dispatch("pointer.click", {"x": pt["x"], "y": pt["y"]})
-                time.sleep(0.25)
+                time.sleep(0.35)
                 after = self._inspect_alert()
-                return {"dismissed": not after["present"], "method": "outside_tap", "point": pt}
+                out = {"dismissed": not after["present"], "method": "outside_tap", "point": pt}
+                if after["present"]:
+                    out["remaining_modal"] = {
+                        "type": after.get("type"),
+                        "title": after.get("title"),
+                        "owner_app": after.get("owner_app"),
+                    }
+                return out
 
         if chosen and chosen.get("bounds"):
             b = chosen["bounds"]
