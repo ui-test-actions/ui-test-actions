@@ -1449,6 +1449,8 @@ class TestIssue28IosHybridLatencyAndDeadlines(unittest.TestCase):
 
     def test_axe_serve_partial_line_without_newline_respects_deadline(self):
         import os
+        if os.name != "posix":
+            self.skipTest("AXe serve pipe select() runs on POSIX (macOS)")
 
         r_fd, w_fd = os.pipe()
         try:
@@ -1467,6 +1469,8 @@ class TestIssue28IosHybridLatencyAndDeadlines(unittest.TestCase):
 
     def test_axe_serve_multi_chunk_line_and_leftover_buffer(self):
         import os
+        if os.name != "posix":
+            self.skipTest("AXe serve pipe select() runs on POSIX (macOS)")
 
         r_fd, w_fd = os.pipe()
         try:
