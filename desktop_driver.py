@@ -1,6 +1,6 @@
 """Native control for the interactive desktop in a hosted UI session."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 import json
@@ -1071,6 +1071,15 @@ class MacAccessibility:
         self.cf.CFHash.argtypes = [ctypes.c_void_p]
         self.cf.CFEqual.restype = ctypes.c_bool
         self.cf.CFEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self.cf.CFGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        self._ax_value_type_id = None
+        try:
+            self.native.AXValueGetTypeID.restype = ctypes.c_ulong
+            self.native.AXValueGetTypeID.argtypes = []
+            self._ax_value_type_id = int(self.native.AXValueGetTypeID())
+        except Exception:
+            self._ax_value_type_id = None
 
     def app(self, pid):
         app = self.ax.AXUIElementCreateApplication(pid)
@@ -1086,11 +1095,25 @@ class MacAccessibility:
         size = self.value(element, "AXSize")
         if position is None or size is None:
             return None
+        try:
+            pos_ptr = self.objc.pyobjc_id(position)
+            size_ptr = self.objc.pyobjc_id(size)
+        except Exception:
+            return None
+        if not isinstance(pos_ptr, int) or pos_ptr <= 0 or not isinstance(size_ptr, int) or size_ptr <= 0:
+            return None
+        ax_val_type = getattr(self, "_ax_value_type_id", None)
+        if ax_val_type:
+            try:
+                if int(self.cf.CFGetTypeID(pos_ptr)) != ax_val_type or int(self.cf.CFGetTypeID(size_ptr)) != ax_val_type:
+                    return None
+            except Exception:
+                return None
         coordinates = _Point()
         dimensions = _Size()
-        if not self.native.AXValueGetValue(self.objc.pyobjc_id(position), 1, ctypes.byref(coordinates)):
+        if not self.native.AXValueGetValue(pos_ptr, 1, ctypes.byref(coordinates)):
             return None
-        if not self.native.AXValueGetValue(self.objc.pyobjc_id(size), 2, ctypes.byref(dimensions)):
+        if not self.native.AXValueGetValue(size_ptr, 2, ctypes.byref(dimensions)):
             return None
         if not all(math.isfinite(n) for n in (coordinates.x, coordinates.y, dimensions.width, dimensions.height)):
             return None
@@ -1105,30 +1128,38 @@ class MacAccessibility:
         return ""
 
     def _element_seen(self, item, seen_buckets):
-        """Deduplicate AXUIElementRef instances across AXChildren/AXVisibleChildren/AXContents."""
+        """Deduplicate AXUIElementRef instances across AXChildren/AXVisibleChildren/AXContents.
+
+        Stores (ptr, item) tuples so every raw CoreFoundation pointer in seen_buckets stays
+        strongly retained by Python for the full traversal and cannot dangle across CFEqual calls.
+        """
         try:
             cf = getattr(self, "cf", None)
             objc = getattr(self, "objc", None)
             if cf is not None and objc is not None and hasattr(objc, "pyobjc_id"):
                 ptr = objc.pyobjc_id(item)
-                if ptr:
+                if isinstance(ptr, int) and ptr > 0:
                     bucket_key = int(cf.CFHash(ptr))
                     bucket = seen_buckets.setdefault(bucket_key, [])
-                    for existing_ptr in bucket:
+                    for entry in bucket:
+                        existing_ptr = entry[0] if isinstance(entry, tuple) else entry
                         if existing_ptr == ptr or cf.CFEqual(existing_ptr, ptr):
                             return True
-                    bucket.append(ptr)
+                    bucket.append((ptr, item))
                     return False
         except Exception:
             pass
         key = id(item)
-        bucket = seen_buckets.setdefault(0, set())
+        bucket = seen_buckets.setdefault(0, {})
         if isinstance(bucket, list):
-            bucket = set(bucket)
+            bucket = {(e[0] if isinstance(e, tuple) else e): (e[1] if isinstance(e, tuple) else None) for e in bucket}
+            seen_buckets[0] = bucket
+        elif isinstance(bucket, set):
+            bucket = {e: None for e in bucket}
             seen_buckets[0] = bucket
         if key in bucket:
             return True
-        bucket.add(key)
+        bucket[key] = item
         return False
 
     def _iter_children(self, item, role):
@@ -1147,6 +1178,18 @@ class MacAccessibility:
                 except TypeError:
                     pass
         return merged
+
+    @staticmethod
+    def _intersect_rects(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        x1 = max(a[0], b[0])
+        y1 = max(a[1], b[1])
+        x2 = min(a[2], b[2])
+        y2 = min(a[3], b[3])
+        return (x1, y1, x2, y2)
 
     def tree(self, limit=600, *, pid=None):
         from collections import deque
@@ -1183,53 +1226,97 @@ class MacAccessibility:
             deadline = time.monotonic() + 8
             seen = {}
             self._element_seen(root, seen)
-            queue = deque([(None, "0", root)])
+            queue = deque([(None, "0", root, None)])
             nodes = []
             truncated = False
-            while queue and len(nodes) < limit and time.monotonic() < deadline:
-                parent_id, key, item = queue.popleft()
-                role = self.string(item, "AXRole", 128)
-                subrole = self.string(item, "AXSubrole", 128)
-                secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
-                bounds = self.bounds(item)
-                enabled = self.value(item, "AXEnabled")
-                node_id = f"mac:{pid}:{key}"
-                name = "" if secure else (
-                    self.string(item, "AXTitle", 512)
-                    or self.string(item, "AXDescription", 512)
-                    or self.string(item, "AXHelp", 512)
-                )
-                text = "" if secure else self.string(item, "AXValue", 2048)
-                node = {
-                    "id": node_id,
-                    "parent_id": parent_id,
-                    "role": role.removeprefix("AX").lower(),
-                    "name": name,
-                    "text": text,
-                    "enabled": True if enabled is None else bool(enabled),
-                    "visible": bounds is not None and not bool(self.value(item, "AXHidden")),
-                    "bounds": bounds,
-                    "window_id": root_window_id,
-                }
-                if owner_app:
-                    node["owner_app"] = owner_app
-                if not secure:
-                    aid = self.string(item, "AXIdentifier", 256)
-                    if aid:
-                        node["resource_id"] = aid
-                        node["accessibility_id"] = aid
-                nodes.append(node)
-                if not secure:
-                    raw_children = self._iter_children(item, role)
-                    child_idx = 0
-                    for child in raw_children:
-                        if child is None or self._element_seen(child, seen):
-                            continue
-                        if len(nodes) + len(queue) >= limit:
-                            truncated = True
-                            break
-                        queue.append((node_id, f"{key}.{child_idx}", child))
-                        child_idx += 1
+            popup_or_root_roles = ("window", "sheet", "dialog", "popover", "menu", "menuitem")
+            try:
+                while queue and len(nodes) < limit and time.monotonic() < deadline:
+                    parent_id, key, item, clip_rect = queue.popleft()
+                    role = self.string(item, "AXRole", 128)
+                    role_norm = role.removeprefix("AX").lower()
+                    subrole = self.string(item, "AXSubrole", 128)
+                    secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
+                    raw_bounds = self.bounds(item)
+                    enabled = self.value(item, "AXEnabled")
+                    explicit_hidden = bool(self.value(item, "AXHidden"))
+                    node_id = f"mac:{pid}:{key}"
+                    name = "" if secure else (
+                        self.string(item, "AXTitle", 512)
+                        or self.string(item, "AXDescription", 512)
+                        or self.string(item, "AXHelp", 512)
+                    )
+                    text = "" if secure else self.string(item, "AXValue", 2048)
+
+                    clipped_bounds = raw_bounds
+                    offscreen = False
+                    if (
+                        raw_bounds is not None
+                        and clip_rect is not None
+                        and role_norm not in popup_or_root_roles
+                    ):
+                        ix1 = max(raw_bounds["x"], clip_rect[0])
+                        iy1 = max(raw_bounds["y"], clip_rect[1])
+                        ix2 = min(raw_bounds["x"] + raw_bounds["width"], clip_rect[2])
+                        iy2 = min(raw_bounds["y"] + raw_bounds["height"], clip_rect[3])
+                        if ix2 > ix1 and iy2 > iy1:
+                            clipped_bounds = box(ix1, iy1, ix2 - ix1, iy2 - iy1)
+                        else:
+                            clipped_bounds = None
+                            offscreen = not explicit_hidden
+
+                    visible = clipped_bounds is not None and not explicit_hidden
+                    node = {
+                        "id": node_id,
+                        "parent_id": parent_id,
+                        "role": role_norm,
+                        "name": name,
+                        "text": text,
+                        "enabled": True if enabled is None else bool(enabled),
+                        "visible": visible,
+                        "bounds": clipped_bounds,
+                        "window_id": root_window_id,
+                    }
+                    if raw_bounds is not None and clipped_bounds != raw_bounds:
+                        node["raw_bounds"] = raw_bounds
+                    if offscreen:
+                        node["offscreen"] = True
+                    if owner_app:
+                        node["owner_app"] = owner_app
+                    if not secure:
+                        aid = self.string(item, "AXIdentifier", 256)
+                        if aid:
+                            node["resource_id"] = aid
+                            node["accessibility_id"] = aid
+                    nodes.append(node)
+
+                    child_clip = clip_rect
+                    if raw_bounds is not None and raw_bounds["width"] >= 20 and raw_bounds["height"] >= 20:
+                        own_rect = (
+                            raw_bounds["x"],
+                            raw_bounds["y"],
+                            raw_bounds["x"] + raw_bounds["width"],
+                            raw_bounds["y"] + raw_bounds["height"],
+                        )
+                        if role_norm in ("window", "sheet", "dialog", "popover"):
+                            child_clip = own_rect
+                        elif role_norm == "scrollarea":
+                            child_clip = self._intersect_rects(clip_rect, own_rect)
+
+                    if not secure:
+                        raw_children = self._iter_children(item, role)
+                        child_idx = 0
+                        for child in raw_children:
+                            if child is None or self._element_seen(child, seen):
+                                continue
+                            if len(nodes) + len(queue) >= limit:
+                                truncated = True
+                                break
+                            queue.append((node_id, f"{key}.{child_idx}", child, child_clip))
+                            child_idx += 1
+            finally:
+                # Release all retained AXUIElementRef instances inside the autorelease pool.
+                seen.clear()
             return {"nodes": nodes, "truncated": truncated or bool(queue)}
 
     def _is_regular_app_pid(self, pid):
@@ -1343,6 +1430,12 @@ class MacAccessibility:
         can remain frozen on an earlier process. Live AXFocusedApplication and CGWindowListCopyWindowInfo
         query WindowServer directly without depending on main-thread NSRunLoop delivery.
         """
+        pool_fn = getattr(getattr(self, "objc", None), "autorelease_pool", None)
+        ctx = pool_fn() if callable(pool_fn) else nullcontext()
+        with ctx:
+            return self._frontmost_readings_inner()
+
+    def _frontmost_readings_inner(self):
         ax_pid = None
         ax_name = ""
         cg_pid = None
@@ -1843,33 +1936,46 @@ def _find_macos_host_network_prompt_deny_button(nodes):
     return deny_btn if (has_python_lan_prompt and deny_btn is not None) else None
 
 
-def _find_macos_usernotificationcenter_pid(ax=None):
-    """Fast (<1ms) check returning UserNotificationCenter's PID if it owns the foreground or an on-screen alert window."""
+def _probe_macos_usernotificationcenter_pid(ax=None):
+    """Fast (<1ms) check returning (pid_or_None, quartz_probed_bool) for on-screen macOS system prompt windows."""
+    prompt_owners = ("usernotificationcenter", "coreservicesuiagent", "securityagent")
     if ax is not None and hasattr(ax, "_frontmost_readings"):
         try:
             readings = ax._frontmost_readings()
             name = str((readings or {}).get("name") or "").lower()
-            if "usernotificationcenter" in name and readings.get("pid"):
-                return int(readings["pid"])
+            if any(tok in name for tok in prompt_owners) and readings.get("pid"):
+                return int(readings["pid"]), True
         except Exception:
             pass
     if platform.system() != "Darwin":
-        return None
+        return None, False
     try:
         import Quartz
-        opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
-        wins = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or ()
-        for w in wins:
-            owner = str(w.get("kCGWindowOwnerName") or "").lower()
-            layer = int(w.get("kCGWindowLayer") or 0)
-            if "usernotificationcenter" in owner and layer >= 0:
-                b = w.get("kCGWindowBounds") or {}
-                if float(b.get("Width") or 0) >= 120 and float(b.get("Height") or 0) >= 80:
-                    pid = w.get("kCGWindowOwnerPID")
-                    return int(pid) if pid else -1
+        try:
+            import objc
+            pool_ctx = objc.autorelease_pool()
+        except Exception:
+            pool_ctx = nullcontext()
+        with pool_ctx:
+            opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+            wins = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or ()
+            for w in wins:
+                owner = str(w.get("kCGWindowOwnerName") or "").lower()
+                layer = int(w.get("kCGWindowLayer") or 0)
+                if any(tok in owner for tok in prompt_owners) and layer >= 0:
+                    b = w.get("kCGWindowBounds") or {}
+                    if float(b.get("Width") or 0) >= 120 and float(b.get("Height") or 0) >= 80:
+                        pid = w.get("kCGWindowOwnerPID")
+                        return (int(pid) if pid else -1), True
+        return None, True
     except Exception:
-        pass
-    return None
+        return None, False
+
+
+def _find_macos_usernotificationcenter_pid(ax=None):
+    """Fast (<1ms) check returning UserNotificationCenter's PID if it owns the foreground or an on-screen alert window."""
+    pid, _ = _probe_macos_usernotificationcenter_pid(ax=ax)
+    return pid
 
 
 def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, nodes=None, fast_check=False):
@@ -1881,10 +1987,12 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, no
     raw_driver = _unwrap_desktop_driver(driver)
     if ax is None and raw_driver is not None:
         ax = getattr(raw_driver, "ax", None) or getattr(getattr(raw_driver, "window", None), "ax", None)
-    unc_pid = _find_macos_usernotificationcenter_pid(ax) if nodes is None else None
-    if fast_check and nodes is None and unc_pid is None:
+    unc_pid, quartz_probed = _probe_macos_usernotificationcenter_pid(ax) if nodes is None else (None, False)
+    if nodes is None and unc_pid is None and (fast_check or (ax is None and quartz_probed)):
         return False
+    ax_auto_created = False
     if nodes is None:
+        ax_auto_created = ax is None
         if ax is None:
             if platform.system() != "Darwin":
                 return False
@@ -1895,17 +2003,30 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, no
                 ax = MacAccessibility()
             except Exception:
                 return False
-        try:
-            snap = ax.tree(limit=120)
-        except Exception:
-            snap = {}
-        nodes = snap.get("nodes") or []
-        if _find_macos_host_network_prompt_deny_button(nodes) is None and unc_pid and unc_pid > 0:
+        if ax_auto_created and unc_pid and unc_pid > 0:
             try:
                 snap = ax.tree(limit=120, pid=unc_pid)
-                nodes = snap.get("nodes") or []
             except Exception:
-                pass
+                snap = {}
+            nodes = snap.get("nodes") or []
+            if _find_macos_host_network_prompt_deny_button(nodes) is None:
+                try:
+                    snap = ax.tree(limit=120)
+                    nodes = snap.get("nodes") or []
+                except Exception:
+                    pass
+        else:
+            try:
+                snap = ax.tree(limit=120)
+            except Exception:
+                snap = {}
+            nodes = snap.get("nodes") or []
+            if _find_macos_host_network_prompt_deny_button(nodes) is None and unc_pid and unc_pid > 0:
+                try:
+                    snap = ax.tree(limit=120, pid=unc_pid)
+                    nodes = snap.get("nodes") or []
+                except Exception:
+                    pass
     deny_btn = _find_macos_host_network_prompt_deny_button(nodes)
     if deny_btn is None:
         return False
@@ -1924,9 +2045,15 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, no
     else:
         try:
             import Quartz
-            for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
-                ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (cx, cy), Quartz.kCGMouseButtonLeft)
-                Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            try:
+                import objc
+                pool_ctx = objc.autorelease_pool()
+            except Exception:
+                pool_ctx = nullcontext()
+            with pool_ctx:
+                for ev_type in (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+                    ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (cx, cy), Quartz.kCGMouseButtonLeft)
+                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
             clicked = True
         except Exception:
             return False
@@ -1936,7 +2063,7 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, no
         time.sleep(0.2)
         while ax is not None and time.monotonic() < deadline:
             try:
-                after = ax.tree(limit=60)
+                after = ax.tree(limit=60, pid=unc_pid) if (unc_pid and unc_pid > 0 and ax_auto_created) else ax.tree(limit=60)
                 if _find_macos_host_network_prompt_deny_button(after.get("nodes") or ()) is None:
                     break
             except Exception:

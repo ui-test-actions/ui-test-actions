@@ -954,7 +954,115 @@ class Automation:
         matched = [node for node in nodes if match_node(node, selector, by_id, children_by_id)]
         return matched, by_id, children_by_id
 
-    def _resolve_target_node(self, params, *, require_actionable=True):
+    def _node_clip_rect(self, node, by_id=None):
+        """Return the effective visible clip rect (left, top, right, bottom) for node within screen and enclosing containers."""
+        width, height = self.session.size
+        has_vp = width > 0 and height > 0
+        left, top = (0, 0) if has_vp else (None, None)
+        right, bottom = (width, height) if has_vp else (None, None)
+        if not by_id or not isinstance(node, dict):
+            return (left, top, right, bottom) if has_vp else None
+        # Menus, popovers, sheets, dialogs, and windows can legitimately float outside parent windows.
+        if node.get("role") in ("window", "sheet", "dialog", "popover", "menu", "menuitem"):
+            return (left, top, right, bottom) if has_vp else None
+        cur = node.get("parent_id")
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            anc = by_id.get(cur)
+            if not anc:
+                break
+            arole = anc.get("role")
+            ab = anc.get("bounds")
+            if (
+                arole in ("window", "scrollarea", "sheet", "dialog", "popover", "menu")
+                and isinstance(ab, dict)
+                and ab.get("width", 0) >= 20
+                and ab.get("height", 0) >= 20
+            ):
+                al, at = ab["x"], ab["y"]
+                ar, abot = ab["x"] + ab["width"], ab["y"] + ab["height"]
+                if left is None:
+                    left, top, right, bottom = al, at, ar, abot
+                else:
+                    left, top = max(left, al), max(top, at)
+                    right, bottom = min(right, ar), min(bottom, abot)
+                if arole in ("window", "sheet", "dialog", "popover", "menu"):
+                    break
+            cur = anc.get("parent_id")
+        return (left, top, right, bottom) if left is not None else None
+
+    def _is_node_actionable_in_tree(self, node, by_id=None):
+        return is_actionable(node, self.session.size, clip_bounds=self._node_clip_rect(node, by_id))
+
+    def _classify_target_state(self, node, snapshot=None, by_id=None):
+        if by_id is None and isinstance(snapshot, dict):
+            by_id, _ = build_index(snapshot.get("nodes") or ())
+        clip = self._node_clip_rect(node, by_id)
+        return classify_node_state(node, self.session.size, clip_bounds=clip)
+
+    def _is_comfortably_in_view(self, node, by_id=None):
+        """Return True when node is actionable and comfortably visible inside its enclosing window/scrollarea."""
+        clip = self._node_clip_rect(node, by_id)
+        if not is_actionable(node, self.session.size, clip_bounds=clip):
+            return False
+        if clip is None:
+            return True
+        b = node.get("bounds")
+        if not isinstance(b, dict):
+            return False
+        cl, ct, cr, cb = clip
+        ix1, iy1 = max(b["x"], cl), max(b["y"], ct)
+        ix2, iy2 = min(b["x"] + b["width"], cr), min(b["y"] + b["height"], cb)
+        if ix2 <= ix1 or iy2 <= iy1:
+            return False
+        vis_w, vis_h = ix2 - ix1, iy2 - iy1
+        raw = node.get("raw_bounds") or b
+        rw, rh = max(1, raw.get("width", b["width"])), max(1, raw.get("height", b["height"]))
+        clip_w, clip_h = max(1, cr - cl), max(1, cb - ct)
+        # Require the visible slice inside the enclosing window/scrollarea to cover a comfortable
+        # clickable portion (not barely peeking above the window edge / macOS Dock).
+        min_h = min(rh, clip_h, max(12, int(rh * 0.6)))
+        min_w = min(rw, clip_w, max(12, int(rw * 0.6)))
+        if vis_h < min_h or vis_w < min_w:
+            return False
+        # If the element fits completely inside the clip rect with room to spare, prefer scrolling
+        # it fully inside rather than leaving it straddling the top/bottom clip edge.
+        if rh <= clip_h - 16 and (raw["y"] < ct or raw["y"] + rh > cb):
+            return False
+        return True
+
+    def _raise_for_node_state(self, node, state, current):
+        clip = self._node_clip_rect(node, build_index(current.get("nodes") or ())[0]) if isinstance(current, dict) else None
+        if state == "hidden":
+            raise CommandError("element_not_visible", "The target element is hidden.", 422,
+                               details={"element_id": node["id"], "reason": "hidden",
+                                        "snapshot_id": current["snapshot_id"]})
+        if state != "actionable":
+            details = {
+                "element_id": node["id"],
+                "reason": state,
+                "enabled": node.get("enabled"),
+                "visible": node.get("visible"),
+                "occluded": node.get("occluded", False),
+                "snapshot_id": current["snapshot_id"],
+            }
+            if isinstance(node.get("bounds"), dict):
+                details["bounds"] = node["bounds"]
+            if isinstance(node.get("raw_bounds"), dict):
+                details["raw_bounds"] = node["raw_bounds"]
+            if clip is not None:
+                details["clip_bounds"] = {"x": clip[0], "y": clip[1], "width": max(0, clip[2] - clip[0]),
+                                          "height": max(0, clip[3] - clip[1])}
+            if node.get("owner_app"):
+                details["owner_app"] = node["owner_app"]
+            if node.get("window_id"):
+                details["window_id"] = node["window_id"]
+            raise CommandError("element_not_actionable",
+                               f"The element is not actionable ({state}).", 422,
+                               details=details)
+
+    def _resolve_target_node(self, params, *, require_actionable=True, _for_action=False):
         if "ref" in params:
             try:
                 prev_node, entry = self.history.resolve_ref(params["ref"])
@@ -999,23 +1107,50 @@ class Automation:
                     if len(near) == 1:
                         node = near[0]
             if node is None:
+                details = {"ref": params["ref"], "snapshot_id": current["snapshot_id"], "reason": "target_missing"}
+                obs_root = current["nodes"][0] if current.get("nodes") else {}
+                if prev_node.get("owner_app") and obs_root.get("owner_app") and prev_node.get("owner_app") != obs_root.get("owner_app"):
+                    details["reason"] = "foreground_changed"
+                    details["expected_owner_app"] = prev_node.get("owner_app")
+                    details["observed_owner_app"] = obs_root.get("owner_app")
+                if prev_node.get("window_id") and obs_root.get("window_id") and prev_node.get("window_id") != obs_root.get("window_id"):
+                    details["expected_window_id"] = prev_node.get("window_id")
+                    details["observed_window_id"] = obs_root.get("window_id")
                 raise CommandError("stale_snapshot", "The referenced element changed or disappeared after inspection.", 409,
-                                   details={"ref": params["ref"], "snapshot_id": current["snapshot_id"]})
+                                   details=details)
         elif "id" in params and "snapshot_id" in params:
             snapshot = self.snapshot
             if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
                 raise CommandError("stale_snapshot", "Refresh the element snapshot before targeting it.", 409,
-                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"],
+                                            "reason": "snapshot_id_mismatch"})
             previous = [node for node in snapshot["nodes"] if node.get("id") == params["id"]]
             if len(previous) != 1:
                 raise CommandError("element_not_found", "The element ID is not unique in this snapshot.", 404,
                                    details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            prev_node = previous[0]
             current = self.capture_tree()
             nodes = [node for node in current["nodes"] if node.get("id") == params["id"]]
             stable_fields = ("role", "name", "text", "resource_id", "bounds")
-            if len(nodes) != 1 or any(nodes[0].get(key) != previous[0].get(key) for key in stable_fields):
-                raise CommandError("stale_snapshot", "The target changed after inspection.", 409,
-                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            if (
+                len(nodes) != 1
+                or any(nodes[0].get(key) != prev_node.get(key) for key in stable_fields)
+            ):
+                details = {
+                    "snapshot_id": params["snapshot_id"],
+                    "live_snapshot_id": current["snapshot_id"],
+                    "element_id": params["id"],
+                    "reason": "target_changed" if len(nodes) == 1 else "target_missing",
+                }
+                obs_root = current["nodes"][0] if current.get("nodes") else {}
+                if prev_node.get("owner_app") and obs_root.get("owner_app") and prev_node.get("owner_app") != obs_root.get("owner_app"):
+                    details["reason"] = "foreground_changed"
+                    details["expected_owner_app"] = prev_node.get("owner_app")
+                    details["observed_owner_app"] = obs_root.get("owner_app")
+                if prev_node.get("window_id") and obs_root.get("window_id") and prev_node.get("window_id") != obs_root.get("window_id"):
+                    details["expected_window_id"] = prev_node.get("window_id")
+                    details["observed_window_id"] = obs_root.get("window_id")
+                raise CommandError("stale_snapshot", "The target changed after inspection.", 409, details=details)
             node = nodes[0]
         else:
             selector = params["selector"]
@@ -1056,14 +1191,14 @@ class Automation:
                     preferred = [
                         n for n in matched
                         if (n.get("role") in interactive_roles or n.get("properties", {}).get("clickable"))
-                        and is_actionable(n, self.session.size)
+                        and self._is_node_actionable_in_tree(n, by_id)
                     ]
                     node = preferred[0] if preferred else roots[0]
                 else:
-                    actionable = [n for n in matched if is_actionable(n, self.session.size)]
+                    actionable = [n for n in matched if self._is_node_actionable_in_tree(n, by_id)]
                     if len(actionable) == 1:
                         node = actionable[0]
-                    elif require_actionable and not actionable:
+                    elif (require_actionable or _for_action) and not actionable:
                         # All matching nodes are non-actionable (e.g. behind a modal, hidden, or disabled).
                         node = matched[0]
                     else:
@@ -1080,27 +1215,31 @@ class Automation:
                 node = matched[0]
 
         if require_actionable:
-            state = classify_node_state(node, self.session.size)
-            if state == "hidden":
-                raise CommandError("element_not_visible", "The target element is hidden.", 422,
-                                   details={"element_id": node["id"], "reason": "hidden",
-                                            "snapshot_id": current["snapshot_id"]})
-            if state != "actionable":
-                raise CommandError("element_not_actionable",
-                                   f"The element is not actionable ({state}).", 422,
-                                   details={"element_id": node["id"], "reason": state,
-                                            "enabled": node.get("enabled"), "visible": node.get("visible"),
-                                            "occluded": node.get("occluded", False),
-                                            "snapshot_id": current["snapshot_id"]})
+            state = self._classify_target_state(node, current)
+            self._raise_for_node_state(node, state, current)
         return node, current
 
-    def _clipped_center(self, node):
+    def _clipped_center(self, node, snapshot=None):
         bounds = node.get("bounds")
-        width, height = self.session.size
-        left, top = max(0, bounds["x"]), max(0, bounds["y"])
-        right, bottom = min(width, bounds["x"] + bounds["width"]), min(height, bounds["y"] + bounds["height"])
+        if not isinstance(bounds, dict) or bounds.get("width", 0) <= 0 or bounds.get("height", 0) <= 0:
+            raise CommandError("element_not_actionable", "The element has no visible bounds.", 422,
+                               details={"element_id": node["id"], "reason": "offscreen"})
+        snap = snapshot if isinstance(snapshot, dict) else self.snapshot
+        by_id = build_index(snap.get("nodes") or ())[0] if isinstance(snap, dict) else None
+        clip = self._node_clip_rect(node, by_id)
+        left, top = bounds["x"], bounds["y"]
+        right, bottom = bounds["x"] + bounds["width"], bounds["y"] + bounds["height"]
+        if clip is not None:
+            cl, ct, cr, cb = clip
+            left, top = max(left, cl), max(top, ct)
+            right, bottom = min(right, cr), min(bottom, cb)
+        else:
+            width, height = self.session.size
+            if width > 0 and height > 0:
+                left, top = max(0, left), max(0, top)
+                right, bottom = min(width, right), min(height, bottom)
         if left >= right or top >= bottom:
-            raise CommandError("element_not_actionable", "The element is outside the visible screen.", 422,
+            raise CommandError("element_not_actionable", "The element is outside the visible window or screen.", 422,
                                details={"element_id": node["id"], "reason": "offscreen"})
         return (left + right) // 2, (top + bottom) // 2, (left, top, right, bottom)
 
@@ -1122,7 +1261,7 @@ class Automation:
             elif state == "disabled":
                 ok = node.get("enabled") is False
             elif state == "actionable":
-                ok = is_actionable(node, self.session.size)
+                ok = self._is_node_actionable_in_tree(node, by_id)
             elif state == "focused":
                 ok = props.get("focused") is True
             elif state == "checked":
@@ -1134,7 +1273,7 @@ class Automation:
             elif state == "unselected":
                 ok = props.get("selected") is False
             if not ok:
-                last_mismatches = {"state": {"expected": state, "observed": classify_node_state(node, self.session.size)}}
+                last_mismatches = {"state": {"expected": state, "observed": self._classify_target_state(node, by_id=by_id)}}
                 continue
             if expected:
                 exp_ok, mismatches = evaluate_node_expectation(
@@ -1296,28 +1435,33 @@ class Automation:
             and params.get("count", 1) == 1
             and not params.get("hold_ms")
         )
-        # Resolve target; if driver supports semantic Action clicks (e.g. Linux AT-SPI for
-        # Java ATK Wrapper / Compose whose reported extents can shift offscreen), allow
-        # semantic activation even if shifted bounds fall outside the clipped viewport.
-        try:
-            node, current = self._resolve_target_node(params, require_actionable=True)
-        except CommandError as err:
-            if not (callable(try_semantic_fn) and is_simple_click and err.code == "element_not_actionable"):
-                raise
-            node, current = self._resolve_target_node(params, require_actionable=False)
-            if not node.get("enabled", True) or not node.get("visible", True) or node.get("occluded"):
-                raise
-            self.check_live()
-            sem = try_semantic_fn(node, current, force=force_semantic)
-            if not (isinstance(sem, dict) and sem.get("ok")):
-                raise
-            self.snapshot = None
-            self.history.expire_refs()
-            b = node.get("bounds") or {}
-            tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
-            ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
-            self.trace.click(node, current["nodes"], tx, ty)
-            return sem
+        # Resolve target ONCE so snapshot_id validation never re-runs against the refreshed tree
+        # and masks a 422 element_not_actionable as a 409 stale_snapshot.
+        node, current = self._resolve_target_node(params, require_actionable=False, _for_action=True)
+        state = self._classify_target_state(node, current)
+        if state != "actionable":
+            # If the driver supports semantic Action clicks (e.g. Linux AT-SPI for Java ATK Wrapper /
+            # Compose whose reported extents can shift offscreen), allow semantic activation on an
+            # enabled, visible, non-occluded node using the already-resolved live node.
+            if (
+                state != "hidden"
+                and callable(try_semantic_fn)
+                and is_simple_click
+                and node.get("enabled", True)
+                and node.get("visible", True)
+                and not node.get("occluded")
+            ):
+                self.check_live()
+                sem = try_semantic_fn(node, current, force=force_semantic)
+                if isinstance(sem, dict) and sem.get("ok"):
+                    self.snapshot = None
+                    self.history.expire_refs()
+                    b = node.get("bounds") or {}
+                    tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
+                    ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
+                    self.trace.click(node, current["nodes"], tx, ty)
+                    return sem
+            self._raise_for_node_state(node, state, current)
 
         if callable(try_semantic_fn) and is_simple_click:
             self.check_live()
@@ -1331,7 +1475,7 @@ class Automation:
                 self.trace.click(node, current["nodes"], tx, ty)
                 return sem
 
-        x, y, _ = self._clipped_center(node)
+        x, y, _ = self._clipped_center(node, current)
         self.check_live()
         click_params = {"x": x, "y": y}
         for key in ("button", "count", "hold_ms", "interval_ms"):
@@ -1692,8 +1836,8 @@ class Automation:
             self.check_live()
             if snapshot is None:
                 snapshot = self.capture_tree(include_hidden=True)
-            matched, _, _ = self._select_matches(snapshot, selector)
-            actionable = [n for n in matched if is_actionable(n, self.session.size)]
+            matched, by_id, _ = self._select_matches(snapshot, selector)
+            actionable = [n for n in matched if self._is_comfortably_in_view(n, by_id)]
             if actionable:
                 return {
                     "found": True,
@@ -1703,6 +1847,15 @@ class Automation:
                     "snapshot_id": snapshot["snapshot_id"],
                 }
             if scrolls >= max_scrolls:
+                fallback = [n for n in matched if self._is_node_actionable_in_tree(n, by_id)]
+                if fallback:
+                    return {
+                        "found": True,
+                        "scrolls": scrolls,
+                        "node": fallback[0],
+                        "nodes": fallback,
+                        "snapshot_id": snapshot["snapshot_id"],
+                    }
                 raise CommandError(
                     "element_not_found",
                     "Target element could not be scrolled into view within budget.",
@@ -1718,18 +1871,18 @@ class Automation:
             v_right = min(width, bounds["x"] + bounds["width"])
             v_bottom = min(height, bounds["y"] + bounds["height"])
             target_point = None
-            # If the node exists offscreen with raw_bounds or bounds, infer exact direction and alignment!
+            # If the node exists offscreen or partially clipped with raw_bounds or bounds, infer exact direction and alignment!
             rb = (target_hint.get("raw_bounds") or target_hint.get("bounds")) if target_hint else None
             if isinstance(rb, dict) and rb.get("width", 0) > 0 and rb.get("height", 0) > 0:
                 target_point = (rb["x"] + rb["width"] // 2, rb["y"] + rb["height"] // 2)
                 if direction == "auto" and not reversed_once:
-                    if rb["y"] + rb["height"] <= v_top:
+                    if rb["y"] + rb["height"] <= v_top or (rb["y"] < v_top and rb["y"] + rb["height"] < v_bottom):
                         cur_dir = "up"
-                    elif rb["y"] >= v_bottom:
+                    elif rb["y"] >= v_bottom or (rb["y"] + rb["height"] > v_bottom and rb["y"] > v_top):
                         cur_dir = "down"
-                    elif rb["x"] + rb["width"] <= v_left:
+                    elif rb["x"] + rb["width"] <= v_left or (rb["x"] < v_left and rb["x"] + rb["width"] < v_right):
                         cur_dir = "left"
-                    elif rb["x"] >= v_right:
+                    elif rb["x"] >= v_right or (rb["x"] + rb["width"] > v_right and rb["x"] > v_left):
                         cur_dir = "right"
 
             sig_before = self._tree_signature(snapshot)
@@ -1739,8 +1892,8 @@ class Automation:
             scrolls += 1
             time.sleep(0.18 if self._uses_wheel_scroll() else 0.15)
             after_snap = self.capture_tree(include_hidden=True)
-            matched_after, _, _ = self._select_matches(after_snap, selector)
-            actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
+            matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
+            actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
             if actionable_after:
                 return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
                         "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
@@ -1748,14 +1901,18 @@ class Automation:
             if sig_after == sig_before and self._uses_wheel_scroll():
                 time.sleep(0.15)
                 after_snap = self.capture_tree(include_hidden=True)
-                matched_after, _, _ = self._select_matches(after_snap, selector)
-                actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
+                matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
+                actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
                 if actionable_after:
                     return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
                             "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
                 sig_after = self._tree_signature(after_snap)
             snapshot = after_snap
             if sig_after == sig_before:
+                fallback = [n for n in matched_after if self._is_node_actionable_in_tree(n, by_id_after)]
+                if fallback:
+                    return {"found": True, "scrolls": scrolls, "node": fallback[0],
+                            "nodes": fallback, "snapshot_id": after_snap["snapshot_id"]}
                 if direction == "auto" and not reversed_once:
                     cur_dir = {"down": "up", "up": "down", "right": "left", "left": "right"}[cur_dir]
                     reversed_once = True

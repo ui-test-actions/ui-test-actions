@@ -516,25 +516,34 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
     return True
 
 
-def is_actionable(node, viewport=None):
+def is_actionable(node, viewport=None, clip_bounds=None):
     """Determine if a node is visible, enabled, non-occluded, and within clipped bounds."""
     if node.get("enabled") is False or node.get("visible") is False or node.get("occluded") is True:
         return False
     bounds = node.get("bounds")
     if not isinstance(bounds, dict) or bounds.get("width", 0) <= 0 or bounds.get("height", 0) <= 0:
         return False
+    left, top = bounds["x"], bounds["y"]
+    right, bottom = bounds["x"] + bounds["width"], bounds["y"] + bounds["height"]
     if viewport:
         width, height = viewport
-        left = max(0, bounds["x"])
-        top = max(0, bounds["y"])
-        right = min(width, bounds["x"] + bounds["width"])
-        bottom = min(height, bounds["y"] + bounds["height"])
-        if left >= right or top >= bottom:
-            return False
+        if width > 0 and height > 0:
+            left = max(left, 0)
+            top = max(top, 0)
+            right = min(right, width)
+            bottom = min(bottom, height)
+    if clip_bounds is not None:
+        cl, ct, cr, cb = clip_bounds
+        left = max(left, cl)
+        top = max(top, ct)
+        right = min(right, cr)
+        bottom = min(bottom, cb)
+    if left >= right or top >= bottom:
+        return False
     return True
 
 
-def classify_node_state(node, viewport=None, active_window_id=None):
+def classify_node_state(node, viewport=None, active_window_id=None, clip_bounds=None):
     """Classify why a node is or isn't actionable without conflating distinct causes."""
     if node is None:
         return "not_found"
@@ -543,15 +552,22 @@ def classify_node_state(node, viewport=None, active_window_id=None):
     if node.get("occluded") is True:
         return "behind_modal"
     if node.get("visible") is False:
+        if node.get("offscreen") is True:
+            return "offscreen"
         raw = node.get("raw_bounds")
-        if isinstance(raw, dict) and raw.get("width", 0) > 0 and raw.get("height", 0) > 0 and viewport:
-            w, h = viewport
-            if raw["x"] + raw["width"] <= 0 or raw["x"] >= w or raw["y"] + raw["height"] <= 0 or raw["y"] >= h:
-                return "offscreen"
+        if isinstance(raw, dict) and raw.get("width", 0) > 0 and raw.get("height", 0) > 0:
+            if clip_bounds is not None:
+                cl, ct, cr, cb = clip_bounds
+                if raw["x"] + raw["width"] <= cl or raw["x"] >= cr or raw["y"] + raw["height"] <= ct or raw["y"] >= cb:
+                    return "offscreen"
+            if viewport:
+                w, h = viewport
+                if w > 0 and h > 0 and (raw["x"] + raw["width"] <= 0 or raw["x"] >= w or raw["y"] + raw["height"] <= 0 or raw["y"] >= h):
+                    return "offscreen"
         return "hidden"
     if node.get("enabled") is False:
         return "disabled"
-    if not is_actionable(node, viewport):
+    if not is_actionable(node, viewport, clip_bounds=clip_bounds):
         return "offscreen"
     return "actionable"
 
