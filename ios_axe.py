@@ -59,7 +59,7 @@ def _is_plain_ascii_single_line(text):
     return bool(text) and len(text) <= 256 and all(32 <= ord(ch) <= 126 for ch in text)
 
 
-def _window_kind(role, subrole="", traits=(), owner_app=""):
+def _window_kind(role, subrole="", traits=(), owner_app="", *, is_remote_host=False):
     lower_role = str(role or "").lower()
     lower_sub = str(subrole or "").lower()
     trait_set = {str(t).lower() for t in (traits or ())}
@@ -72,7 +72,12 @@ def _window_kind(role, subrole="", traits=(), owner_app=""):
         return "sheet"
     if lower_role in ("keyboard", "axkeyboard"):
         return "keyboard"
-    if "springboard" in owner or "documents" in owner or "photos" in owner or "sharing" in owner:
+    if "springboard" in owner:
+        return "alert" if is_remote_host else "system_ui"
+    if any(tok in owner for tok in ("documents", "documentmanager", "fileprovider", "docbrowser",
+                                    "mobileslideshow", "photos", "picker", "sharing", "shareui", "sharesheet")):
+        return "sheet"
+    if "camera" in owner or "quicklook" in owner or "safari" in owner or "passbook" in owner:
         return "system_ui"
     return "application"
 
@@ -88,11 +93,14 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
         if not isinstance(root, dict):
             continue
         root_pid = root.get("pid")
-        owner = pid_map.get(root_pid, "")
+        owner = pid_map.get(root_pid, "") or str(root.get("owner_app") or "")
+        is_remote_root = bool(root.get("is_remote_host")) or bool(root.get("is_remote"))
         root_role = str(root.get("role") or root.get("type") or "")
         root_bounds = frame(root)
-        wtype = _window_kind(root_role, root.get("subrole") or "", root.get("traits") or (), owner)
-        windows.append({
+        wtype = _window_kind(root_role, root.get("subrole") or "", root.get("traits") or (),
+                             owner, is_remote_host=is_remote_root)
+        is_modal_root = wtype in ("alert", "popover", "sheet") or (is_remote_root and wtype == "system_ui")
+        win_entry = {
             "id": f"ios:win:{index}",
             "title": str(root.get("AXLabel") or root.get("title") or owner or f"Window {index}")[:256],
             "owner_app": owner,
@@ -103,9 +111,12 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
             "z_order": index,
             "active": index == len(roots) - 1,
             "focused": bool(root.get("focused")) or index == len(roots) - 1,
-            "modal": wtype in ("alert", "popover", "sheet"),
-            "dismissible": wtype in ("alert", "popover", "sheet"),
-        })
+            "modal": is_modal_root,
+            "dismissible": is_modal_root,
+        }
+        if is_remote_root:
+            win_entry["is_remote"] = True
+        windows.append(win_entry)
 
     while queue and len(nodes) < limit:
         identifier, parent, item, window_id, inherited_owner = queue.popleft()
@@ -134,7 +145,7 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
 
         role = normalize_ios_role(raw_role, subrole, role_description, traits, value_str, name)
         item_pid = item.get("pid")
-        owner_app = pid_map.get(item_pid, inherited_owner or "")
+        owner_app = pid_map.get(item_pid, "") or str(item.get("owner_app") or "") or (inherited_owner or "")
         if window_filter and window_id != window_filter and owner_app != window_filter:
             continue
 
@@ -273,7 +284,11 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
             queue.extend((f"{identifier}.{idx}", identifier, child, window_id, owner_app)
                          for idx, child in enumerate(item["children"]))
 
-    annotate_modal_occlusion(nodes)
+    top_level_windows = [w for w in windows if str(w.get("id", "")).startswith("ios:win:")]
+    if len(top_level_windows) > 1 and any(w.get("modal") for w in top_level_windows):
+        annotate_modal_occlusion(nodes, top_level_windows)
+    else:
+        annotate_modal_occlusion(nodes)
     result = {"nodes": nodes, "truncated": bool(queue), "windows": windows}
     if focused_id is not None:
         result["focused_element_id"] = focused_id
@@ -419,8 +434,9 @@ class AxeSimulator:
         mapping = self._pid_map(force=True)
         ui_keywords = (
             "documentsapp", "documentmanager", "fileproviderui", "docbrowser",
-            "documentbrowser", "uiviewservice", "viewservice", "picker",
-            "mobileslideshow", "safariviewservice", "passbookuiservice", "quicklookui",
+            "documentbrowser", "uiviewservice", "viewservice", "uiservice", "picker",
+            "mobileslideshow", "photos", "share", "sharing", "activity",
+            "camera", "safariviewservice", "passbookuiservice", "quicklookui",
         )
         found = []
         seen = set()
@@ -431,7 +447,7 @@ class AxeSimulator:
                 continue
             last_seg = low.rsplit(".", 1)[-1]
             # Skip headless system daemons (*d) that never own a UI hierarchy
-            if last_seg.endswith("d") and "viewservice" not in low and "ui" not in last_seg:
+            if last_seg.endswith("d") and "viewservice" not in low and "uiservice" not in low and "ui" not in last_seg:
                 continue
             if any(k in low for k in ui_keywords):
                 if clean not in seen:
@@ -850,12 +866,215 @@ class AxeSimulator:
         status, _, _ = self._app_status_probe(identifier, force_oneshot=force_oneshot)
         return status
 
+    def _press_home_best_effort(self):
+        if getattr(self, "xctest", None) is not None:
+            try:
+                self.xctest.button("home")
+                return True
+            except (OSError, RuntimeError, ValueError):
+                pass
+        try:
+            self.axe("button", "home")
+            return True
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+
+    def _dismiss_springboard_alert_via_xctest(self):
+        """If a SpringBoard permission/system alert is blocking foreground launch, dismiss it via XCTest."""
+        if getattr(self, "xctest", None) is None:
+            return False
+        try:
+            xc_tree = self.xctest.snapshot(
+                self.viewport,
+                bundle_id="",
+                limit=400,
+                include_hidden=False,
+                include_remote=True,
+                max_depth=16,
+                extra_bundles=["com.apple.springboard"],
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+        dismiss_order = ("don't allow", "don’t allow", "cancel", "dismiss", "close", "ok")
+        sb_buttons = [
+            n for n in xc_tree.get("nodes", [])
+            if str(n.get("owner_app") or "").lower() == "com.apple.springboard"
+            and (n.get("role") == "button" or n.get("properties", {}).get("clickable"))
+            and n.get("visible") and n.get("enabled", True) and n.get("bounds")
+        ]
+        for want in dismiss_order:
+            match = next(
+                (b for b in sb_buttons if (b.get("label") or b.get("name") or "").strip().lower() == want),
+                None,
+            )
+            if match:
+                box = match["bounds"]
+                try:
+                    self.xctest.tap(box["x"] + box["width"] // 2, box["y"] + box["height"] // 2)
+                    time.sleep(0.25)
+                    return True
+                except (OSError, RuntimeError, ValueError):
+                    return False
+        return False
+
+    def _dismiss_remote_surfaces(self, identifier=""):
+        """Clear wedged AXe serve handles, stray remote camera/picker/share hosts, and blocking alerts."""
+        self._reset_serve()
+        self._pid_cache = (0.0, {})
+        remote_hosts = [
+            "com.apple.camera",
+            "com.apple.CameraViewService",
+            *self._remote_candidate_bundles(),
+        ]
+        seen = set()
+        for bid in remote_hosts:
+            if not bid or bid in seen or bid == identifier or bid.lower() == "com.apple.springboard":
+                continue
+            seen.add(bid)
+            try:
+                self.mobile.simctl("terminate", bid, timeout=5)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+        self._dismiss_springboard_alert_via_xctest()
+        self._press_home_best_effort()
+        time.sleep(0.2)
+
+    def _double_tap(self, x, y, *, interval_ms=80, hold_ms=0):
+        """Synthesize a reliable iOS double-tap inside UIKit & Compose's [40ms, 300ms] window."""
+        gap_ms = max(50, min(200, int(interval_ms or 80)))
+        gap_s = gap_ms / 1000.0
+        if getattr(self, "xctest", None) is not None and not hold_ms:
+            try:
+                self.xctest.tap(x, y, duration=0.0, count=2)
+                return {"taps": 2, "x": int(x), "y": int(y), "method": "xctest_double_tap", "interval_ms": gap_ms}
+            except (OSError, RuntimeError, ValueError):
+                pass
+        sx, sy = str(x), str(y)
+        tap_cmd = (
+            ("touch", "-x", sx, "-y", sy, "--down", "--up", "--delay", f"{max(0.02, hold_ms / 1000.0):.3f}")
+            if hold_ms else ("tap", "-x", sx, "-y", sy)
+        )
+        if getattr(self, "_use_serve", False):
+            first = self._axe_serve(*tap_cmd)
+            if first is not None:
+                time.sleep(gap_s)
+                second = self._axe_serve(*tap_cmd)
+                if second is not None:
+                    self._last_engine = "axe_serve"
+                    return {"taps": 2, "x": int(x), "y": int(y),
+                            "method": "axe_serve_double_tap", "interval_ms": gap_ms}
+        hold_s = max(0.03, hold_ms / 1000.0)
+        step = f"touch -x {sx} -y {sy} --down --up --delay {hold_s:.3f}"
+        self._axe_oneshot("batch", "--step", step, "--step", step)
+        return {"taps": 2, "x": int(x), "y": int(y), "method": "axe_batch_double_tap", "interval_ms": gap_ms}
+
+    def _capture_tree_with_xctest(self, *, scope="active", window_filter=None, include_hidden=True,
+                                  limit=2500, max_depth=48, force_xctest=False):
+        t0 = time.monotonic()
+        roots = None
+        engine = None
+        bridge_has_remote = False
+        observe_error = None
+        if scope != "all" and getattr(self, "sim_bridge", None) is not None and self.sim_bridge.enabled:
+            bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
+            if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
+                roots = bresp["roots"]
+                bridge_has_remote = bool(bresp.get("hasRemote"))
+                engine = "ios_sim_bridge"
+                self._last_engine = engine
+        if roots is None:
+            try:
+                roots = self.observe()
+                engine = self._last_engine
+            except CommandError as err:
+                if getattr(self, "xctest", None) is None or err.code not in ("app_not_ready", "driver_not_ready"):
+                    raise
+                observe_error = err
+                engine = "observe_failed"
+
+        t1 = time.monotonic()
+        tree = None
+        if roots is not None:
+            tree = source_tree(
+                roots, self.viewport, limit=limit,
+                pid_map=self._pid_map(), include_hidden=include_hidden,
+                window_filter=None if scope == "all" else window_filter,
+            )
+            t2 = time.monotonic()
+            tree["performance"] = {
+                "engine": engine,
+                "extract_ms": round((t1 - t0) * 1000, 2),
+                "normalize_ms": round((t2 - t1) * 1000, 2),
+                "total_ms": round((t2 - t0) * 1000, 2),
+                "cache_hit": False,
+            }
+
+        if getattr(self, "xctest", None) is not None:
+            from ios_xctest import looks_like_remote_ios_sheet
+            extra_bundles = self._remote_candidate_bundles()
+            should_probe_xctest = (
+                observe_error is not None
+                or force_xctest
+                or scope == "all"
+                or bool(window_filter)
+                or bridge_has_remote
+                or (tree is not None and looks_like_remote_ios_sheet(tree))
+                or bool(extra_bundles)
+            )
+            if should_probe_xctest:
+                try:
+                    fg_bundle = self._active_bundle_id
+                    if tree is not None:
+                        for w in reversed(tree.get("windows") or ()):
+                            if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
+                                fg_bundle = w["owner_app"]
+                                break
+                    xc_tree = self.xctest.snapshot(
+                        self.viewport,
+                        bundle_id=fg_bundle,
+                        limit=limit,
+                        include_hidden=include_hidden,
+                        include_remote=True,
+                        max_depth=max_depth,
+                        extra_bundles=extra_bundles,
+                        window_filter=None if scope == "all" else window_filter,
+                    )
+                    xc_probed = xc_tree.get("performance", {}).get("probed_bundles") or []
+                    xc_has_remote = (
+                        len(xc_probed) > 1
+                        or any(w.get("is_remote") or w.get("modal") for w in (xc_tree.get("windows") or ()))
+                    )
+                    if xc_tree.get("nodes") or xc_tree.get("windows"):
+                        if (
+                            observe_error is not None
+                            or force_xctest
+                            or scope == "all"
+                            or bool(window_filter)
+                            or bridge_has_remote
+                            or (tree is not None and looks_like_remote_ios_sheet(tree))
+                            or xc_has_remote
+                        ):
+                            xc_tree.setdefault("performance", {})["escalated_from"] = engine
+                            xc_tree["performance"]["extra_bundles"] = extra_bundles
+                            if observe_error is not None:
+                                xc_tree["performance"]["recovered_from_error"] = observe_error.code
+                            return xc_tree
+                except (OSError, RuntimeError, ValueError) as xc_err:
+                    if tree is not None:
+                        tree["performance"]["xctest_error"] = str(xc_err)
+                    print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
+
+        if tree is None:
+            raise observe_error
+        return tree
+
     def wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=250):
         deadline = time.monotonic() + timeout_ms / 1000.0
         started = time.monotonic()
         last_reason = "not_started"
+        recovered_once = False
         while True:
-            status = self._app_status(identifier)
+            status, observed, _ = self._app_status_probe(identifier)
             if status["running"] and status["foreground"]:
                 if not require_tree:
                     return {"id": identifier, "ready": True, "pid": status["pid"],
@@ -872,7 +1091,52 @@ class AxeSimulator:
                     last_reason = "empty_tree"
                 except (CommandError, RuntimeError) as err:
                     last_reason = str(err)
+                    self._reset_serve()
+            elif status["running"] and not observed:
+                # AXe failed to observe (e.g. wedged serve or lingering remote surface); try oneshot & XCTest!
+                self._reset_serve()
+                os_status, os_obs, _ = self._app_status_probe(identifier, force_oneshot=True)
+                if os_obs and os_status["foreground"]:
+                    continue
+                if getattr(self, "xctest", None) is not None:
+                    try:
+                        xc_tree = self.xctest.snapshot(
+                            self.viewport, bundle_id=identifier, limit=500,
+                            include_hidden=False, include_remote=True, max_depth=16,
+                        )
+                        has_modal = any(w.get("modal") for w in (xc_tree.get("windows") or ()))
+                        app_nodes = [
+                            n for n in xc_tree.get("nodes", [])
+                            if str(n.get("owner_app") or "") == identifier
+                        ]
+                        if len(app_nodes) > 1 and not has_modal:
+                            if stable_ms > 0:
+                                time.sleep(min(stable_ms / 1000.0, 0.5))
+                            return {"id": identifier, "ready": True, "pid": status["pid"],
+                                    "nodes": len(app_nodes), "verification_source": "ios_xctest",
+                                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                if not recovered_once and (time.monotonic() - started) >= 1.5:
+                    recovered_once = True
+                    self._dismiss_remote_surfaces(identifier)
+                    try:
+                        self.mobile._launch_simulator(
+                            identifier, self.mobile.environment.ios_locales.get(identifier), restart=False,
+                        )
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+                last_reason = "app_not_ready"
             else:
+                if status["running"] and not recovered_once and (time.monotonic() - started) >= 2.0:
+                    recovered_once = True
+                    self._dismiss_remote_surfaces(identifier)
+                    try:
+                        self.mobile._launch_simulator(
+                            identifier, self.mobile.environment.ios_locales.get(identifier), restart=False,
+                        )
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
                 last_reason = status["state"]
             if time.monotonic() >= deadline:
                 raise CommandError("app_not_ready", f"Application '{identifier}' did not become ready ({last_reason}).",
@@ -884,69 +1148,16 @@ class AxeSimulator:
         if command == "tree.snapshot":
             scope = params.get("scope") or self.target_scope.get("scope", "active")
             window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
-            include_hidden = params.get("include_hidden", True)
-            limit = params.get("limit", 2500)
-            max_depth = params.get("max_depth", 48)
-            t0 = time.monotonic()
-            roots = None
-            engine = None
-            bridge_has_remote = False
-            if scope != "all" and self.sim_bridge is not None and self.sim_bridge.enabled:
-                bresp = self.sim_bridge.snapshot(max_depth=max_depth, max_nodes=limit)
-                if bresp and isinstance(bresp.get("roots"), list) and bresp["roots"]:
-                    roots = bresp["roots"]
-                    bridge_has_remote = bool(bresp.get("hasRemote"))
-                    engine = "ios_sim_bridge"
-                    self._last_engine = engine
-            if roots is None:
-                roots = self.observe()
-                engine = self._last_engine
-            t1 = time.monotonic()
-            tree = source_tree(
-                roots, self.viewport, limit=limit,
-                pid_map=self._pid_map(), include_hidden=include_hidden,
-                window_filter=None if scope == "all" else window_filter,
+            return self._capture_tree_with_xctest(
+                scope=scope,
+                window_filter=window_filter,
+                include_hidden=params.get("include_hidden", True),
+                limit=params.get("limit", 2500),
+                max_depth=params.get("max_depth", 48),
+                force_xctest=(scope == "all"),
             )
-            t2 = time.monotonic()
-            tree["performance"] = {
-                "engine": engine,
-                "extract_ms": round((t1 - t0) * 1000, 2),
-                "normalize_ms": round((t2 - t1) * 1000, 2),
-                "total_ms": round((t2 - t0) * 1000, 2),
-                "cache_hit": False,
-            }
-            # Escalate to XCTest cross-process runner when a remote XPC sheet (e.g. UIDocumentPickerViewController)
-            # is detected or scope == "all" so file picker rows inside com.apple.DocumentsApp are observable!
-            if self.xctest is not None:
-                from ios_xctest import looks_like_remote_ios_sheet
-                if scope == "all" or bridge_has_remote or looks_like_remote_ios_sheet(tree):
-                    try:
-                        # Determine foreground bundle id if available
-                        fg_bundle = self._active_bundle_id
-                        for w in reversed(tree.get("windows") or ()):
-                            if w.get("owner_app") and not str(w["owner_app"]).startswith("com.apple."):
-                                fg_bundle = w["owner_app"]
-                                break
-                        extra_bundles = self._remote_candidate_bundles()
-                        xc_tree = self.xctest.snapshot(
-                            self.viewport,
-                            bundle_id=fg_bundle,
-                            limit=limit,
-                            include_hidden=include_hidden,
-                            include_remote=True,
-                            max_depth=max_depth,
-                            extra_bundles=extra_bundles,
-                        )
-                        if xc_tree.get("nodes"):
-                            xc_tree["performance"]["escalated_from"] = engine
-                            xc_tree["performance"]["extra_bundles"] = extra_bundles
-                            return xc_tree
-                    except (OSError, RuntimeError, ValueError) as xc_err:
-                        tree["performance"]["xctest_error"] = str(xc_err)
-                        print(f"XCTest overlay snapshot skipped: {xc_err}", flush=True)
-            return tree
         if command == "ui.windows":
-            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            tree = self._capture_tree_with_xctest(scope="all", force_xctest=True, max_depth=16)
             return {"windows": tree["windows"]}
         if command == "ui.target":
             self.target_scope = {k: params[k] for k in ("window_id", "owner_app", "scope") if k in params}
@@ -954,12 +1165,12 @@ class AxeSimulator:
                 self.target_scope = {"scope": "active"}
             return {"target": dict(self.target_scope)}
         if command == "ui.active_window":
-            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            tree = self._capture_tree_with_xctest(scope="all", force_xctest=True, max_depth=16)
             active = next((w for w in reversed(tree["windows"]) if w.get("active")),
                           tree["windows"][-1] if tree["windows"] else None)
             return {"window": active}
         if command == "ui.active_application":
-            tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+            tree = self._capture_tree_with_xctest(scope="all", force_xctest=True, max_depth=16)
             active = next((w for w in reversed(tree["windows"]) if w.get("owner_app")), None)
             return {
                 "owner_app": active["owner_app"] if active else "",
@@ -1001,10 +1212,11 @@ class AxeSimulator:
         if command == "keyboard.press":
             self.key(params["keys"])
         elif command == "pointer.double_tap":
-            args = ["-x", str(params["x"]), "-y", str(params["y"])]
-            if params.get("hold_ms"):
-                args.extend(("--hold", str(params["hold_ms"] / 1000)))
-            self.axe("gesture", "double-tap", *args)
+            return self._double_tap(
+                params["x"], params["y"],
+                interval_ms=params.get("interval_ms", 80),
+                hold_ms=params.get("hold_ms", 0),
+            )
         elif command == "pointer.long_press":
             delay = max(0.2, params.get("duration_ms", 800) / 1000)
             self.axe("touch", "-x", str(params["x"]), "-y", str(params["y"]),
@@ -1016,10 +1228,11 @@ class AxeSimulator:
             count = params.get("count", 1)
             hold_ms = params.get("hold_ms", 0)
             if count == 2:
-                args = ["-x", x, "-y", y]
-                if hold_ms:
-                    args.extend(("--hold", str(hold_ms / 1000)))
-                self.axe("gesture", "double-tap", *args)
+                return self._double_tap(
+                    params["x"], params["y"],
+                    interval_ms=params.get("interval_ms", 80),
+                    hold_ms=hold_ms,
+                )
             elif count == 3:
                 step = f"touch -x {x} -y {y} --down --up --delay 0.03"
                 self.axe("batch", "--step", step, "--step", step, "--step", step)
@@ -1127,6 +1340,7 @@ class AxeSimulator:
         elif command == "app.terminate":
             identifier = self.mobile._app_id(params)
             before = self._app_status(identifier)
+            self._reset_serve()
             self.mobile.simctl("terminate", identifier)
             time.sleep(0.2)
             after = self._app_status(identifier)
@@ -1136,8 +1350,9 @@ class AxeSimulator:
             preserve = bool(params.get("preserve_state", False))
             before = self._app_status(identifier)
             if preserve:
-                self.axe("button", "home")
+                self._press_home_best_effort()
                 time.sleep(0.5)
+            self._reset_serve()
             self.mobile.simctl("terminate", identifier)
             deadline = time.monotonic() + 5.0
             after = self._app_status(identifier)
@@ -1163,6 +1378,10 @@ class AxeSimulator:
             self._pid_cache = (0.0, {})
             identifier = self.mobile._app_id(params)
             self._active_bundle_id = identifier
+            if command == "app.restart":
+                self._dismiss_remote_surfaces(identifier)
+            else:
+                self._reset_serve()
             res = self.mobile.execute(command, params)
             if params.get("wait_ready", True):
                 ready = self.wait_ready(identifier, timeout_ms=params.get("timeout_ms", 15000))

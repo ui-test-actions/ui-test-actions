@@ -1076,5 +1076,294 @@ class TestIssue22StandaloneXCTestViewport(unittest.TestCase):
         self.assertIn('XCUIApplication(bundleIdentifier: "com.apple.springboard").frame', swift)
 
 
+class TestIssue24IosDoubleTap(unittest.TestCase):
+    def _make_sim(self, *, xctest=None, use_serve=True):
+        import os
+
+        mobile = MagicMock()
+        mobile.device = "SIM-DBL-UDID"
+        mobile.app_ids = {"io.github.apdelrahman1911.nativecmpkit.sample"}
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, mobile, xctest=xctest)
+        sim.viewport = (402, 874)
+        sim._use_serve = use_serve
+        return sim
+
+    def test_double_tap_and_click_count2_use_native_xctest_when_available(self):
+        xctest = MagicMock()
+        xctest.tap.return_value = {"ok": True, "x": 201, "y": 494, "count": 2}
+        sim = self._make_sim(xctest=xctest)
+        sim.axe = MagicMock(side_effect=AssertionError("broken axe gesture double-tap must not be called"))
+
+        r1 = sim.execute("pointer.double_tap", {"x": 201, "y": 494})
+        self.assertEqual(r1["taps"], 2)
+        self.assertEqual(r1["method"], "xctest_double_tap")
+
+        r2 = sim.execute("pointer.click", {"x": 201, "y": 494, "count": 2, "interval_ms": 90})
+        self.assertEqual(r2["taps"], 2)
+        self.assertEqual(r2["method"], "xctest_double_tap")
+        self.assertEqual(r2["interval_ms"], 90)
+        self.assertEqual(xctest.tap.call_count, 2)
+        xctest.tap.assert_called_with(201, 494, duration=0.0, count=2)
+
+    def test_double_tap_uses_two_timed_axe_serve_taps_within_compose_window(self):
+        sim = self._make_sim(xctest=None, use_serve=True)
+        sim._axe_serve = MagicMock(return_value=b"{}")
+        slept = []
+        with patch("ios_axe.time.sleep", side_effect=lambda s: slept.append(s)):
+            res = sim.execute("pointer.click", {"x": 201, "y": 494, "count": 2, "interval_ms": 90})
+        self.assertEqual(res["taps"], 2)
+        self.assertEqual(res["method"], "axe_serve_double_tap")
+        self.assertEqual(res["interval_ms"], 90)
+        self.assertEqual([c.args for c in sim._axe_serve.call_args_list], [
+            ("tap", "-x", "201", "-y", "494"),
+            ("tap", "-x", "201", "-y", "494"),
+        ])
+        self.assertEqual(slept, [0.09])
+
+    def test_double_tap_falls_back_to_single_process_axe_batch_without_gesture_double_tap(self):
+        sim = self._make_sim(xctest=None, use_serve=False)
+        sim._axe_oneshot = MagicMock(return_value=b"{}")
+        res = sim.execute("pointer.double_tap", {"x": 201, "y": 494})
+        self.assertEqual(res["taps"], 2)
+        self.assertEqual(res["method"], "axe_batch_double_tap")
+        sim._axe_oneshot.assert_called_once()
+        args = sim._axe_oneshot.call_args.args
+        self.assertEqual(args[0], "batch")
+        self.assertNotIn("double-tap", args)
+        self.assertEqual(args.count("--step"), 2)
+
+
+class TestIssue25IosRemoteXpcWindowsAndTrees(unittest.TestCase):
+    def _make_sim(self, xctest):
+        import os
+
+        mobile = MagicMock()
+        mobile.device = "SIM-XPC-UDID"
+        mobile.app_ids = {"io.github.apdelrahman1911.nativecmpkit.sample"}
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, mobile, xctest=xctest)
+        sim.viewport = (402, 874)
+        sim.sim_bridge = MagicMock(enabled=False)
+        return sim
+
+    def test_source_tree_preserves_remote_owner_modal_flags_and_occludes_background_app(self):
+        from ios_axe import source_tree
+
+        roots = [
+            {
+                "role": "Application", "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                "is_remote_host": False, "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+                "children": [
+                    {"role": "Button", "AXLabel": "Pick Image", "frame": {"x": 40, "y": 200, "width": 200, "height": 44}},
+                ],
+            },
+            {
+                "role": "Application", "owner_app": "com.apple.mobileslideshow",
+                "is_remote_host": True, "frame": {"x": 0, "y": 100, "width": 402, "height": 774},
+                "children": [
+                    {"role": "Button", "AXLabel": "Cancel", "frame": {"x": 16, "y": 120, "width": 80, "height": 36}},
+                    {"role": "Image", "AXLabel": "Kira fixture", "frame": {"x": 10, "y": 220, "width": 120, "height": 120}},
+                ],
+            },
+        ]
+        tree = source_tree(roots, (402, 874))
+        self.assertEqual(len(tree["windows"]), 2)
+        picker_win = tree["windows"][1]
+        self.assertEqual(picker_win["owner_app"], "com.apple.mobileslideshow")
+        self.assertEqual(picker_win["type"], "sheet")
+        self.assertTrue(picker_win["modal"])
+        self.assertTrue(picker_win["dismissible"])
+        self.assertTrue(picker_win["is_remote"])
+        by_label = {n.get("label"): n for n in tree["nodes"] if n.get("label")}
+        self.assertTrue(by_label["Pick Image"].get("occluded"))
+        self.assertFalse(by_label["Kira fixture"].get("occluded", False))
+        self.assertFalse(by_label["Cancel"].get("occluded", False))
+
+    def test_ui_windows_and_snapshot_expose_phpicker_and_share_sheet_via_xctest(self):
+        from ios_axe import source_tree
+
+        share_roots = [
+            {
+                "role": "Application", "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                "is_remote_host": False, "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+                "children": [
+                    {"role": "Button", "AXLabel": "Share Text", "frame": {"x": 40, "y": 200, "width": 200, "height": 44}},
+                ],
+            },
+            {
+                "role": "Application", "owner_app": "com.apple.SharingViewService",
+                "is_remote_host": True, "frame": {"x": 0, "y": 320, "width": 402, "height": 554},
+                "children": [
+                    {"role": "StaticText", "AXLabel": "Hello from Kira!", "frame": {"x": 24, "y": 350, "width": 300, "height": 28}},
+                    {"role": "Button", "AXLabel": "Copy", "frame": {"x": 24, "y": 420, "width": 160, "height": 44}},
+                    {"role": "Button", "AXLabel": "Save to Files", "frame": {"x": 24, "y": 480, "width": 200, "height": 44}},
+                    {"role": "Button", "AXLabel": "Close", "frame": {"x": 340, "y": 340, "width": 44, "height": 44}},
+                ],
+            },
+        ]
+
+        def fake_xctest_snapshot(viewport, **kwargs):
+            t = source_tree(share_roots, viewport, window_filter=kwargs.get("window_filter"))
+            t["performance"] = {
+                "engine": "ios_xctest",
+                "probed_bundles": ["io.github.apdelrahman1911.nativecmpkit.sample", "com.apple.SharingViewService"],
+            }
+            return t
+
+        xctest = MagicMock()
+        xctest.snapshot.side_effect = fake_xctest_snapshot
+        sim = self._make_sim(xctest)
+        # Underlying AXe observe() only sees the app's screen labels, NOT the share sheet!
+        sim.observe = MagicMock(return_value=[share_roots[0]])
+        sim._pid_map = MagicMock(return_value={
+            100: "io.github.apdelrahman1911.nativecmpkit.sample",
+            200: "com.apple.SharingViewService",
+            201: "com.apple.sharingd",
+            202: "com.apple.photolibraryd",
+        })
+
+        # _remote_candidate_bundles picks up SharingViewService while excluding *d daemons
+        cands = sim._remote_candidate_bundles()
+        self.assertIn("com.apple.SharingViewService", cands)
+        self.assertNotIn("com.apple.sharingd", cands)
+        self.assertNotIn("com.apple.photolibraryd", cands)
+
+        # ui.windows exposes the remote share sheet window!
+        wins = sim.execute("ui.windows", {})["windows"]
+        owners = [w["owner_app"] for w in wins]
+        self.assertIn("com.apple.SharingViewService", owners)
+        share_win = next(w for w in wins if w["owner_app"] == "com.apple.SharingViewService")
+        self.assertTrue(share_win["modal"])
+        self.assertTrue(share_win["dismissible"])
+
+        # tree.snapshot escalates to XCTest and exposes Share Sheet buttons!
+        snap = sim.execute("tree.snapshot", {})
+        labels = {n.get("label") for n in snap["nodes"]}
+        self.assertIn("Hello from Kira!", labels)
+        self.assertIn("Copy", labels)
+        self.assertIn("Save to Files", labels)
+
+        # ui.target scopes tree.snapshot by remote owner_app!
+        sim.execute("ui.target", {"owner_app": "com.apple.SharingViewService"})
+        scoped = sim.execute("tree.snapshot", {})
+        scoped_owners = {n.get("owner_app") for n in scoped["nodes"]}
+        self.assertEqual(scoped_owners, {"com.apple.SharingViewService"})
+
+
+class TestIssue26IosCameraRecovery(unittest.TestCase):
+    def _make_sim(self, xctest):
+        import os
+
+        mobile = MagicMock()
+        mobile.device = "SIM-CAM-UDID"
+        mobile.app_ids = {"io.github.apdelrahman1911.nativecmpkit.sample"}
+        mobile._app_id.return_value = "io.github.apdelrahman1911.nativecmpkit.sample"
+        mobile.environment.ios_locales = {}
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, mobile, xctest=xctest)
+        sim.viewport = (402, 874)
+        sim.sim_bridge = MagicMock(enabled=False)
+        return sim
+
+    def test_snapshot_and_ui_windows_recover_via_xctest_when_axe_returns_503_app_not_ready(self):
+        from contract import CommandError
+        from ios_axe import source_tree
+
+        sb_roots = [
+            {
+                "role": "Application", "owner_app": "com.apple.springboard",
+                "is_remote_host": True, "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+                "children": [
+                    {
+                        "role": "Alert", "AXLabel": "Camera Access",
+                        "frame": {"x": 50, "y": 340, "width": 302, "height": 180},
+                        "children": [
+                            {"role": "StaticText", "AXLabel": "Sample Would Like to Access the Camera",
+                             "frame": {"x": 70, "y": 360, "width": 262, "height": 44}},
+                            {"role": "Button", "AXLabel": "Don't Allow",
+                             "frame": {"x": 65, "y": 460, "width": 130, "height": 44}},
+                            {"role": "Button", "AXLabel": "Allow",
+                             "frame": {"x": 205, "y": 460, "width": 130, "height": 44}},
+                        ],
+                    },
+                ],
+            },
+        ]
+        xctest = MagicMock()
+        xctest.snapshot.side_effect = lambda vp, **kw: {
+            **source_tree(sb_roots, vp),
+            "performance": {"engine": "ios_xctest", "probed_bundles": ["com.apple.springboard"]},
+        }
+        sim = self._make_sim(xctest)
+        sim.observe = MagicMock(side_effect=CommandError("app_not_ready", "AXe did not return an active application hierarchy.", 503, retryable=True))
+        sim._pid_map = MagicMock(return_value={300: "com.apple.camera"})
+
+        wins = sim.execute("ui.windows", {})["windows"]
+        self.assertEqual(wins[0]["owner_app"], "com.apple.springboard")
+        self.assertTrue(wins[0]["modal"])
+
+        snap = sim.execute("tree.snapshot", {})
+        labels = {n.get("label") for n in snap["nodes"]}
+        self.assertIn("Allow", labels)
+        self.assertIn("Don't Allow", labels)
+        self.assertEqual(snap["performance"]["recovered_from_error"], "app_not_ready")
+
+    def test_app_restart_clears_wedged_camera_and_springboard_alert_and_recovers(self):
+        from ios_axe import source_tree
+
+        sb_roots = [
+            {
+                "role": "Application", "owner_app": "com.apple.springboard",
+                "is_remote_host": True, "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+                "children": [
+                    {"role": "Button", "AXLabel": "Don't Allow", "frame": {"x": 65, "y": 460, "width": 130, "height": 44}},
+                ],
+            },
+        ]
+        xctest = MagicMock()
+        xctest.snapshot.side_effect = lambda vp, **kw: {
+            **source_tree(sb_roots, vp),
+            "performance": {"engine": "ios_xctest", "probed_bundles": ["com.apple.springboard"]},
+        }
+        sim = self._make_sim(xctest)
+        stale_proc = MagicMock()
+        stale_proc.poll.return_value = None
+        sim._serve_proc = stale_proc
+        sim._pid_map = MagicMock(return_value={300: "com.apple.camera"})
+        sim.mobile.execute.return_value = {"id": "io.github.apdelrahman1911.nativecmpkit.sample"}
+        sim.observe = MagicMock(return_value=[{
+            "role": "AXApplication", "pid": 5555, "frame": {"x": 0, "y": 0, "width": 402, "height": 874},
+            "children": [{"role": "AXButton", "AXLabel": "Home", "frame": {"x": 20, "y": 60, "width": 100, "height": 44}}],
+        }])
+
+        with patch("process_metrics.simulator_metrics", return_value={"id": "io.github.apdelrahman1911.nativecmpkit.sample", "running": True, "pid": 5555}), \
+             patch("ios_axe.time.sleep", return_value=None):
+            res = sim.execute("app.restart", {"id": "io.github.apdelrahman1911.nativecmpkit.sample", "wait_ready": True})
+
+        self.assertTrue(res["ready"])
+        self.assertEqual(res["pid"], 5555)
+        # Stale serve handle was reset, stray camera host terminated, SpringBoard alert dismissed, Home pressed!
+        self.assertIsNone(sim._serve_proc)
+        sim.mobile.simctl.assert_any_call("terminate", "com.apple.camera", timeout=5)
+        xctest.tap.assert_called_once_with(130, 482)
+        xctest.button.assert_called_once_with("home")
+
+    def test_xctest_swift_runner_recursively_detects_springboard_modals_and_remote_hosts(self):
+        swift = (Path(__file__).resolve().parent.parent / "ios_xctest" / "RunnerTests" / "UitaXCTestRunner.swift").read_text(encoding="utf-8")
+        self.assertIn("containsModalElement(snap)", swift)
+        self.assertIn("hasVisibleRemoteContent(snap)", swift)
+        self.assertIn("com.apple.SharingViewService", swift)
+        self.assertIn("com.apple.mobileslideshow.photospicker", swift)
+        self.assertIn("com.apple.camera", swift)
+        self.assertIn("let rawCandidates = extraBundles + priorityHosts + Self.remoteSystemBundles", swift)
+
+
 if __name__ == "__main__":
     unittest.main()

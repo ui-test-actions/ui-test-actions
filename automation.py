@@ -1731,12 +1731,13 @@ class Automation:
         return self.dispatch("pointer.drag", drag_params)
 
     def _inspect_alert(self):
-        snapshot = self.capture_tree()
+        snapshot = self.capture_tree(scope="all")
         nodes = snapshot["nodes"]
         windows = snapshot.get("windows", [])
         modal_node = next((n for n in reversed(nodes)
-                           if n.get("role") in ("alert", "popover", "sheet", "dialog")
-                           or n.get("properties", {}).get("modal") is True), None)
+                           if (n.get("role") in ("alert", "popover", "sheet", "dialog")
+                               or n.get("properties", {}).get("modal") is True)
+                           and not n.get("occluded")), None)
         modal_win = next((w for w in reversed(windows) if w.get("modal")), None)
         inferred_dialog = False
         w, h = self.session.size
