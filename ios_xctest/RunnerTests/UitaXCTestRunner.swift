@@ -399,16 +399,84 @@ final class UitaXCTestRunner: XCTestCase {
         }
 
         let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
-        let screenFrame = UIScreen.main.bounds.size
+        let screenFrame = resolveViewport(from: roots)
         return [
             "ok": true,
             "engine": "ios_xctest",
             "extract_ms": elapsedMs,
             "probed_bundles": probedBundles,
             "probed_diagnostics": diagnostics,
-            "viewport": ["width": Int(screenFrame.width), "height": Int(screenFrame.height)],
+            "viewport": ["width": Int(round(screenFrame.width)), "height": Int(round(screenFrame.height))],
             "roots": roots,
         ]
+    }
+
+    private func resolveViewport(from roots: [[String: Any]]) -> CGSize {
+        func frameSize(of dict: [String: Any], requireOriginZero: Bool) -> CGSize? {
+            guard let f = dict["frame"] as? [String: Any],
+                  let x = f["x"] as? Double,
+                  let y = f["y"] as? Double,
+                  let w = f["width"] as? Double,
+                  let h = f["height"] as? Double,
+                  x.isFinite, y.isFinite, w.isFinite, h.isFinite,
+                  w > 0, h > 0 else {
+                return nil
+            }
+            if requireOriginZero && (abs(x) > 1.0 || abs(y) > 1.0) {
+                return nil
+            }
+            return CGSize(width: w, height: h)
+        }
+
+        // 1. Prefer the target (non-remote) application root or Window frame anchored at (0, 0),
+        //    which is always in the exact point coordinate space of XCUIElementSnapshot frames.
+        for root in roots where (root["is_remote_host"] as? Bool) != true {
+            if let sz = frameSize(of: root, requireOriginZero: true) {
+                return sz
+            }
+            if let kids = root["children"] as? [[String: Any]] {
+                for child in kids where (child["role"] as? String) == "Window" {
+                    if let sz = frameSize(of: child, requireOriginZero: true) {
+                        return sz
+                    }
+                }
+            }
+        }
+
+        // 2. Next, any full-screen root anchored at (0, 0) (largest area wins).
+        var bestFull: CGSize?
+        for root in roots {
+            if let sz = frameSize(of: root, requireOriginZero: true) {
+                if bestFull == nil || (sz.width * sz.height) > (bestFull!.width * bestFull!.height) {
+                    bestFull = sz
+                }
+            }
+        }
+        if let bestFull = bestFull {
+            return bestFull
+        }
+
+        // 3. Query SpringBoard's frame directly (same coordinate system as screenCoordinate(x:y:))
+        //    so XCTRunner's legacy 320x480 UIScreen.main.bounds never leaks into viewport.
+        let sbFrame = XCUIApplication(bundleIdentifier: "com.apple.springboard").frame
+        if sbFrame.size.width.isFinite && sbFrame.size.height.isFinite
+            && sbFrame.size.width > 0 && sbFrame.size.height > 0 {
+            return sbFrame.size
+        }
+
+        // 4. Fallback to bounding extent of roots or UIScreen.main.bounds.
+        var maxW = UIScreen.main.bounds.size.width
+        var maxH = UIScreen.main.bounds.size.height
+        for root in roots {
+            if let f = root["frame"] as? [String: Any],
+               let x = f["x"] as? Double, let y = f["y"] as? Double,
+               let w = f["width"] as? Double, let h = f["height"] as? Double,
+               x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 {
+                maxW = max(maxW, CGFloat(x + w))
+                maxH = max(maxH, CGFloat(y + h))
+            }
+        }
+        return CGSize(width: maxW, height: maxH)
     }
 
     private func serializeSnapshot(

@@ -733,5 +733,348 @@ class TestIssue17MacOSLiveForegroundProbes(unittest.TestCase):
         self.assertEqual(pids, [(555, "Mobile Release Kit")])
 
 
+class TestIssue20RetryableInitialCapture(unittest.TestCase):
+    def test_initial_capture_retries_retryable_command_error_and_succeeds(self):
+        from contract import CommandError
+        import session as session_mod
+
+        fake_session = MagicMock()
+        fake_session.capture.side_effect = [
+            CommandError(
+                "driver_not_ready",
+                "AXe describe-ui unavailable: Command 'axe' timed out after 20 seconds",
+                503,
+                retryable=True,
+                retry_after_ms=500,
+            ),
+            b"\x89PNG\r\n\x1a\nok-second-frame",
+        ]
+        with patch("session.time.sleep", return_value=None):
+            res = session_mod._initial_capture(fake_session, 45, lambda: False)
+        self.assertEqual(res, b"\x89PNG\r\n\x1a\nok-second-frame")
+        self.assertEqual(fake_session.capture.call_count, 2)
+
+    def test_initial_capture_does_not_retry_non_retryable_command_error(self):
+        from contract import CommandError
+        import session as session_mod
+
+        for flag in (False, None):
+            with self.subTest(retryable=flag):
+                fake_session = MagicMock()
+                fake_session.capture.side_effect = CommandError(
+                    "invalid_arguments", "Permanent viewport misconfiguration", 400, retryable=flag,
+                )
+                with patch("session.time.sleep", return_value=None):
+                    with self.assertRaises(CommandError) as ctx:
+                        session_mod._initial_capture(fake_session, 45, lambda: False)
+                self.assertEqual(ctx.exception.code, "invalid_arguments")
+                self.assertEqual(fake_session.capture.call_count, 1)
+
+    def test_initial_capture_stops_after_four_attempts_on_continuous_retryable_command_error(self):
+        from contract import CommandError
+        import session as session_mod
+
+        fake_session = MagicMock()
+        fake_session.capture.side_effect = CommandError(
+            "driver_not_ready", "AXe describe-ui unavailable", 503, retryable=True, retry_after_ms=500,
+        )
+        with patch("session.time.sleep", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                session_mod._initial_capture(fake_session, 45, lambda: False)
+        self.assertIn("Initial screenshot capture failed after 4 attempt(s)", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, CommandError)
+        self.assertEqual(fake_session.capture.call_count, 4)
+
+
+class TestIssue21DesktopWheelScrollIntoView(unittest.TestCase):
+    def test_macos_webkit_scroll_into_view_uses_wheel_and_aligns_to_target_column(self):
+        from automation import Automation
+
+        class _MacWebKitDriver:
+            def __init__(self):
+                self.scroll_offset = 0
+                self.scroll_calls = []
+                self.drag_calls = []
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.click", "pointer.drag", "pointer.scroll"}
+
+            def execute(self, command, params):
+                if command == "pointer.drag":
+                    # Dragging inside macOS WKWebView selects text and does NOT scroll!
+                    self.drag_calls.append(dict(params))
+                    return {"dragged": True}
+                if command == "pointer.scroll":
+                    self.scroll_calls.append(dict(params))
+                    # Only wheel events inside the right-hand main pane (x >= 350) scroll the content!
+                    if 350 <= params["x"] <= 1150 and 100 <= params["y"] <= 750:
+                        self.scroll_offset = max(0, min(600, self.scroll_offset + params.get("dy", 0) * 18))
+                    return {"scrolled": True}
+                if command == "tree.snapshot":
+                    # Window is (100, 100, 1050, 650) on a 1440x900 desktop; full-document AXWebArea is 1600px tall.
+                    # Disclosure starts below screen at y=980 in the right-hand main pane (x=720..1040).
+                    disc_y = 980 - self.scroll_offset
+                    return {
+                        "nodes": [
+                            {
+                                "id": "mac:1:0", "parent_id": None, "role": "window", "name": "Mobile Release Kit",
+                                "visible": True, "enabled": True,
+                                "bounds": {"x": 100, "y": 100, "width": 1050, "height": 650},
+                            },
+                            {
+                                "id": "mac:1:0.0", "parent_id": "mac:1:0", "role": "webarea", "name": "Overview",
+                                "visible": True, "enabled": True,
+                                "bounds": {"x": 100, "y": 128, "width": 1050, "height": 1600},
+                            },
+                            {
+                                "id": "mac:1:0.0.1", "parent_id": "mac:1:0.0", "role": "heading",
+                                "name": "Project Overview", "visible": True, "enabled": True,
+                                "bounds": {"x": 420, "y": 160 - self.scroll_offset, "width": 300, "height": 32},
+                            },
+                            {
+                                "id": "mac:1:0.0.2", "parent_id": "mac:1:0.0", "role": "disclosuretriangle",
+                                "name": "Edit version & build number", "label": "Edit version & build number",
+                                "visible": True, "enabled": True,
+                                "bounds": {"x": 720, "y": disc_y, "width": 320, "height": 34},
+                            },
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(f"unexpected command {command}")
+
+        drv = _MacWebKitDriver()
+        session = MagicMock()
+        session.target = "macos"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (1440, 900)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, rep = auto.execute({
+                "request_id": "scroll-mac-1",
+                "command": "element.scroll_into_view",
+                "params": {
+                    "selector": {
+                        "label_contains": "Edit version & build number",
+                        "role": "disclosuretriangle",
+                        "enabled": True,
+                    },
+                    "max_scrolls": 5,
+                },
+            })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertTrue(rep["result"]["found"])
+        self.assertEqual(drv.drag_calls, [])
+        self.assertGreaterEqual(len(drv.scroll_calls), 1)
+        for call in drv.scroll_calls:
+            # Must scroll downward with positive dy, aligned in target's column & clipped inside window!
+            self.assertGreater(call["dy"], 0)
+            self.assertGreaterEqual(call["x"], 720)
+            self.assertLessEqual(call["x"], 1040)
+            self.assertGreaterEqual(call["y"], 128)
+            self.assertLessEqual(call["y"], 749)
+
+    def test_mobile_scroll_into_view_continues_using_pointer_drag(self):
+        from automation import Automation
+
+        class _MobileDriver:
+            def __init__(self):
+                self.offset = 0
+                self.drag_calls = []
+                self.scroll_calls = []
+
+            def capabilities(self):
+                return {"tree.snapshot", "pointer.drag", "pointer.scroll"}
+
+            def execute(self, command, params):
+                if command == "pointer.drag":
+                    self.drag_calls.append(dict(params))
+                    self.offset += 400
+                    return {"dragged": True}
+                if command == "pointer.scroll":
+                    self.scroll_calls.append(dict(params))
+                    return {"scrolled": True}
+                if command == "tree.snapshot":
+                    y = 1100 - self.offset
+                    return {
+                        "nodes": [
+                            {"id": "1", "parent_id": None, "role": "scrollarea", "visible": True, "enabled": True,
+                             "bounds": {"x": 0, "y": 0, "width": 400, "height": 800}},
+                            {"id": "2", "parent_id": "1", "role": "button", "label": "Deep Button",
+                             "visible": y < 800, "enabled": True,
+                             "bounds": {"x": 40, "y": y, "width": 200, "height": 44} if y < 800 else None,
+                             "raw_bounds": {"x": 40, "y": y, "width": 200, "height": 44}},
+                        ],
+                        "truncated": False,
+                    }
+                raise AssertionError(command)
+
+        drv = _MobileDriver()
+        session = MagicMock()
+        session.target = "ios"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (400, 800)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        with patch("automation.time.sleep", return_value=None):
+            st, rep = auto.execute({
+                "request_id": "scroll-ios-1",
+                "command": "element.scroll_into_view",
+                "params": {"selector": {"label": "Deep Button"}, "max_scrolls": 5},
+            })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["result"]["found"])
+        self.assertGreaterEqual(len(drv.drag_calls), 1)
+        self.assertEqual(drv.scroll_calls, [])
+
+
+class TestIssue22StandaloneXCTestViewport(unittest.TestCase):
+    def _alert_roots(self, w=420, h=912):
+        def node(role, label, x, y, nw, nh, children=()):
+            return {
+                "role": role,
+                "AXLabel": label,
+                "frame": {"x": x, "y": y, "width": nw, "height": nh},
+                "children": list(children),
+            }
+
+        return [
+            node("Application", "Sample", 0, 0, w, h, [
+                node("Alert", "Alert Dialog", 50, 385, 320, 165, [
+                    node("StaticText", "Message", 80, 430, 260, 30),
+                    node("Button", "Ok", 70, 494, 135, 40),
+                    node("Button", "Cancel", 210, 494, 135, 40),
+                ]),
+            ]),
+        ]
+
+    def test_snapshot_derives_viewport_from_target_app_root_and_preserves_alert_buttons(self):
+        from types import SimpleNamespace
+        from ios_xctest import IosXCTestDriver
+
+        roots = self._alert_roots(420, 912)
+        driver = IosXCTestDriver(
+            "http://127.0.0.1:12345",
+            SimpleNamespace(app_ids={"example.native.alert"}, device="fixture"),
+        )
+        # Even when runner metadata / stale cached viewport reports 320x480,
+        # the target Application root frame (420x912) must govern visibility clipping!
+        driver.viewport = (320, 480)
+        raw = {"viewport": {"width": 320, "height": 480}, "roots": roots}
+        with patch.object(driver.client, "snapshot_raw", return_value=raw):
+            snap = driver.execute("tree.snapshot", {"include_hidden": False})
+        names = {row.get("name") or row.get("label") for row in snap["nodes"]}
+        self.assertIn("Message", names)
+        self.assertIn("Ok", names)
+        self.assertIn("Cancel", names)
+        self.assertEqual(driver.viewport, (420, 912))
+
+    def test_capture_validates_viewport_against_framebuffer_and_handles_rotation(self):
+        import sys
+        from types import SimpleNamespace
+        from ios_xctest import IosXCTestDriver
+
+        try:
+            from PIL import Image
+            has_pil = True
+        except ImportError:
+            has_pil = False
+
+        driver = IosXCTestDriver(
+            "http://127.0.0.1:12345",
+            SimpleNamespace(app_ids={"example.native.alert"}, device="fixture", is_physical_ios=False),
+        )
+        portrait_raw = {"viewport": {"width": 320, "height": 480}, "roots": self._alert_roots(420, 912)}
+        landscape_raw = {"viewport": {"width": 320, "height": 480}, "roots": self._alert_roots(912, 420)}
+
+        if has_pil:
+            def make_png(w, h):
+                buf = io.BytesIO()
+                Image.new("RGB", (w, h), (20, 40, 60)).save(buf, "PNG")
+                return buf.getvalue()
+
+            # Portrait 3x iPhone Air framebuffer (1260x2736) with bogus 320x480 UIScreen viewport
+            with patch.object(driver.client, "screenshot", return_value=make_png(1260, 2736)), \
+                 patch.object(driver.client, "snapshot_raw", return_value=portrait_raw):
+                out = driver.capture()
+            with Image.open(io.BytesIO(out)) as img:
+                self.assertEqual(img.size, (420, 912))
+            self.assertEqual(driver.viewport, (420, 912))
+
+            # Rotation to landscape (2736x1260) refreshes viewport to (912, 420)
+            with patch.object(driver.client, "screenshot", return_value=make_png(2736, 1260)), \
+                 patch.object(driver.client, "snapshot_raw", return_value=landscape_raw):
+                out_rot = driver.capture()
+            with Image.open(io.BytesIO(out_rot)) as img:
+                self.assertEqual(img.size, (912, 420))
+            self.assertEqual(driver.viewport, (912, 420))
+            return
+
+        class _FakeImg:
+            def __init__(self, size):
+                self.size = size
+                self.resized_to = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def resize(self, new_size, *_a):
+                child = _FakeImg(new_size)
+                child.resized_to = new_size
+                return child
+
+            def save(self, buf, _fmt):
+                buf.write(f"PNG:{self.size[0]}x{self.size[1]}".encode())
+
+        class _FakeImageMod:
+            Resampling = SimpleNamespace(LANCZOS=1)
+
+            @staticmethod
+            def open(bio):
+                w, h = map(int, bio.getvalue().decode().split("x"))
+                return _FakeImg((w, h))
+
+        fake_pil = SimpleNamespace(Image=_FakeImageMod)
+        with patch.dict(sys.modules, {"PIL": fake_pil, "PIL.Image": _FakeImageMod}):
+            with patch.object(driver.client, "screenshot", return_value=b"1260x2736"), \
+                 patch.object(driver.client, "snapshot_raw", return_value=portrait_raw):
+                out = driver.capture()
+            self.assertEqual(out, b"PNG:420x912")
+            self.assertEqual(driver.viewport, (420, 912))
+
+            with patch.object(driver.client, "screenshot", return_value=b"2736x1260"), \
+                 patch.object(driver.client, "snapshot_raw", return_value=landscape_raw):
+                out_rot = driver.capture()
+            self.assertEqual(out_rot, b"PNG:912x420")
+            self.assertEqual(driver.viewport, (912, 420))
+
+    def test_resolve_viewport_rejects_aspect_mismatched_320x480_when_roots_empty(self):
+        from ios_xctest import _resolve_xctest_viewport
+
+        vp = _resolve_xctest_viewport(
+            {"viewport": {"width": 320, "height": 480}, "roots": []},
+            image_size=(1260, 2736),
+        )
+        self.assertEqual(vp, (1260, 2736))
+
+    def test_xctest_host_plist_and_swift_runner_use_native_screen_and_root_viewport(self):
+        root = Path(__file__).resolve().parent.parent
+        plist = (root / "ios_xctest" / "HostApp" / "Info.plist").read_text(encoding="utf-8")
+        self.assertIn("<key>UILaunchScreen</key>", plist)
+        self.assertNotIn("<string></string>", plist)
+
+        swift = (root / "ios_xctest" / "RunnerTests" / "UitaXCTestRunner.swift").read_text(encoding="utf-8")
+        self.assertIn("resolveViewport(from: roots)", swift)
+        self.assertIn('XCUIApplication(bundleIdentifier: "com.apple.springboard").frame', swift)
+
+
 if __name__ == "__main__":
     unittest.main()

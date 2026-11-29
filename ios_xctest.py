@@ -21,10 +21,103 @@ import time
 from urllib.parse import urlsplit
 
 from contract import CommandError
-from ios_axe import source_tree
+from ios_axe import frame, source_tree
 
 
 MAX_XCTEST_RESPONSE = 12 * 1024 * 1024
+
+
+def _aspect_close(vp, image_size, tol=0.06) -> bool:
+    if not vp or not image_size:
+        return False
+    vw, vh = vp
+    iw, ih = image_size
+    if vw <= 0 or vh <= 0 or iw <= 0 or ih <= 0:
+        return False
+    r1 = vw / vh
+    r2 = iw / ih
+    return abs(r1 - r2) / max(r1, r2) <= tol
+
+
+def _extract_root_viewport(roots) -> tuple[int, int] | None:
+    """Derive viewport dimensions from target Application/Window frames in the XCTest coordinate system."""
+    if not isinstance(roots, list) or not roots:
+        return None
+
+    def _valid_origin_zero(node):
+        box = frame(node)
+        if box is None:
+            return None
+        x, y, w, h = box
+        if abs(x) <= 1 and abs(y) <= 1 and w > 0 and h > 0:
+            return (w, h)
+        return None
+
+    # 1. Non-remote target application root (or its direct full-screen Window child) anchored at (0, 0).
+    best_non_remote = None
+    for root in roots:
+        if not isinstance(root, dict) or root.get("is_remote_host") or root.get("is_remote"):
+            continue
+        sz = _valid_origin_zero(root)
+        if sz is None and isinstance(root.get("children"), list):
+            for child in root["children"]:
+                if isinstance(child, dict) and str(child.get("role") or child.get("type") or "") == "Window":
+                    sz = _valid_origin_zero(child)
+                    if sz is not None:
+                        break
+        if sz is not None and (best_non_remote is None or sz[0] * sz[1] > best_non_remote[0] * best_non_remote[1]):
+            best_non_remote = sz
+    if best_non_remote is not None:
+        return best_non_remote
+
+    # 2. Any full-screen root anchored at (0, 0) (largest area wins).
+    best_any = None
+    for root in roots:
+        if not isinstance(root, dict):
+            continue
+        sz = _valid_origin_zero(root)
+        if sz is not None and (best_any is None or sz[0] * sz[1] > best_any[0] * best_any[1]):
+            best_any = sz
+    if best_any is not None:
+        return best_any
+
+    # 3. Fallback: non-remote root extent when anchored away from (0, 0) (e.g. Slide Over / Split View).
+    best_ext = None
+    for root in roots:
+        if not isinstance(root, dict) or root.get("is_remote_host") or root.get("is_remote"):
+            continue
+        box = frame(root)
+        if box is not None and box[0] >= 0 and box[1] >= 0:
+            ext = (box[0] + box[2], box[1] + box[3])
+            if best_ext is None or ext[0] * ext[1] > best_ext[0] * best_ext[1]:
+                best_ext = ext
+    return best_ext
+
+
+def _resolve_xctest_viewport(raw: dict | None, *, fallback_viewport=None, image_size=None) -> tuple[int, int] | None:
+    """Resolve the true point viewport from XCTest roots/metadata, validated against framebuffer aspect ratio."""
+    raw = raw if isinstance(raw, dict) else {}
+    root_vp = _extract_root_viewport(raw.get("roots"))
+    rv = raw.get("viewport")
+    reported_vp = None
+    if isinstance(rv, dict):
+        rw, rh = rv.get("width"), rv.get("height")
+        if type(rw) in (int, float) and type(rh) in (int, float) and rw > 0 and rh > 0:
+            reported_vp = (round(rw), round(rh))
+
+    if image_size:
+        for candidate in (root_vp, reported_vp, fallback_viewport):
+            if candidate and _aspect_close(candidate, image_size):
+                return candidate
+        if root_vp:
+            return root_vp
+        return image_size
+
+    if root_vp:
+        return root_vp
+    if fallback_viewport:
+        return fallback_viewport
+    return reported_vp
 
 
 def _allocate_port() -> int:
@@ -48,6 +141,7 @@ class XCTestClient:
         self.host = parsed.hostname
         self.port = parsed.port
         self.token = token
+        self.last_viewport = None
 
     def _request(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 15.0):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
@@ -100,11 +194,8 @@ class XCTestClient:
             extra_bundles=extra_bundles,
         )
         roots = raw.get("roots") or []
-        vp = viewport
-        if not vp:
-            rv = raw.get("viewport") or {}
-            if rv.get("width") and rv.get("height"):
-                vp = (int(rv["width"]), int(rv["height"]))
+        vp = _resolve_xctest_viewport(raw, fallback_viewport=viewport)
+        self.last_viewport = vp
         t_norm0 = time.monotonic()
         tree = source_tree(roots, vp, limit=limit, include_hidden=include_hidden)
         t_done = time.monotonic()
@@ -300,6 +391,7 @@ class IosXCTestDriver:
         self.client = XCTestClient(endpoint, token=token)
         self.mobile = mobile
         self.viewport = None
+        self.capture_size = None
         self.active_bundle_id = next(iter(sorted(mobile.app_ids)), "") if getattr(mobile, "app_ids", None) else ""
 
     def capabilities(self):
@@ -323,13 +415,16 @@ class IosXCTestDriver:
         else:
             raw = self.client.screenshot()
         with Image.open(BytesIO(raw)) as img:
-            if self.viewport is None:
-                snap = self.client.snapshot_raw(bundle_id=self.active_bundle_id, include_remote=False, max_depth=4)
-                rv = snap.get("viewport") or {}
-                if rv.get("width") and rv.get("height"):
-                    self.viewport = (int(rv["width"]), int(rv["height"]))
-                else:
-                    self.viewport = img.size
+            if self.viewport is None or img.size != self.capture_size:
+                snap = self.client.snapshot_raw(
+                    bundle_id=self.active_bundle_id,
+                    include_remote=not bool(self.active_bundle_id),
+                    max_depth=4,
+                )
+                self.viewport = _resolve_xctest_viewport(
+                    snap, fallback_viewport=self.viewport, image_size=img.size,
+                )
+                self.capture_size = img.size
             if img.size != self.viewport:
                 img = img.resize(self.viewport, Image.Resampling.LANCZOS)
             out = BytesIO()
@@ -349,7 +444,7 @@ class IosXCTestDriver:
 
     def execute(self, command, params):
         if command == "tree.snapshot":
-            return self.client.snapshot(
+            tree = self.client.snapshot(
                 self.viewport,
                 bundle_id=self.active_bundle_id,
                 limit=params.get("limit", 2500),
@@ -357,6 +452,9 @@ class IosXCTestDriver:
                 include_remote=True,
                 max_depth=params.get("max_depth", 48),
             )
+            if self.client.last_viewport:
+                self.viewport = self.client.last_viewport
+            return tree
         if command == "pointer.click":
             hold_s = params.get("hold_ms", 0) / 1000.0
             return self.client.tap(params["x"], params["y"], duration=hold_s, count=params.get("count", 1))
@@ -370,7 +468,9 @@ class IosXCTestDriver:
         if command == "text.insert":
             return self.client.type_text(params["text"], bundle_id=self.active_bundle_id)
         if command == "device.orientation":
-            return self.client.orientation(params["orientation"])
+            res = self.client.orientation(params["orientation"])
+            self.capture_size = None
+            return res
         if command == "device.info":
             from physical_devices import check_usbmuxd_available, ios_signing_readiness, probe_ios_physical_device
             is_phys = getattr(self.mobile, "is_physical_ios", False)
