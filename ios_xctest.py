@@ -214,8 +214,14 @@ class XCTestClient:
         }
         return tree
 
-    def tap(self, x: float, y: float, *, duration: float = 0.0, count: int = 1) -> dict:
-        _, raw = self._request("POST", "/tap", {"x": x, "y": y, "duration": duration, "count": count})
+    def tap(self, x: float, y: float, *, duration: float = 0.0, count: int = 1,
+            bundle_id: str = "", target: dict | None = None) -> dict:
+        payload: dict = {"x": x, "y": y, "duration": duration, "count": count}
+        if bundle_id:
+            payload["bundle_id"] = bundle_id
+        if isinstance(target, dict) and target:
+            payload["target"] = target
+        _, raw = self._request("POST", "/tap", payload)
         return json.loads(raw.decode("utf-8"))
 
     def drag(self, x: float, y: float, end_x: float, end_y: float, *, hold: float = 0.05) -> dict:
@@ -408,6 +414,8 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
 class IosXCTestDriver:
     """Standalone iOS driver backed by `UitaXCTestRunner` (supports physical iOS devices & Simulators)."""
 
+    supports_semantic_click_target = True
+
     def __init__(self, endpoint: str, mobile, *, token: str = ""):
         self.client = XCTestClient(endpoint, token=token)
         self.mobile = mobile
@@ -478,11 +486,25 @@ class IosXCTestDriver:
             return tree
         if command == "pointer.click":
             hold_s = params.get("hold_ms", 0) / 1000.0
-            return self.client.tap(params["x"], params["y"], duration=hold_s, count=params.get("count", 1))
+            target = params.get("_target") if isinstance(params.get("_target"), dict) else None
+            target_bundle = (target.get("owner_app") if target else None) or self.active_bundle_id
+            return self.client.tap(
+                params["x"],
+                params["y"],
+                duration=hold_s,
+                count=params.get("count", 1),
+                bundle_id=target_bundle,
+                target=target,
+            )
         if command == "pointer.double_tap":
-            return self.client.tap(params["x"], params["y"], count=2)
+            return self.client.tap(params["x"], params["y"], count=2, bundle_id=self.active_bundle_id)
         if command == "pointer.long_press":
-            return self.client.tap(params["x"], params["y"], duration=max(0.2, params.get("duration_ms", 800) / 1000.0))
+            return self.client.tap(
+                params["x"],
+                params["y"],
+                duration=max(0.2, params.get("duration_ms", 800) / 1000.0),
+                bundle_id=self.active_bundle_id,
+            )
         if command in ("pointer.drag", "pointer.swipe"):
             hold_s = max(0.05, params.get("hold_ms", 50) / 1000.0)
             return self.client.drag(params["x"], params["y"], params["end_x"], params["end_y"], hold=hold_s)

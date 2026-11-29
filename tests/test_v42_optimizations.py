@@ -1447,6 +1447,197 @@ class TestIssue28IosHybridLatencyAndDeadlines(unittest.TestCase):
         self.assertIsNone(res)
         self.assertIsNone(sim._serve_proc)
 
+    def test_axe_serve_partial_line_without_newline_respects_deadline(self):
+        import os
+        if os.name != "posix":
+            self.skipTest("AXe serve pipe select() runs on POSIX (macOS)")
+
+        r_fd, w_fd = os.pipe()
+        try:
+            os.write(w_fd, b'{"schema":"axe.output.command-result","partial":true')
+            with os.fdopen(r_fd, "rb", buffering=0) as r_stream:
+                buf = bytearray()
+                t0 = time.monotonic()
+                line = AxeSimulator._readline_bounded(r_stream, 0.08, buf)
+                elapsed = time.monotonic() - t0
+            self.assertIsNone(line)
+            self.assertLess(elapsed, 0.5)
+            # Partial bytes were read into buf without hanging past deadline
+            self.assertTrue(buf.startswith(b'{"schema"'))
+        finally:
+            os.close(w_fd)
+
+    def test_axe_serve_multi_chunk_line_and_leftover_buffer(self):
+        import os
+        if os.name != "posix":
+            self.skipTest("AXe serve pipe select() runs on POSIX (macOS)")
+
+        r_fd, w_fd = os.pipe()
+        try:
+            buf = bytearray()
+            with os.fdopen(r_fd, "rb", buffering=0) as r_stream:
+                os.write(w_fd, b'{"ok":true,"n":1}\n{"ok":true,')
+                line1 = AxeSimulator._readline_bounded(r_stream, 0.5, buf)
+                self.assertEqual(line1, '{"ok":true,"n":1}\n')
+                os.write(w_fd, b'"n":2}\n')
+                line2 = AxeSimulator._readline_bounded(r_stream, 0.5, buf)
+                self.assertEqual(line2, '{"ok":true,"n":2}\n')
+                self.assertEqual(bytes(buf), b"")
+        finally:
+            os.close(w_fd)
+
+    def test_sim_bridge_does_not_block_first_snapshot_while_compiling_and_disables_after_timeouts(self):
+        with patch.object(IosSimulatorSnapshotBridge, "_cached_binary_path", return_value=None), \
+             patch.object(IosSimulatorSnapshotBridge, "warm_async") as mock_warm:
+            bridge = IosSimulatorSnapshotBridge("SIM-UDID", enabled=True)
+            mock_warm.assert_called_once()
+            t0 = time.monotonic()
+            resp = bridge.snapshot(max_depth=32, max_nodes=260, deadline=time.monotonic() + 2.0)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(resp)
+            self.assertLess(elapsed, 0.2)
+
+        # Two consecutive request timeouts must stop the process and disable the bridge.
+        bridge2 = IosSimulatorSnapshotBridge("SIM-UDID", enabled=False)
+        bridge2.enabled = True
+        bridge2._ensure_started = MagicMock(return_value=True)
+        bridge2._connect = MagicMock(side_effect=TimeoutError("timed out"))
+        bridge2.stop_process = MagicMock()
+        self.assertIsNone(bridge2.snapshot(deadline=time.monotonic() + 2.0))
+        self.assertIsNone(bridge2._disabled_reason)
+        self.assertIsNone(bridge2.snapshot(deadline=time.monotonic() + 2.0))
+        self.assertEqual(bridge2._disabled_reason, "request_timeout")
+        self.assertEqual(bridge2.stop_process.call_count, 2)
+
+    def test_ios_snapshot_budget_raises_typed_driver_timeout_with_stages_ms(self):
+        import subprocess
+        from contract import CommandError
+
+        xctest = MagicMock()
+        xctest.snapshot_raw = MagicMock()
+        xctest.snapshot.side_effect = RuntimeError("XCTest runner request failed: timed out")
+        sim = self._make_sim(xctest=xctest)
+        sim.axe = MagicMock(side_effect=subprocess.TimeoutExpired(["axe", "describe-ui"], 10))
+        sim._remote_candidate_bundles = MagicMock(return_value=[])
+
+        with self.assertRaises(CommandError) as ctx:
+            sim.execute("tree.snapshot", {"limit": 260})
+        err = ctx.exception
+        self.assertEqual(err.code, "driver_timeout")
+        self.assertEqual(err.status, 504)
+        self.assertTrue(err.retryable)
+        self.assertIn("stages_ms", err.details)
+        self.assertIn("axe_ms", err.details["stages_ms"])
+        self.assertIn("budget_ms", err.details)
+        self.assertIn("failed_stage", err.details)
+
+    def test_sim_bridge_objc_narrows_has_remote_markers(self):
+        src = (Path(__file__).resolve().parent.parent / "ios_sim_bridge" / "uita_sim_bridge.m").read_text(encoding="utf-8")
+        self.assertIn('@"AXRemoteElement"', src)
+        self.assertNotIn('@"HostView"', src)
+        self.assertNotIn('@"_UISceneHosting"', src)
+
+
+class TestIssue33StandaloneIosXctestModalActivation(unittest.TestCase):
+    def test_click_element_forwards_modal_target_metadata_to_ios_xctest_driver(self):
+        from automation import Automation
+        from ios_xctest import IosXCTestDriver
+
+        mobile = MagicMock()
+        mobile.capabilities.return_value = set()
+        mobile.app_ids = {"io.github.apdelrahman1911.nativecmpkit.sample"}
+        drv = IosXCTestDriver("http://127.0.0.1:8199", mobile)
+        drv.viewport = (420, 912)
+        tap_calls = []
+
+        def fake_tap(x, y, *, duration=0.0, count=1, bundle_id="", target=None):
+            tap_calls.append((x, y, duration, count, bundle_id, target))
+            return {
+                "ok": True,
+                "x": x,
+                "y": y,
+                "count": count,
+                "injected_touch_sequences": 1,
+                "dispatch_method": "xcui_modal_element_tap" if (target and target.get("in_modal")) else "xcui_app_coordinate_tap",
+            }
+
+        drv.client.tap = fake_tap
+        drv.client.snapshot = MagicMock(return_value={
+            "nodes": [
+                {
+                    "id": "0", "parent_id": None, "role": "application", "label": "NativeCmpKit",
+                    "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                    "visible": True, "enabled": True,
+                    "bounds": {"x": 0, "y": 0, "width": 420, "height": 912},
+                },
+                {
+                    "id": "0.1", "parent_id": "0", "role": "alert", "label": "Alert Dialog",
+                    "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                    "visible": True, "enabled": True, "properties": {"modal": True},
+                    "bounds": {"x": 50, "y": 380, "width": 320, "height": 180},
+                },
+                {
+                    "id": "0.1.0", "parent_id": "0.1", "role": "button", "label": "Cancel", "name": "Cancel",
+                    "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                    "visible": True, "enabled": True, "properties": {"clickable": True},
+                    "bounds": {"x": 214, "y": 495, "width": 140, "height": 48},
+                },
+                {
+                    "id": "0.2", "parent_id": "0", "role": "button", "label": "Show Alert Dialog", "name": "Show Alert Dialog",
+                    "owner_app": "io.github.apdelrahman1911.nativecmpkit.sample",
+                    "visible": True, "enabled": True, "properties": {"clickable": True},
+                    "bounds": {"x": 110, "y": 240, "width": 200, "height": 48},
+                },
+            ],
+            "truncated": False,
+        })
+
+        session = MagicMock()
+        session.target = "ios"
+        session.driver = drv
+        session.deadline = time.monotonic() + 300.0
+        session.size = (420, 912)
+        session.startup = {}
+        auto = Automation(session, drv)
+
+        st, rep = auto.execute({
+            "request_id": "click-cancel-modal-1",
+            "command": "element.click",
+            "params": {"selector": {"label": "Cancel", "visible": True}},
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["result"]["injected_touch_sequences"], 1)
+        self.assertEqual(rep["result"]["dispatch_method"], "xcui_modal_element_tap")
+        self.assertEqual(len(tap_calls), 1)
+        x, y, dur, cnt, bid, target = tap_calls[0]
+        self.assertEqual((x, y, dur, cnt), (284, 519, 0.0, 1))
+        self.assertEqual(bid, "io.github.apdelrahman1911.nativecmpkit.sample")
+        self.assertTrue(target["in_modal"])
+        self.assertEqual(target["label"], "Cancel")
+
+        # Non-modal button click sends in_modal=False
+        st2, rep2 = auto.execute({
+            "request_id": "click-normal-btn-2",
+            "command": "element.click",
+            "params": {"selector": {"label": "Show Alert Dialog", "visible": True}},
+        })
+        self.assertEqual(st2, 200)
+        self.assertFalse(tap_calls[1][5]["in_modal"])
+        self.assertEqual(rep2["result"]["dispatch_method"], "xcui_app_coordinate_tap")
+
+    def test_xctest_runner_swift_implements_modal_element_activation_and_touch_telemetry(self):
+        src = (
+            Path(__file__).resolve().parent.parent
+            / "ios_xctest" / "RunnerTests" / "UitaXCTestRunner.swift"
+        ).read_text(encoding="utf-8")
+        self.assertIn("findModalButton(", src)
+        self.assertIn('"xcui_modal_element_tap"', src)
+        self.assertIn('"xcui_app_coordinate_tap"', src)
+        self.assertIn('"injected_touch_sequences"', src)
+        self.assertIn('"dispatch_method"', src)
+        self.assertIn("modalMatch.button.tap()", src)
+
 
 class TestIssue29AndroidComposeDialogDismissWait(unittest.TestCase):
     def test_element_wait_forces_refresh_on_retry_iterations_after_dialog_dismisses(self):

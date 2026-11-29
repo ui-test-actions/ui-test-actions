@@ -326,8 +326,9 @@ static NSArray<NSString *> *decodeTraitNames(uint64_t traits) {
         }
     }
 
-    if (elType && ([elType containsString:@"Remote"] || [elType containsString:@"_UISceneHosting"]
-                   || [elType containsString:@"DocumentPicker"] || [elType containsString:@"HostView"])) {
+    if (elType && ([elType containsString:@"AXRemoteElement"] || [elType containsString:@"_UIRemoteView"]
+                   || [elType containsString:@"UIDocumentPicker"] || [elType containsString:@"PHPicker"]
+                   || [elType containsString:@"RemoteViewController"])) {
         *hasRemote = YES;
     }
 

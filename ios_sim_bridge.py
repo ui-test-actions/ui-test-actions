@@ -19,6 +19,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -39,6 +40,49 @@ class IosSimulatorSnapshotBridge:
         self._proc: subprocess.Popen | None = None
         self._sock: socket.socket | None = None
         self._disabled_reason: str | None = None
+        self._consecutive_failures: int = 0
+        self._build_lock = threading.Lock()
+        self._build_started = False
+        self._build_done = False
+        if self.enabled:
+            self.warm_async()
+
+    @staticmethod
+    def _cached_binary_path() -> Path | None:
+        if not _SOURCE_PATH.is_file():
+            return None
+        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+        digest = hashlib.sha256(_SOURCE_PATH.read_bytes()).hexdigest()[:12]
+        cache_dir = Path(tempfile.gettempdir()) / "uita-sim-bridge-cache"
+        out_bin = cache_dir / f"uita-sim-bridge-{digest}-{arch}"
+        if out_bin.is_file() and os.access(out_bin, os.X_OK):
+            return out_bin
+        return None
+
+    def warm_async(self) -> None:
+        """Pre-compile the Simulator bridge binary off the request path so first tree.snapshot never blocks on clang."""
+        if not self.enabled or self._disabled_reason is not None:
+            return
+        cached = self._cached_binary_path()
+        if cached is not None:
+            self._binary = cached
+            self._build_done = True
+            return
+        with self._build_lock:
+            if self._build_started:
+                return
+            self._build_started = True
+
+        def _worker():
+            try:
+                built = self._build_binary()
+                self._binary = built
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                self._disabled_reason = f"build_failed:{str(exc)[:180]}"
+            finally:
+                self._build_done = True
+
+        threading.Thread(target=_worker, name="uita-sim-bridge-build", daemon=True).start()
 
     @staticmethod
     def _build_binary() -> Path:
@@ -81,15 +125,47 @@ class IosSimulatorSnapshotBridge:
                 pass
             self._sock = None
 
-    def _ensure_started(self, timeout_s: float = 8.0) -> bool:
+    @staticmethod
+    def _read_ready_line(stream, deadline: float) -> str | None:
+        """Byte-level bounded line read so a partial stdout line without newline can never hang past deadline."""
+        if stream is None or not hasattr(stream, "fileno"):
+            return None
+        try:
+            fd = stream.fileno()
+        except (OSError, ValueError, TypeError):
+            return None
+        buf = bytearray()
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            ready, _, _ = select.select([fd], [], [], min(0.1, rem))
+            if not ready:
+                return ""
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            nl = buf.find(b"\n")
+            if nl != -1:
+                return bytes(buf[:nl]).decode("utf-8", errors="replace").strip()
+
+    def _ensure_started(self, timeout_s: float = 3.0) -> bool:
         if not self.enabled or self._disabled_reason is not None:
             return False
         if self._proc is not None and self._proc.poll() is None and self._socket_path and self._socket_path.exists():
             return True
+        if self._binary is None:
+            cached = self._cached_binary_path()
+            if cached is not None:
+                self._binary = cached
+            else:
+                # Never compile Objective-C synchronously on a live tree.snapshot request;
+                # warm_async() builds in the background while AXe serves the initial snapshots.
+                self.warm_async()
+                return False
         self.stop_process()
         try:
-            if self._binary is None:
-                self._binary = self._build_binary()
             sock_dir = Path(tempfile.gettempdir()) / "uita-sb"
             sock_dir.mkdir(parents=True, exist_ok=True)
             short_id = hashlib.sha256(f"{self.udid}:{os.getpid()}:{time.monotonic_ns()}".encode()).hexdigest()[:12]
@@ -103,20 +179,27 @@ class IosSimulatorSnapshotBridge:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                bufsize=0,
             )
-            deadline = time.monotonic() + timeout_s
+            deadline = time.monotonic() + max(0.2, float(timeout_s))
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
-                    err = (self._proc.stderr.read() if self._proc.stderr else "")[:240]
-                    self._disabled_reason = f"exited:{self._proc.returncode}:{err.strip()}"
+                    err = ""
+                    try:
+                        if self._proc.stderr:
+                            err = self._proc.stderr.read(512).decode("utf-8", errors="replace")
+                    except OSError:
+                        pass
+                    self._disabled_reason = f"exited:{self._proc.returncode}:{err.strip()[:200]}"
                     return False
-                if self._proc.stdout and select.select([self._proc.stdout], [], [], 0.1)[0]:
-                    line = self._proc.stdout.readline().strip()
-                    if line.startswith("UITA_SIM_BRIDGE_READY"):
-                        return True
+                line = self._read_ready_line(self._proc.stdout, min(deadline, time.monotonic() + 0.15))
+                if line and line.startswith("UITA_SIM_BRIDGE_READY"):
+                    return True
                 if self._socket_path.exists():
                     return True
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= 2:
+                self._disabled_reason = "start_timeout"
             self.stop_process()
             return False
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -124,7 +207,7 @@ class IosSimulatorSnapshotBridge:
             self.stop_process()
             return False
 
-    def _connect(self, timeout_s: float = 3.0) -> socket.socket:
+    def _connect(self, timeout_s: float = 2.0) -> socket.socket:
         if self._sock is not None:
             return self._sock
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -145,32 +228,49 @@ class IosSimulatorSnapshotBridge:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _request(self, payload: dict, timeout_s: float = 6.0) -> dict | None:
-        if not self._ensure_started():
+    def _request(self, payload: dict, timeout_s: float = 3.5, *, deadline: float | None = None) -> dict | None:
+        now = time.monotonic()
+        eff_timeout = float(timeout_s)
+        if deadline is not None:
+            rem = deadline - now
+            if rem <= 0.15:
+                return None
+            eff_timeout = min(eff_timeout, rem)
+        if not self._ensure_started(timeout_s=min(3.0, eff_timeout)):
             return None
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.15:
+                return None
+            eff_timeout = min(eff_timeout, rem)
         wire = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         frame = struct.pack(">I", len(wire)) + wire
-        for attempt in range(2):
-            try:
-                sock = self._connect(timeout_s=min(timeout_s, 3.0))
-                sock.settimeout(timeout_s)
-                sock.sendall(frame)
-                hdr = self._read_exact(sock, 4)
-                length = struct.unpack(">I", hdr)[0]
-                if length == 0 or length > _MAX_FRAME_BYTES:
-                    raise ValueError(f"Invalid bridge response length: {length}")
-                body = self._read_exact(sock, length)
-                return json.loads(body.decode("utf-8"))
-            except (OSError, ValueError):
-                self._disconnect()
-                if attempt == 0 and self._ensure_started():
-                    continue
-                return None
-        return None
+        try:
+            sock = self._connect(timeout_s=min(eff_timeout, 2.0))
+            sock.settimeout(eff_timeout)
+            sock.sendall(frame)
+            hdr = self._read_exact(sock, 4)
+            length = struct.unpack(">I", hdr)[0]
+            if length == 0 or length > _MAX_FRAME_BYTES:
+                raise ValueError(f"Invalid bridge response length: {length}")
+            body = self._read_exact(sock, length)
+            self._consecutive_failures = 0
+            return json.loads(body.decode("utf-8"))
+        except (OSError, ValueError):
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= 2:
+                self._disabled_reason = "request_timeout"
+            # Kill a potentially stuck bridge process immediately so it cannot wedge AXRuntime.
+            self.stop_process()
+            return None
 
-    def snapshot(self, *, max_depth: int = 48, max_nodes: int = 2500) -> dict | None:
+    def snapshot(self, *, max_depth: int = 48, max_nodes: int = 2500, deadline: float | None = None) -> dict | None:
         """Return {'roots': [...], 'pid': int, 'hasRemote': bool, 'truncated': bool} or None to fall back."""
-        resp = self._request({"cmd": "snapshot", "maxDepth": int(max_depth), "maxNodes": int(max_nodes)}, timeout_s=6.0)
+        resp = self._request(
+            {"cmd": "snapshot", "maxDepth": int(max_depth), "maxNodes": int(max_nodes)},
+            timeout_s=3.5,
+            deadline=deadline,
+        )
         if not isinstance(resp, dict) or not resp.get("ok"):
             return None
         roots = resp.get("roots")
@@ -183,7 +283,7 @@ class IosSimulatorSnapshotBridge:
         if self._proc is not None and self._proc.poll() is None:
             try:
                 self._proc.terminate()
-                self._proc.wait(timeout=2)
+                self._proc.wait(timeout=0.4)
             except (OSError, subprocess.SubprocessError):
                 try:
                     self._proc.kill()

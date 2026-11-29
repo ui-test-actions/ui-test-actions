@@ -1245,6 +1245,32 @@ class Automation:
             )
         return observation
 
+    @staticmethod
+    def _build_click_target_metadata(node, nodes):
+        by_id = {n.get("id"): n for n in nodes if isinstance(n, dict) and n.get("id") is not None}
+        in_modal = bool((node.get("properties") or {}).get("modal")) or (node.get("role") in ("alert", "sheet", "dialog", "popover"))
+        cur = node.get("parent_id")
+        seen = set()
+        while cur and cur not in seen and not in_modal:
+            seen.add(cur)
+            parent = by_id.get(cur)
+            if not parent:
+                break
+            if (parent.get("properties") or {}).get("modal") or parent.get("role") in ("alert", "sheet", "dialog", "popover"):
+                in_modal = True
+                break
+            cur = parent.get("parent_id")
+        meta = {
+            "role": node.get("role") or "",
+            "label": node.get("label") or node.get("name") or "",
+            "identifier": node.get("accessibility_id") or node.get("resource_id") or "",
+            "owner_app": node.get("owner_app") or "",
+            "in_modal": in_modal,
+        }
+        if isinstance(node.get("bounds"), dict):
+            meta["bounds"] = dict(node["bounds"])
+        return meta
+
     def click_element(self, params):
         node, current = self._resolve_target_node(params, require_actionable=True)
         x, y, _ = self._clipped_center(node)
@@ -1253,6 +1279,8 @@ class Automation:
         for key in ("button", "count", "hold_ms", "interval_ms"):
             if key in params:
                 click_params[key] = params[key]
+        if getattr(self.driver, "supports_semantic_click_target", False):
+            click_params["_target"] = self._build_click_target_metadata(node, current.get("nodes") or ())
         result = self.dispatch("pointer.click", click_params)
         self.trace.click(node, current["nodes"], x, y)
         return result
@@ -1886,10 +1914,25 @@ class Automation:
 
         if chosen and chosen.get("bounds"):
             b = chosen["bounds"]
-            self.dispatch("pointer.click", {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2})
+            click_params = {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2}
+            if getattr(self.driver, "supports_semantic_click_target", False):
+                click_params["_target"] = {
+                    "role": "button",
+                    "label": chosen["label"],
+                    "identifier": "",
+                    "owner_app": info.get("owner_app") or "",
+                    "bounds": dict(b),
+                    "in_modal": True,
+                }
+            click_res = self.dispatch("pointer.click", click_params)
             time.sleep(0.25)
             after = self._inspect_alert()
-            return {"handled": True, "dismissed": not after["present"], "button": chosen["label"]}
+            out = {"handled": True, "dismissed": not after["present"], "button": chosen["label"]}
+            if isinstance(click_res, dict):
+                for k in ("injected_touch_sequences", "dispatch_method"):
+                    if k in click_res:
+                        out[k] = click_res[k]
+            return out
         raise CommandError("element_not_found", "Could not find a matching actionable alert button.", 404,
                            details={"buttons": [b["label"] for b in buttons], "has_cancel": info["has_cancel"]})
 

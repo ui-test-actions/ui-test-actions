@@ -235,21 +235,75 @@ final class UitaXCTestRunner: XCTestCase {
                     self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing x/y"])
                     return
                 }
+                let t0 = Date()
                 let duration = jsonBody["duration"] as? Double ?? 0.0
-                let count = jsonBody["count"] as? Int ?? 1
-                let coord = self.screenCoordinate(x: x, y: y)
-                if duration >= 0.15 {
-                    coord.press(forDuration: duration)
-                } else if count == 2 {
-                    coord.doubleTap()
-                } else if count > 2 {
-                    for _ in 0..<count {
-                        coord.tap()
-                    }
+                let count = max(1, jsonBody["count"] as? Int ?? 1)
+                let reqBundleId = (jsonBody["bundle_id"] as? String) ?? ""
+                let targetInfo = jsonBody["target"] as? [String: Any]
+                let targetOwner = (targetInfo?["owner_app"] as? String) ?? ""
+                let effectiveBundleId = !targetOwner.isEmpty ? targetOwner : (!reqBundleId.isEmpty ? reqBundleId : self.defaultBundleId)
+
+                var dispatchMethod = "xcui_coordinate_tap"
+                var targetBundleUsed = effectiveBundleId.isEmpty ? "com.apple.springboard" : effectiveBundleId
+                var injectedSequences = 1
+                var matchedModal: [String: Any]? = nil
+
+                // For single taps inside an active modal (UIAlertController / sheet / dialog / popover),
+                // activate the exact XCUIElement button directly rather than tapping a SpringBoard
+                // screen coordinate. Calling springboard.coordinate(...).tap() while an in-app
+                // UIAlertController is presented can trigger XCTest's automatic UI-interruption
+                // handler (dismissing the alert) followed by a second tap at the same (x, y) on the
+                // uncovered underlying screen.
+                if duration < 0.15 && count == 1,
+                   let modalMatch = self.findModalButton(
+                       bundleId: effectiveBundleId,
+                       x: x,
+                       y: y,
+                       target: targetInfo
+                   ) {
+                    modalMatch.button.tap()
+                    dispatchMethod = "xcui_modal_element_tap"
+                    targetBundleUsed = modalMatch.bundleId
+                    injectedSequences = 1
+                    matchedModal = [
+                        "container": modalMatch.containerType,
+                        "label": modalMatch.label,
+                    ]
                 } else {
-                    coord.tap()
+                    let (coord, method, resolvedBundle) = self.screenCoordinate(x: x, y: y, bundleId: effectiveBundleId)
+                    dispatchMethod = method
+                    targetBundleUsed = resolvedBundle
+                    if duration >= 0.15 {
+                        coord.press(forDuration: duration)
+                        injectedSequences = 1
+                    } else if count == 2 {
+                        coord.doubleTap()
+                        injectedSequences = 2
+                    } else if count > 2 {
+                        for _ in 0..<count {
+                            coord.tap()
+                        }
+                        injectedSequences = count
+                    } else {
+                        coord.tap()
+                        injectedSequences = 1
+                    }
                 }
-                self.sendJSON(conn, status: 200, object: ["ok": true, "x": x, "y": y, "count": count])
+                let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
+                var resp: [String: Any] = [
+                    "ok": true,
+                    "x": x,
+                    "y": y,
+                    "count": count,
+                    "injected_touch_sequences": injectedSequences,
+                    "dispatch_method": dispatchMethod,
+                    "target_bundle_id": targetBundleUsed,
+                    "elapsed_ms": elapsedMs,
+                ]
+                if let mm = matchedModal {
+                    resp["matched_modal"] = mm
+                }
+                self.sendJSON(conn, status: 200, object: resp)
 
             case ("POST", "/drag"):
                 guard let x1 = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
@@ -260,8 +314,8 @@ final class UitaXCTestRunner: XCTestCase {
                     return
                 }
                 let hold = jsonBody["hold"] as? Double ?? 0.05
-                let start = self.screenCoordinate(x: x1, y: y1)
-                let end = self.screenCoordinate(x: x2, y: y2)
+                let (start, _, _) = self.screenCoordinate(x: x1, y: y1, bundleId: self.defaultBundleId)
+                let (end, _, _) = self.screenCoordinate(x: x2, y: y2, bundleId: self.defaultBundleId)
                 start.press(forDuration: max(0.05, hold), thenDragTo: end)
                 self.sendJSON(conn, status: 200, object: ["ok": true])
 
@@ -306,9 +360,97 @@ final class UitaXCTestRunner: XCTestCase {
         }
     }
 
-    private func screenCoordinate(x: Double, y: Double) -> XCUICoordinate {
+    private struct ModalButtonMatch {
+        let button: XCUIElement
+        let bundleId: String
+        let containerType: String
+        let label: String
+    }
+
+    private func findModalButton(
+        bundleId: String,
+        x: Double,
+        y: Double,
+        target: [String: Any]?
+    ) -> ModalButtonMatch? {
+        let pt = CGPoint(x: x, y: y)
+        let wantLabel = (target?["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wantId = (target?["identifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var candidates: [String] = []
+        if !bundleId.isEmpty {
+            candidates.append(bundleId)
+        }
+        if !candidates.contains("com.apple.springboard") {
+            candidates.append("com.apple.springboard")
+        }
+
+        let modalSpecs: [(String, XCUIElement.ElementType)] = [
+            ("alert", .alert),
+            ("sheet", .sheet),
+            ("dialog", .dialog),
+            ("popover", .popover),
+        ]
+
+        for bid in candidates {
+            let app = XCUIApplication(bundleIdentifier: bid)
+            let state = app.state
+            if bid != "com.apple.springboard" && state != .runningForeground && state != .runningBackground {
+                continue
+            }
+            for (kindName, kindType) in modalSpecs {
+                let modals = app.descendants(matching: kindType)
+                if modals.count == 0 {
+                    continue
+                }
+                let buttons = modals.descendants(matching: .button).allElementsBoundByIndex
+                var geomFallback: ModalButtonMatch? = nil
+                for btn in buttons {
+                    guard btn.exists && btn.isEnabled else { continue }
+                    let f = btn.frame
+                    guard f.size.width.isFinite && f.size.height.isFinite && f.size.width > 1.0 && f.size.height > 1.0 else {
+                        continue
+                    }
+                    let expanded = f.insetBy(dx: -6.0, dy: -6.0)
+                    guard expanded.contains(pt) else { continue }
+                    let bLabel = btn.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bId = btn.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let match = ModalButtonMatch(button: btn, bundleId: bid, containerType: kindName, label: bLabel)
+                    if !wantId.isEmpty && bId == wantId {
+                        return match
+                    }
+                    if !wantLabel.isEmpty && bLabel == wantLabel {
+                        return match
+                    }
+                    if geomFallback == nil {
+                        geomFallback = match
+                    }
+                }
+                if let fallback = geomFallback {
+                    return fallback
+                }
+            }
+        }
+        return nil
+    }
+
+    private func screenCoordinate(x: Double, y: Double, bundleId: String = "") -> (XCUICoordinate, String, String) {
+        let pt = CGPoint(x: x, y: y)
+        if !bundleId.isEmpty && bundleId != "com.apple.springboard" {
+            let app = XCUIApplication(bundleIdentifier: bundleId)
+            if app.state == .runningForeground {
+                let f = app.frame
+                if f.origin.x.isFinite && f.origin.y.isFinite && f.size.width.isFinite && f.size.height.isFinite
+                    && f.size.width > 0 && f.size.height > 0
+                    && abs(f.origin.x) <= 1.0 && abs(f.origin.y) <= 1.0
+                    && f.insetBy(dx: -1.0, dy: -1.0).contains(pt) {
+                    let coord = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+                    return (coord, "xcui_app_coordinate_tap", bundleId)
+                }
+            }
+        }
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        return springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+        let coord = springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
+        return (coord, "xcui_springboard_coordinate_tap", "com.apple.springboard")
     }
 
     private func captureSnapshot(bundleId: String, includeRemote: Bool, maxDepth: Int, extraBundles: [String] = [], budgetMs: Int = 2500) -> [String: Any] {
