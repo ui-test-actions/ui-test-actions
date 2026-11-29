@@ -153,8 +153,9 @@ class Automation:
             if "pointer.click" in provided:
                 provided.update(("element.click", "element.toggle", "element.focus", "element.perform_action"))
             if "pointer.drag" in provided:
+                provided.update(("element.adjust", "element.drag"))
+            if "pointer.drag" in provided or "pointer.scroll" in provided:
                 provided.update((
-                    "element.adjust", "element.drag",
                     "element.scroll", "element.scroll_into_view",
                     "element.scroll_to_start", "element.scroll_to_end",
                 ))
@@ -1424,7 +1425,13 @@ class Automation:
         raise CommandError("unsupported_capability", f"Semantic action '{action}' is not supported.", 422,
                            details={"action": action})
 
-    def _scroll_inside_bounds(self, bounds, direction, distance=0.65, duration_ms=400):
+    def _uses_wheel_scroll(self):
+        return (
+            getattr(self.session, "target", None) in ("macos", "windows", "linux")
+            and "pointer.scroll" in self.capabilities()
+        )
+
+    def _scroll_inside_bounds(self, bounds, direction, distance=0.65, duration_ms=400, *, target_point=None):
         width, height = self.session.size
         left = max(0, bounds["x"])
         top = max(0, bounds["y"])
@@ -1432,8 +1439,14 @@ class Automation:
         bottom = min(height - 1, bounds["y"] + bounds["height"] - 1)
         bw, bh = max(1, right - left), max(1, bottom - top)
         cx, cy = (left + right) // 2, (top + bottom) // 2
-        pad_x = max(8, int(bw * 0.15))
-        pad_y = max(8, int(bh * 0.15))
+        pad_x = min(max(8, int(bw * 0.15)), bw // 3)
+        pad_y = min(max(8, int(bh * 0.15)), bh // 3)
+        if target_point is not None:
+            tx, ty = target_point
+            if direction in ("down", "up") and left <= tx <= right:
+                cx = max(left + pad_x, min(right - pad_x, int(tx)))
+            elif direction in ("left", "right") and top <= ty <= bottom:
+                cy = max(top + pad_y, min(bottom - pad_y, int(ty)))
         span_x = max(10, int((bw - 2 * pad_x) * distance))
         span_y = max(10, int((bh - 2 * pad_y) * distance))
         if direction == "down":
@@ -1449,17 +1462,37 @@ class Automation:
             start_x, start_y = max(left + pad_x, cx - span_x // 2), cy
             end_x, end_y = min(right - pad_x, cx + span_x // 2), cy
         self.check_live()
+        if self._uses_wheel_scroll():
+            ticks = max(3, min(30, round(distance * 15)))
+            scroll_params = {"x": cx, "y": cy}
+            if direction == "down":
+                scroll_params["dy"] = ticks
+            elif direction == "up":
+                scroll_params["dy"] = -ticks
+            elif direction == "right":
+                scroll_params["dx"] = ticks
+            else:
+                scroll_params["dx"] = -ticks
+            self.dispatch("pointer.scroll", scroll_params)
+            return {
+                "method": "wheel",
+                "point": [cx, cy],
+                "dx": scroll_params.get("dx", 0),
+                "dy": scroll_params.get("dy", 0),
+                "start": [start_x, start_y],
+                "end": [end_x, end_y],
+            }
         self.dispatch("pointer.drag", {
             "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y,
             "duration_ms": duration_ms, "steps": 30,
         })
-        return {"start": [start_x, start_y], "end": [end_x, end_y]}
+        return {"method": "drag", "start": [start_x, start_y], "end": [end_x, end_y]}
 
     def scroll_element(self, params):
         if "id" in params or "selector" in params:
             node, current = self._resolve_target_node(params, require_actionable=False)
-            bounds = node.get("bounds")
-            if not bounds:
+            bounds = self._effective_scroll_bounds(current, node, node)
+            if not node.get("bounds"):
                 raise CommandError("element_not_actionable", "Scroll container has no visible bounds.", 422)
         else:
             w, h = self.session.size
@@ -1482,18 +1515,24 @@ class Automation:
         if target_node:
             cur = target_node.get("parent_id")
             seen = set()
+            web_fallback = None
             while cur and cur not in seen:
                 seen.add(cur)
                 anc = by_id.get(cur)
                 if not anc:
                     break
-                if (anc.get("properties", {}).get("scrollable") or anc.get("role") in ("scrollarea", "list")) and anc.get("bounds"):
+                role = anc.get("role")
+                if (anc.get("properties", {}).get("scrollable") or role in ("scrollarea", "list")) and anc.get("bounds"):
                     return anc
+                if web_fallback is None and role in ("webarea", "webview") and anc.get("bounds"):
+                    web_fallback = anc
                 cur = anc.get("parent_id")
+            if web_fallback is not None:
+                return web_fallback
         # Prefer the largest visible scrollable container (outermost screen scroller, not an inner calendar/card).
         scrollables = [
             n for n in nodes
-            if (n.get("properties", {}).get("scrollable") or n.get("role") in ("scrollarea", "list"))
+            if (n.get("properties", {}).get("scrollable") or n.get("role") in ("scrollarea", "list", "webarea", "webview"))
             and n.get("visible") and n.get("bounds") and not n.get("occluded")
         ]
         if scrollables:
@@ -1502,13 +1541,46 @@ class Automation:
         modals = [n for n in nodes if n.get("role") in ("sheet", "dialog", "popover") and n.get("bounds")]
         if modals:
             return max(modals, key=lambda n: n["bounds"]["width"] * n["bounds"]["height"])
+        # On desktop, fall back to the active window bounds rather than scrolling empty desktop outside it.
+        windows = [n for n in nodes if n.get("role") == "window" and n.get("visible") and n.get("bounds")]
+        if windows:
+            return max(windows, key=lambda n: n["bounds"]["width"] * n["bounds"]["height"])
         return None
+
+    def _effective_scroll_bounds(self, snapshot, container=None, target_node=None):
+        width, height = self.session.size
+        screen_rect = {"x": 0, "y": 0, "width": width, "height": height}
+        if not container or not container.get("bounds"):
+            return screen_rect
+        bounds = dict(container["bounds"])
+        # Clip scroll containers (such as full-document AXWebArea) to their enclosing window bounds
+        # so wheel/drag events always land inside the visible window.
+        by_id, _ = build_index(snapshot["nodes"])
+        cur = container.get("parent_id")
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            anc = by_id.get(cur)
+            if not anc:
+                break
+            if anc.get("role") in ("window", "scrollarea", "sheet", "dialog", "popover") and anc.get("bounds"):
+                ab = anc["bounds"]
+                x1 = max(bounds["x"], ab["x"])
+                y1 = max(bounds["y"], ab["y"])
+                x2 = min(bounds["x"] + bounds["width"], ab["x"] + ab["width"])
+                y2 = min(bounds["y"] + bounds["height"], ab["y"] + ab["height"])
+                if x2 > x1 and y2 > y1:
+                    bounds = {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
+            cur = anc.get("parent_id")
+        return bounds
 
     @staticmethod
     def _tree_signature(snapshot):
         return hashlib.sha1(json.dumps(
-            [(n.get("role"), n.get("label") or n.get("text") or n.get("name"), n.get("bounds"))
-             for n in snapshot["nodes"] if n.get("visible")],
+            [(n.get("role"), n.get("label") or n.get("text") or n.get("name"),
+              n.get("bounds"), n.get("raw_bounds"))
+             for n in snapshot["nodes"]
+             if n.get("visible") or n.get("raw_bounds") or n.get("bounds")],
             ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
 
@@ -1522,10 +1594,12 @@ class Automation:
         scrolls = 0
         reversed_once = False
         cur_dir = "down" if direction == "auto" else direction
+        snapshot = None
 
         while True:
             self.check_live()
-            snapshot = self.capture_tree(include_hidden=True)
+            if snapshot is None:
+                snapshot = self.capture_tree(include_hidden=True)
             matched, _, _ = self._select_matches(snapshot, selector)
             actionable = [n for n in matched if is_actionable(n, self.session.size)]
             if actionable:
@@ -1544,37 +1618,56 @@ class Automation:
                     details={"selector": selector, "scrolls": scrolls, "snapshot_id": snapshot["snapshot_id"],
                              "matched_hidden": len(matched)},
                 )
-            # If the node exists offscreen with raw_bounds, infer exact direction!
             target_hint = matched[0] if matched else None
-            if target_hint and target_hint.get("raw_bounds") and direction == "auto":
-                rb = target_hint["raw_bounds"]
-                if rb["y"] + rb["height"] <= 0:
-                    cur_dir = "up"
-                elif rb["y"] >= height:
-                    cur_dir = "down"
-                elif rb["x"] + rb["width"] <= 0:
-                    cur_dir = "left"
-                elif rb["x"] >= width:
-                    cur_dir = "right"
-
             container = self._pick_scroll_container(snapshot, container_selector, target_hint)
-            bounds = container["bounds"] if container else {"x": 0, "y": 0, "width": width, "height": height}
+            bounds = self._effective_scroll_bounds(snapshot, container, target_hint)
+            v_left = max(0, bounds["x"])
+            v_top = max(0, bounds["y"])
+            v_right = min(width, bounds["x"] + bounds["width"])
+            v_bottom = min(height, bounds["y"] + bounds["height"])
+            target_point = None
+            # If the node exists offscreen with raw_bounds or bounds, infer exact direction and alignment!
+            rb = (target_hint.get("raw_bounds") or target_hint.get("bounds")) if target_hint else None
+            if isinstance(rb, dict) and rb.get("width", 0) > 0 and rb.get("height", 0) > 0:
+                target_point = (rb["x"] + rb["width"] // 2, rb["y"] + rb["height"] // 2)
+                if direction == "auto" and not reversed_once:
+                    if rb["y"] + rb["height"] <= v_top:
+                        cur_dir = "up"
+                    elif rb["y"] >= v_bottom:
+                        cur_dir = "down"
+                    elif rb["x"] + rb["width"] <= v_left:
+                        cur_dir = "left"
+                    elif rb["x"] >= v_right:
+                        cur_dir = "right"
+
             sig_before = self._tree_signature(snapshot)
-            self._scroll_inside_bounds(bounds, cur_dir, distance=step_distance, duration_ms=350)
+            self._scroll_inside_bounds(
+                bounds, cur_dir, distance=step_distance, duration_ms=350, target_point=target_point,
+            )
             scrolls += 1
-            time.sleep(0.15)
+            time.sleep(0.18 if self._uses_wheel_scroll() else 0.15)
             after_snap = self.capture_tree(include_hidden=True)
+            matched_after, _, _ = self._select_matches(after_snap, selector)
+            actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
+            if actionable_after:
+                return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
+                        "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
             sig_after = self._tree_signature(after_snap)
+            if sig_after == sig_before and self._uses_wheel_scroll():
+                time.sleep(0.15)
+                after_snap = self.capture_tree(include_hidden=True)
+                matched_after, _, _ = self._select_matches(after_snap, selector)
+                actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
+                if actionable_after:
+                    return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
+                            "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
+                sig_after = self._tree_signature(after_snap)
+            snapshot = after_snap
             if sig_after == sig_before:
                 if direction == "auto" and not reversed_once:
                     cur_dir = {"down": "up", "up": "down", "right": "left", "left": "right"}[cur_dir]
                     reversed_once = True
                 else:
-                    matched_after, _, _ = self._select_matches(after_snap, selector)
-                    actionable_after = [n for n in matched_after if is_actionable(n, self.session.size)]
-                    if actionable_after:
-                        return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
-                                "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
                     raise CommandError(
                         "element_not_found",
                         "Reached scroll boundary without locating target element.",
@@ -1591,19 +1684,19 @@ class Automation:
         max_scrolls = params.get("max_scrolls", 15)
         width, height = self.session.size
         if "id" in params or "selector" in params:
-            node, _ = self._resolve_target_node(params, require_actionable=False)
-            bounds = node.get("bounds") or {"x": 0, "y": 0, "width": width, "height": height}
+            node, snap = self._resolve_target_node(params, require_actionable=False)
+            bounds = self._effective_scroll_bounds(snap, node, node)
         else:
             snap = self.capture_tree()
             container = self._pick_scroll_container(snap)
-            bounds = container["bounds"] if container else {"x": 0, "y": 0, "width": width, "height": height}
+            bounds = self._effective_scroll_bounds(snap, container)
         scrolls = 0
         reached = False
         for _ in range(max_scrolls):
             before_sig = self._tree_signature(self.capture_tree())
             self._scroll_inside_bounds(bounds, scroll_dir, distance=0.75, duration_ms=300)
             scrolls += 1
-            time.sleep(0.12)
+            time.sleep(0.15 if self._uses_wheel_scroll() else 0.12)
             after_sig = self._tree_signature(self.capture_tree())
             if after_sig == before_sig:
                 reached = True

@@ -459,6 +459,7 @@ class AxeSimulator:
         try:
             source = self._axe_oneshot("describe-ui") if force_oneshot else self.axe("describe-ui")
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            self._reset_serve()
             raise CommandError("driver_not_ready", f"AXe describe-ui unavailable: {error}", 503,
                                retryable=True, retry_after_ms=500) from None
         roots = None

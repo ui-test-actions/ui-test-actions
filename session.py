@@ -716,7 +716,7 @@ def load_driver(backend, target, *, checked_ios_device=None):
 
 
 def _initial_capture(session, startup_timeout, cancelled):
-    """Capture the initial frame within the startup budget, retrying transient framebuffer errors."""
+    """Capture the initial frame within the startup budget, retrying transient framebuffer/viewport errors."""
     budget = max(15.0, min(float(startup_timeout), 180.0))
     deadline = time.monotonic() + budget
     max_attempts = 4
@@ -727,14 +727,19 @@ def _initial_capture(session, startup_timeout, cancelled):
             raise RuntimeError("Session startup was cancelled.")
         try:
             return session.capture()
-        except (subprocess.TimeoutExpired, RuntimeError, OSError) as error:
+        except (subprocess.TimeoutExpired, RuntimeError, OSError, CommandError) as error:
+            if isinstance(error, CommandError) and not error.retryable:
+                raise
             last_error = error
             remaining = deadline - time.monotonic()
             if attempt >= max_attempts or remaining <= 0.5:
                 raise RuntimeError(
                     f"Initial screenshot capture failed after {attempt} attempt(s): {error}"
                 ) from error
-            delay = min(backoffs[min(attempt - 1, len(backoffs) - 1)], remaining)
+            base_delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
+            if isinstance(error, CommandError) and error.retry_after_ms:
+                base_delay = max(base_delay, error.retry_after_ms / 1000.0)
+            delay = min(base_delay, remaining)
             print(
                 f"Initial screenshot capture attempt {attempt}/{max_attempts} failed ({error}); "
                 f"retrying in {delay:.1f}s within startup budget...",

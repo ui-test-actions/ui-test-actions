@@ -1,9 +1,9 @@
 name: Fast automation regressions
 on:
   push:
-    paths: ['*.py', 'tests/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   pull_request:
-    paths: ['*.py', 'tests/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -39,3 +39,14 @@ jobs:
           python -m pip install websockets==15.0.1
           python -m unittest discover -s verification/mobile-lan -v
           cc -Wall -Wextra -Werror -fsyntax-only verification/mobile-lan/frame-port.c
+      - name: Build iOS XCTest runner project
+        if: matrix.runner == 'macos-15'
+        run: |
+          xcodebuild build-for-testing \
+            -project ios_xctest/UitaXCTestRunner.xcodeproj \
+            -scheme UitaRunnerUITests \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/uita-xctest-build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
