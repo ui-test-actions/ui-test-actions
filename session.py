@@ -28,6 +28,8 @@ from transports import prepare_transport
 
 TARGET_OS = {"linux": "Linux", "windows": "Windows", "macos": "Darwin", "android": "Linux", "ios": "Darwin"}
 ROOT = Path(__file__).resolve().parent
+# How soon a client may retry after `session_busy`; clients keep retrying while the running action lasts (#50).
+BUSY_RETRY_AFTER_MS = 500
 
 
 def run(*args, timeout=20, **kwargs):
@@ -473,6 +475,8 @@ class Handler(BaseHTTPRequestHandler):
                     "expires_unix": int(time.time() + rem),
                     "warning": rem <= 120,
                     "active_action_id": self.server.automation.active_action_id,
+                    **{key: value for key, value in self.server.automation.busy_details().items()
+                       if key != "active_action_id"},
                     "driver_ready": True,
                 })
             elif self.path == "/v1/session":
@@ -487,7 +491,9 @@ class Handler(BaseHTTPRequestHandler):
                 })
             elif self.path == "/v1/screenshot":
                 if not self.server.lock.acquire(blocking=False):
-                    self.reply(429, {"error": "The session is busy"})
+                    # The legacy string stays for older clients; the fields say what holds the session (#50).
+                    self.reply(429, {"error": "The session is busy", "retry_after_ms": BUSY_RETRY_AFTER_MS,
+                                     **self.server.automation.busy_details()})
                     return
                 try:
                     if time.monotonic() >= self.server.deadline:
@@ -595,7 +601,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
             if not self.server.lock.acquire(blocking=False):
-                raise CommandError("session_busy", "Another command is running.", 429)
+                raise self.busy_error("Another command is running.")
             try:
                 if time.monotonic() >= self.server.deadline:
                     self.reply(410, {"error": "Session ended"})
@@ -617,6 +623,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(200, {"ok": True})
 
+    def busy_error(self, message):
+        """A 429 that names the running action, so a client can wait for it instead of giving up (#50)."""
+        return CommandError("session_busy", message, 429, details=self.server.automation.busy_details() or None,
+                            retryable=True, retry_after_ms=BUSY_RETRY_AFTER_MS)
+
     def execute_v2(self):
         body_read = False
         try:
@@ -629,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
             request = self.read_json(size)
             body_read = True
             if not self.server.lock.acquire(blocking=False):
-                raise CommandError("session_busy", "Another command is running. Retry the same request ID.", 429)
+                raise self.busy_error("Another command is running. Retry the same request ID.")
             try:
                 self.server.automation.check_live()
                 status, payload = self.server.automation.execute(request, batch=self.path == "/v2/batch")

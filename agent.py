@@ -24,6 +24,15 @@ import uuid
 
 HTTP_USER_AGENT = "ui-test-actions/2"
 MAX_DOWNLOAD = 24 * 1024 * 1024
+# How long a request keeps retrying `session_busy` while another action holds the session (#50).
+BUSY_WAIT_S = 150.0
+# Commands that observe without changing the UI. When their response is lost, the client reads the outcome from
+# the session's action ledger instead of reporting it unknown; it never sends them again (#50).
+RECOVERABLE_READS = frozenset({
+    "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",
+    "windows.list", "element.find", "element.assert", "element.wait", "alert.present", "screenshot.capture",
+    "keyboard.visible", "app.status", "app.metrics", "app.wait_ready",
+})
 
 
 class _KeepAlivePool:
@@ -272,12 +281,13 @@ class ClientError(Exception):
 
 
 class Client:
-    def __init__(self, connection, token_file, access_file=None, *, timeout=38, retries=2):
+    def __init__(self, connection, token_file, access_file=None, *, timeout=38, retries=2, busy_wait=BUSY_WAIT_S):
         self.origin, self.opener = open_origin(connection)
         self.session_id = connection.get("session_id")
         self._identified = None
         self.timeout = timeout
         self.default_retries = retries
+        self.busy_wait = busy_wait
         token = Path(token_file).read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[0-9a-f]{64}", token):
             raise ClientError("The private token file must contain one 64-digit hexadecimal token.")
@@ -306,13 +316,16 @@ class Client:
                 "CF-Access-Client-Id": access["client_id"], "CF-Access-Client-Secret": access["client_secret"],
             })
 
-    def fetch(self, path, body=None, retries=None, timeout=None):
+    def fetch(self, path, body=None, retries=None, timeout=None, busy_wait=None):
         if not path.startswith("/") or path.startswith("//") or "\\" in path or not path.isprintable():
             raise ClientError("Expected an absolute path on the existing session origin.")
         retries = self.default_retries if retries is None else retries
         timeout = self.timeout if timeout is None else timeout
+        busy_wait = self.busy_wait if busy_wait is None else busy_wait
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        for attempt in range(retries + 1):
+        attempt = 0
+        busy_since = None
+        while True:
             try:
                 request = Request(self.origin + path, data=payload, headers=self.headers)
                 with self.opener.open(request, timeout=timeout) as response:
@@ -354,8 +367,25 @@ class Client:
                 upstream_unavailable = error.code in (502, 503, 504) and not (
                     isinstance(status, dict) and status.get("code")
                 )
-                if attempt < retries and (busy or body is None and upstream_unavailable):
-                    time.sleep(0.5 * (attempt + 1))
+                if busy:
+                    # A 429 means the server ran nothing, so the same bytes can be sent again. Another action
+                    # (perhaps one whose response this client lost) holds the session: wait for it to end (#50).
+                    now = time.monotonic()
+                    busy_since = now if busy_since is None else busy_since
+                    if attempt < retries:
+                        attempt += 1
+                        time.sleep(0.5 * attempt)
+                        continue
+                    if now - busy_since < busy_wait:
+                        time.sleep(_busy_delay(status, error_payload))
+                        continue
+                    if isinstance(status, dict):
+                        details = dict(status.get("details") or {})
+                        details["waited_ms"] = round((now - busy_since) * 1000)
+                        error_payload = {**error_payload, "error": {**status, "details": details}}
+                elif attempt < retries and body is None and upstream_unavailable:
+                    attempt += 1
+                    time.sleep(0.5 * attempt)
                     continue
                 if isinstance(status, dict):
                     code = status.get("code", "http_error")
@@ -379,7 +409,8 @@ class Client:
                         payload={"ok": False, "error": {"code": code,
                                                         "message": "The session could not be reached."}},
                     ) from None
-                time.sleep(0.5 * (attempt + 1))
+                attempt += 1
+                time.sleep(0.5 * attempt)
 
     def close(self):
         pool = getattr(self.opener, "_uita_pool", None)
@@ -457,15 +488,50 @@ class Client:
         return self.action_result("/v2/batch", body, timeout=timeout)
 
     def action_result(self, path, body, *, timeout=None):
-        data = self.fetch(path, body, timeout=timeout)
         try:
-            result = json.loads(data)
-        except (ValueError, RecursionError):
-            raise uncertain_action(body=body) from None
-        if (not isinstance(result, dict) or type(result.get("ok")) is not bool
-                or result.get("request_id") != body["request_id"]):
-            raise uncertain_action(body=body)
-        return result
+            data = self.fetch(path, body, timeout=timeout)
+            try:
+                result = json.loads(data)
+            except (ValueError, RecursionError):
+                raise uncertain_action(body=body) from None
+            if (not isinstance(result, dict) or type(result.get("ok")) is not bool
+                    or result.get("request_id") != body["request_id"]):
+                raise uncertain_action(body=body)
+            return result
+        except ClientError as error:
+            if error.code != "action_outcome_unknown" or path != "/v2/action" or body.get("command") not in RECOVERABLE_READS:
+                raise
+            recovered = self.recover_read(body)
+            if recovered is None:
+                raise
+            return recovered
+
+    def recover_read(self, body, *, budget=None):
+        """The outcome of a read whose response was lost, from the session's action ledger (#50).
+
+        The server keeps running a command after the client stops waiting, and holds the session meanwhile. For a
+        read, the ledger entry holds the same result the response would have carried, so this waits for the entry to
+        settle and returns it. Nothing is sent again. None when the session has no entry for it or it does not settle
+        within [budget] seconds.
+        """
+        request_id = body["request_id"]
+        deadline = time.monotonic() + (self.busy_wait if budget is None else budget)
+        while True:
+            try:
+                entry = self.action_status(request_id)
+            except ClientError:
+                return None
+            state = entry.get("state")
+            if state in ("succeeded", "failed") and type(entry.get("ok")) is bool:
+                outcome = {"request_id": request_id, "command": body["command"], "ok": entry["ok"], "recovered": True}
+                if entry["ok"]:
+                    outcome["result"] = entry.get("result", {})
+                else:
+                    outcome["error"] = entry.get("error") or {"code": "driver_error", "message": "The command failed."}
+                return outcome
+            if state != "running" or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.5)
 
 
 def _has_https_proxy():
@@ -511,6 +577,14 @@ def open_origin(connection):
     except (ValueError, KeyError, TypeError, ssl.SSLError):
         pass
     raise ClientError("Invalid transport or origin. Use the connection artifact from your trusted run.")
+
+
+def _busy_delay(status, payload):
+    """Seconds before the next try while the session is busy: the server's hint, between 0.25 and 2 seconds."""
+    hint = status.get("retry_after_ms") if isinstance(status, dict) else payload.get("retry_after_ms")
+    if type(hint) is not int:
+        hint = 1000
+    return min(2.0, max(0.25, hint / 1000.0))
 
 
 def uncertain_action(status=None, body=None):
