@@ -110,6 +110,8 @@ class Automation:
         self.latest_screenshot_meta = None
         self.last_action_id = None
         self.active_action_id = None
+        self.active_command = None
+        self.active_started = None
 
     def _get_isolation_store(self):
         if self.isolation_store is None:
@@ -175,6 +177,18 @@ class Automation:
         self.ledger.move_to_end(request_id)
         while len(self.ledger) > LEDGER_SIZE:
             self.ledger.popitem(last=False)
+
+    def busy_details(self):
+        """What holds the session lock, for `session_busy` replies and health (#50)."""
+        details = {}
+        if self.active_action_id is not None:
+            details["active_action_id"] = self.active_action_id
+        if self.active_command is not None:
+            details["active_command"] = self.active_command
+        started = self.active_started
+        if started is not None:
+            details["running_ms"] = round((time.monotonic() - started) * 1000)
+        return details
 
     def action_status(self, request_id):
         if request_id in self.ledger:
@@ -256,6 +270,8 @@ class Automation:
             ]
         self._record_ledger(request_id, ledger_entry)
         self.active_action_id = request_id
+        self.active_command = "batch" if batch else commands[0][0]
+        self.active_started = time.monotonic()
 
         output = []
         batch_deadline = time.monotonic() + batch_timeout_s
@@ -396,6 +412,8 @@ class Automation:
                 duration_ms=round((time.monotonic() - exec_started) * 1000, 3),
             )
             self.active_action_id = None
+            self.active_command = None
+            self.active_started = None
             raise
 
         reply = (
@@ -424,6 +442,8 @@ class Automation:
             else:
                 ledger_entry["error"] = output[0]["error"]
         self.active_action_id = None
+        self.active_command = None
+        self.active_started = None
         if request_id is not None:
             self.last_action_id = request_id
             self.replies[request_id] = (status, reply)
