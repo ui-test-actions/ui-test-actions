@@ -364,8 +364,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         try {
             for (int c = 0; c < count; c++) {
                 long downTime = SystemClock.uptimeMillis();
-                MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
-                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                MotionEvent down = fingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x, y);
                 boolean okDown = automation.injectInputEvent(down, true);
                 down.recycle();
                 if (!okDown) {
@@ -375,8 +374,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                     SystemClock.sleep(holdMs);
                 }
                 long upTime = SystemClock.uptimeMillis();
-                MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, y, 0);
-                up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                MotionEvent up = fingerEvent(downTime, upTime, MotionEvent.ACTION_UP, x, y);
                 boolean okUp = automation.injectInputEvent(up, true);
                 up.recycle();
                 if (!okUp) {
@@ -425,8 +423,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         long t0 = SystemClock.uptimeMillis();
         try {
             long downTime = SystemClock.uptimeMillis();
-            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1, 0);
-            down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            MotionEvent down = fingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1);
             if (!automation.injectInputEvent(down, true)) {
                 down.recycle();
                 return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
@@ -445,16 +442,14 @@ public final class DaemonInstrumentation extends Instrumentation {
                 if (target > now) {
                     SystemClock.sleep(target - now);
                 }
-                MotionEvent move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy, 0);
-                move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                MotionEvent move = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy);
                 automation.injectInputEvent(move, true);
                 move.recycle();
             }
             if (endHoldMs > 0) {
                 SystemClock.sleep(endHoldMs);
             }
-            MotionEvent up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0);
-            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            MotionEvent up = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2);
             automation.injectInputEvent(up, true);
             up.recycle();
             markMutated();
@@ -462,6 +457,24 @@ public final class DaemonInstrumentation extends Instrumentation {
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"inject_exception\"}";
         }
+    }
+
+    /**
+     * A single-finger touchscreen event. The short MotionEvent.obtain(downTime, eventTime, action, x, y, meta) leaves the
+     * pointer's tool type as TOOL_TYPE_UNKNOWN; views that route input by tool type (DocumentsUI and other apps using
+     * the RecyclerView selection library) silently drop such taps. adb's `input tap` and TouchInjector report a finger.
+     */
+    static MotionEvent fingerEvent(long downTime, long eventTime, int action, float x, float y) {
+        MotionEvent.PointerProperties[] props = { new MotionEvent.PointerProperties() };
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords[] coords = { new MotionEvent.PointerCoords() };
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = 1.0f;
+        coords[0].size = 1.0f;
+        return MotionEvent.obtain(downTime, eventTime, action, 1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
     }
 
     private String handleKey(String[] parts) {
