@@ -17,8 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # TEMPORARY for the #49 reproduction: pull requests also run v4.4.5; reduced to this-ref before merge.
-        harness: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.harness) || '["this-ref","v4.4.5"]') }}
+        # Pull requests check this ref; dispatch with v4.4.5 to compare against the release before #49's fix.
+        harness: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.harness) || '["this-ref"]') }}
     runs-on: macos-26
     timeout-minutes: 25
     steps:
