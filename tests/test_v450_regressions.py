@@ -89,7 +89,7 @@ class TypedTextReadbackTests(unittest.TestCase):
 import time as _time
 from unittest.mock import MagicMock as _MagicMock
 
-from desktop_driver import DesktopDriver
+from desktop_driver import DesktopDriver, MacAccessibility
 from test_v411_regressions import _FakeMacAX, _FakeMacElement
 
 
@@ -110,14 +110,6 @@ class _WebKitAX(_FakeMacAX):
         super().__init__(_FakeMacElement({"AXRole": "AXApplication", "AXFocusedWindow": window}), frontmost_pid=77)
         self.press_code = press_code
         self.press_toggles = press_toggles
-
-    def string(self, element, attribute, limit):
-        value = self.value(element, attribute)
-        if isinstance(value, str):
-            return value[:limit]
-        if attribute == "AXValue" and type(value) in (int, float, bool):
-            return str(value)[:limit]
-        return ""
 
     def _perform_action(self, element, action):
         self.ax_raise_calls.append((element, action))
@@ -217,6 +209,19 @@ class MacCheckablePressTests(unittest.TestCase):
         result = ax.press_checkable(node, settle_s=0.1)
         self.assertEqual(result, {"ok": True, "method": "ax_press", "state_changed": False,
                                   "checked_before": False, "checked": False})
+
+    def test_an_nsnumber_value_from_pyobjc_reads_as_checked(self):
+        # WebKit's AXValue arrives as PyObjC's NSNumber, an int subclass; seen on macos-26 as an empty text.
+        class NSNumberLike(int):
+            pass
+
+        ax = _WebKitAX()
+        ax.checkbox.attrs["AXValue"] = NSNumberLike(1)
+        box = next(n for n in MacAccessibility.tree(ax)["nodes"] if n["role"] == "checkbox")
+        self.assertEqual(box["text"], "1")
+        self.assertEqual(box["properties"], {"checkable": True, "checked": True})
+        ax.checkbox.attrs["AXValue"] = True
+        self.assertEqual(MacAccessibility.string(ax, ax.checkbox, "AXValue", 16), "1")
 
     def test_other_roles_and_unknown_nodes_keep_the_coordinate_click(self):
         ax = _WebKitAX()

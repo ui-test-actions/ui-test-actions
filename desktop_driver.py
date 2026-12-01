@@ -1140,8 +1140,9 @@ class MacAccessibility:
         value = self.value(element, attribute)
         if isinstance(value, str):
             return value[:limit]
-        if attribute == "AXValue" and type(value) in (int, float, bool):
-            return str(value)[:limit]
+        # PyObjC hands NSNumber back as an int or float subclass, so an exact type check would miss it (#49).
+        if attribute == "AXValue" and isinstance(value, (int, float)):
+            return str(int(value) if isinstance(value, bool) else value)[:limit]
         return ""
 
     def _element_seen(self, item, seen_buckets):
