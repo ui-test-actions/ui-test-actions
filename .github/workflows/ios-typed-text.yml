@@ -1,0 +1,123 @@
+name: Verify iOS typed-text read-back
+run-name: iOS typed-text read-back · ${{ inputs.harness || github.event_name }}
+on:
+  pull_request:
+    paths: ['ios_axe.py', 'automation.py', 'fixtures/ios/**', 'verification/ios-typed-text/**', '.github/workflows/ios-typed-text.yml']
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: The action revision under test (this ref, or v4.5.0 to compare with the release)
+        type: choice
+        options: [this-ref, v4.5.0]
+        default: this-ref
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.harness) || '["this-ref"]') }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Prepare the pinned AXe adapter and the fixture app
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/ios-typed"
+          mkdir -p "$work/axe"
+          asset=AXe-macOS-v2.1.1-universal.tar.gz
+          curl -fsSL --retry 3 "https://github.com/cameroncooke/AXe/releases/download/v2.1.1/$asset" -o "$work/$asset"
+          printf '%s  %s\n' 8788838b1b32059d143cf06541b72fcaead85c16274457cdbff086510a5b17fa "$work/$asset" |
+            shasum -a 256 -c -
+          tar -xzf "$work/$asset" -C "$work/axe"
+          axe=$(find "$work/axe" -name axe -type f -print -quit)
+          test -x "$axe"
+          xcrun simctl list devices available -j > "$work/devices.json"
+          simulator=$(python - "$work/devices.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          devices = json.loads(Path(sys.argv[1]).read_text())["devices"]
+          print(next(item["udid"] for key in reversed(sorted(devices)) if ".iOS-" in key
+                     for item in devices[key] if item["name"].startswith("iPhone")))
+          PY
+          )
+          xcrun simctl bootstatus "$simulator" -b
+          bash fixtures/ios/build.sh "$work/LiveUIFixture.app"
+          xcrun simctl install "$simulator" "$work/LiveUIFixture.app"
+          open -a Simulator --args -CurrentDeviceUDID "$simulator"
+          xcrun simctl launch "$simulator" dev.uitest.fixture
+          echo "AXE_BINARY=$axe" >> "$GITHUB_ENV"
+          echo "AXE_DEVICE=$simulator" >> "$GITHUB_ENV"
+          echo "AXE_APP=dev.uitest.fixture" >> "$GITHUB_ENV"
+      - name: Create a private session token
+        id: token
+        run: |
+          mkdir -p "$RUNNER_TEMP/typed-client"
+          python - "$RUNNER_TEMP/typed-client/token" <<'PY'
+          import hashlib, os, secrets, sys
+          token = secrets.token_hex(32)
+          print(f"::add-mask::{token}", flush=True)
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w") as handle:
+              handle.write(token)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"digest={hashlib.sha256(token.encode()).hexdigest()}", file=out)
+          PY
+      - name: Start the in-job client
+        env:
+          EXPECT: ${{ matrix.harness == 'this-ref' && '--expect-fixed' || '' }}
+        run: |
+          args=()
+          if [[ -n "$EXPECT" ]]; then args+=("$EXPECT"); fi
+          (
+            set +e
+            python verification/ios-typed-text/drive.py --token-file "$RUNNER_TEMP/typed-client/token" \
+              --evidence "$RUNNER_TEMP/typed-client/evidence" "${args[@]}"
+            echo "$?" > "$RUNNER_TEMP/typed-client/exit"
+          ) > "$RUNNER_TEMP/typed-client/client.log" 2>&1 &
+      - name: Session on this ref
+        if: matrix.harness == 'this-ref'
+        uses: ./
+        with:
+          target: ios
+          transport: local
+          token-sha256: ${{ steps.token.outputs.digest }}
+          duration-minutes: '10'
+          device: ${{ env.AXE_DEVICE }}
+          ios-axe-path: ${{ env.AXE_BINARY }}
+          app-ids: ${{ env.AXE_APP }}
+          ready: xcrun simctl spawn "$AXE_DEVICE" launchctl list | grep -Fq "UIKitApplication:$AXE_APP"
+      - name: Session on v4.5.0
+        if: matrix.harness == 'v4.5.0'
+        uses: ui-test-actions/ui-test-actions@89106b6b4499c1b6ebf236a22bb86e103a8442fa
+        with:
+          target: ios
+          transport: local
+          token-sha256: ${{ steps.token.outputs.digest }}
+          duration-minutes: '10'
+          device: ${{ env.AXE_DEVICE }}
+          ios-axe-path: ${{ env.AXE_BINARY }}
+          app-ids: ${{ env.AXE_APP }}
+          ready: xcrun simctl spawn "$AXE_DEVICE" launchctl list | grep -Fq "UIKitApplication:$AXE_APP"
+      - name: Check the client's result
+        run: |
+          for _ in $(seq 1 180); do [[ -f "$RUNNER_TEMP/typed-client/exit" ]] && break; sleep 1; done
+          cat "$RUNNER_TEMP/typed-client/client.log" || true
+          test "$(cat "$RUNNER_TEMP/typed-client/exit" 2>/dev/null)" = 0
+      - name: Retain evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-typed-text-${{ matrix.harness }}
+          path: |
+            ${{ runner.temp }}/typed-client/evidence/
+            ${{ runner.temp }}/typed-client/client.log
+          if-no-files-found: ignore
+          retention-days: 14
