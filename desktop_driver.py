@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import time
 
+from semantics import parse_checked_value
+
 
 MOUSE_BUTTONS = {"left": 1, "middle": 2, "right": 3}
 POINTER_COMMANDS = ("pointer.move", "pointer.click", "pointer.double_tap", "pointer.long_press",
@@ -21,6 +23,11 @@ CLIPBOARD_COMMANDS = ("text.insert", "text.replace", "text.clear", "clipboard.ge
 WINDOW_COMMANDS = ("windows.list", "windows.focus", "windows.move_resize", "windows.close",
                    "ui.windows", "ui.active_window", "ui.active_application")
 MAX_CLIPBOARD_BYTES = 1024 * 1024
+# macOS roles whose click is an AXPress that changes AXValue, and how long to wait for that value to change.
+MAC_CHECKABLE_ROLES = ("AXCheckBox", "AXRadioButton")
+MAC_PRESS_SETTLE_S = 0.6
+# AX errors meaning the press was refused before anything happened, so a coordinate click is still safe.
+MAC_PRESS_NOT_PERFORMED = (-25201, -25202, -25205, -25206)  # illegal argument, invalid element, unsupported attribute/action
 
 KEY_ALIASES = {
     "control": "ctrl", "command": "meta", "cmd": "meta", "win": "meta", "super": "meta",
@@ -607,7 +614,16 @@ class DesktopDriver:
         return False
 
     def try_semantic_click(self, node, snapshot=None, *, force=False):
-        """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper)."""
+        """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper).
+
+        On macOS a checkbox or radio button is pressed through AXPress: WebKit may report a checkbox frame
+        that spans its label, so the centre of that frame can miss the control (#49).
+        """
+        if self.ax and node.get("role") in ("checkbox", "radiobutton", "radio", "switch"):
+            press = getattr(self.ax, "press_checkable", None)
+            if callable(press):
+                return press(node)
+            return None
         if not self.win and not self.ax:
             if self._should_use_linux_atspi_action_click(node, snapshot, force=force):
                 return self._linux_atspi_do_action(node["id"], "click")
@@ -1074,6 +1090,7 @@ class MacAccessibility:
         self.cf.CFGetTypeID.restype = ctypes.c_ulong
         self.cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
         self._ax_value_type_id = None
+        self._pressable = {}
         try:
             self.native.AXValueGetTypeID.restype = ctypes.c_ulong
             self.native.AXValueGetTypeID.argtypes = []
@@ -1123,8 +1140,9 @@ class MacAccessibility:
         value = self.value(element, attribute)
         if isinstance(value, str):
             return value[:limit]
-        if attribute == "AXValue" and type(value) in (int, float, bool):
-            return str(value)[:limit]
+        # PyObjC hands NSNumber back as an int or float subclass, so an exact type check would miss it (#49).
+        if attribute == "AXValue" and isinstance(value, (int, float)):
+            return str(int(value) if isinstance(value, bool) else value)[:limit]
         return ""
 
     def _element_seen(self, item, seen_buckets):
@@ -1227,6 +1245,7 @@ class MacAccessibility:
             seen = {}
             self._element_seen(root, seen)
             queue = deque([(None, "0", root, None)])
+            pressable = {}
             nodes = []
             truncated = False
             popup_or_root_roles = ("window", "sheet", "dialog", "popover", "menu", "menuitem")
@@ -1288,6 +1307,14 @@ class MacAccessibility:
                         if aid:
                             node["resource_id"] = aid
                             node["accessibility_id"] = aid
+                    if role in MAC_CHECKABLE_ROLES and not secure:
+                        node["properties"] = {"checkable": True}
+                        checked = parse_checked_value(text)
+                        if checked is not None:
+                            node["properties"]["checked"] = checked
+                        if raw_bounds is not None:
+                            # Kept (retained) so a click on this snapshot's node can press the same element.
+                            pressable[node_id] = (item, role, raw_bounds)
                     nodes.append(node)
 
                     child_clip = clip_rect
@@ -1317,7 +1344,59 @@ class MacAccessibility:
             finally:
                 # Release all retained AXUIElementRef instances inside the autorelease pool.
                 seen.clear()
+            prefix = f"mac:{pid}:"
+            kept = {k: v for k, v in getattr(self, "_pressable", {}).items() if not k.startswith(prefix)}
+            kept.update(pressable)
+            self._pressable = kept
             return {"nodes": nodes, "truncated": truncated or bool(queue)}
+
+    def press_checkable(self, node, settle_s=None):
+        """Press a checkbox or radio button from the latest tree through AXPress and report its value change.
+
+        Returns None when the element cannot be confirmed to be the same one (role or frame changed) or the
+        press was refused before acting, so the caller may still use a coordinate click. Once the press was
+        delivered it never returns None, because a second, coordinate click could toggle the control back.
+        """
+        entry = getattr(self, "_pressable", {}).get(node.get("id"))
+        if entry is None:
+            return None
+        item, role, recorded = entry
+        expected = node.get("raw_bounds") or node.get("bounds")
+        settle_s = MAC_PRESS_SETTLE_S if settle_s is None else settle_s
+
+        def same_frame(a, b):
+            return isinstance(a, dict) and isinstance(b, dict) and all(
+                abs(float(a.get(k, 0)) - float(b.get(k, 0))) <= 1 for k in ("x", "y", "width", "height"))
+
+        with self.objc.autorelease_pool():
+            if self.string(item, "AXRole", 128) != role:
+                return None
+            if not same_frame(recorded, expected) or not same_frame(self.bounds(item), recorded):
+                return None
+            before = self.string(item, "AXValue", 16)
+            code = self.ax.AXUIElementPerformAction(item, "AXPress")
+            if code in MAC_PRESS_NOT_PERFORMED:
+                return None
+            after = before
+            deadline = time.monotonic() + settle_s
+            try:
+                while True:
+                    after = self.string(item, "AXValue", 16)
+                    if after != before or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            except Exception:
+                after = None
+        result = {
+            "ok": True,
+            "method": "ax_press",
+            "state_changed": after is not None and after != before,
+            "checked_before": parse_checked_value(before),
+            "checked": parse_checked_value(after) if after is not None else None,
+        }
+        if code != 0:
+            result["ax_error"] = int(code)
+        return result
 
     def _is_regular_app_pid(self, pid):
         """Return True when pid belongs to a regular foreground-capable macOS application."""

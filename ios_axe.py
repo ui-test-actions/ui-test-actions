@@ -45,6 +45,9 @@ _SIMULATOR_ORIENTATION_MENUS = {
 }
 
 
+# How long a native text.insert waits for the typed field to show the text before judging it (#56).
+TYPED_TEXT_READBACK_S = 2.0
+
 def frame(node):
     geometry = node.get("frame")
     if not isinstance(geometry, dict):
@@ -827,6 +830,53 @@ class AxeSimulator:
             applied["orientation"] = self.set_orientation(params["orientation"])
         return applied
 
+    def _editable_values(self):
+        """Values of the editable, unmasked text nodes on screen keyed by identity, or None when unreadable."""
+        try:
+            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        values = {}
+        for node in tree["nodes"]:
+            props = node.get("properties") or {}
+            if not props.get("editable") or props.get("password"):
+                continue
+            bounds = node.get("raw_bounds") or node.get("bounds") or {}
+            key = node.get("resource_id") or "{}@{},{},{},{}".format(
+                node.get("role"), *(round(float(bounds.get(k, 0))) for k in ("x", "y", "width", "height")))
+            values[key] = str(node.get("value") or node.get("text") or "")
+        return values
+
+    def _verify_typed_text(self, before, text, budget_s=None):
+        """Reads the typed field back (#56). AXe types through HID key events, and a late key-up on a loaded
+        simulator makes iOS repeat the key while `axe type` still succeeds. A field that changed without holding
+        the requested text fails with `text_mismatch`; the text is never retyped, which would hide the repeat.
+        Returns "verified", or "unverified" when no readable field changed (a masked or value-less field)."""
+        if before is None:
+            return "unverified"
+        budget_s = TYPED_TEXT_READBACK_S if budget_s is None else budget_s
+        deadline = time.monotonic() + budget_s
+        while True:
+            after = self._editable_values()
+            changed = {key: value for key, value in (after or {}).items() if before.get(key) != value}
+            if any(text in value for value in changed.values()):
+                return "verified"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if not changed:
+            return "unverified"
+        field, value = next(iter(changed.items()))
+        raise CommandError(
+            "text_mismatch",
+            "The field does not hold the typed text; iOS may have repeated or dropped a key. "
+            "Pass verify_text: false for a field that reformats its input.",
+            409,
+            details={"requested": text[:256], "field_value": value[:256], "field": str(field)[:256],
+                     "method": "native"},
+            retryable=False,
+        )
+
     def key(self, keys):
         names = [key.lower() for key in keys]
         mods = [MODIFIERS[key] for key in names if key in MODIFIERS]
@@ -1443,12 +1493,18 @@ class AxeSimulator:
             replace = True if command == "text.replace" else bool(params.get("replace"))
             method = params.get("method", "auto")
             if method == "native" or (method == "auto" and not replace and _is_plain_ascii_single_line(text)):
+                verify = params.get("verify_text", True) is not False
+                before = self._editable_values() if verify else None
                 try:
                     self.axe("type", "--stdin", stdin=text.encode("utf-8"))
-                    return {"method": "native"}
                 except (RuntimeError, subprocess.SubprocessError):
                     if method == "native":
                         raise
+                else:
+                    result = {"method": "native"}
+                    if verify:
+                        result["text_verification"] = self._verify_typed_text(before, text)
+                    return result
             self.mobile.execute("clipboard.set", {"text": text})
             if replace:
                 self.key(["command", "a"])
