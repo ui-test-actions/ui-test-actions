@@ -53,9 +53,11 @@ jobs:
           xcrun simctl install "$simulator" "$work/LiveUIFixture.app"
           open -a Simulator --args -CurrentDeviceUDID "$simulator"
           xcrun simctl launch "$simulator" dev.uitest.fixture
-          echo "AXE_BINARY=$axe" >> "$GITHUB_ENV"
-          echo "AXE_DEVICE=$simulator" >> "$GITHUB_ENV"
-          echo "AXE_APP=dev.uitest.fixture" >> "$GITHUB_ENV"
+          {
+            echo "AXE_BINARY=$axe"
+            echo "AXE_DEVICE=$simulator"
+            echo "AXE_APP=dev.uitest.fixture"
+          } >> "$GITHUB_ENV"
       - name: Create a private session token
         id: token
         run: |

@@ -151,6 +151,11 @@ final class Fixture: UIViewController {
 }
 
 extension Fixture: UITextFieldDelegate {
+    /// Launched with `-UITestRefuseFocus YES`, the field never takes focus, so typed keys reach no field.
+    func textFieldShouldBeginEditing(_ textField: UITextField) -> Bool {
+        !UserDefaults.standard.bool(forKey: "UITestRefuseFocus")
+    }
+
     /// Launched with `-UITestRepeatSlash YES`, the field inserts every typed slash twice, the way a loaded
     /// simulator repeats a key (#56), so the typed-text read-back can be checked against a known wrong value.
     func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,

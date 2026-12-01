@@ -1,9 +1,11 @@
 """Check iOS native typing's read-back on a real simulator, from inside the job (#56).
 
-1. Types a URL into the fixture's field with `method: native`. The field must hold it and the result must say
-   `text_verification: verified`.
-2. Relaunches the fixture with `-UITestRepeatSlash YES`, so every typed slash lands twice, and types the same URL.
-   The command must fail with `409 text_mismatch` naming what the field holds, never report success.
+Each case relaunches the fixture with its launch flags, then types a URL into the field with `method: native`:
+1. `-UITestRefuseFocus YES`: the field never takes focus, so the keys reach no field. The command must fail with
+   `409 text_mismatch`, reason `unchanged`, never report success.
+2. No flags: the field must hold the URL and the result must say `text_verification: verified`.
+3. `-UITestRepeatSlash YES`: every typed slash lands twice. The command must fail with `text_mismatch`, reason
+   `different`, naming what the field holds.
 
 Every result and the field's node before and after each step go to evidence.json. With --expect-fixed it exits
 non-zero unless both checks hold.
@@ -57,11 +59,12 @@ def field_node(client, evidence, step):
     return nodes[0] if nodes else None
 
 
-def relaunch(repeat_slash):
+def relaunch(*flags):
     device, bundle = os.environ["AXE_DEVICE"], os.environ["AXE_APP"]
     subprocess.run(["xcrun", "simctl", "terminate", device, bundle], check=False, timeout=30)
-    args = ["-UITestRepeatSlash", "YES"] if repeat_slash else []
+    args = [part for flag in flags for part in (flag, "YES")]
     subprocess.run(["xcrun", "simctl", "launch", device, bundle, *args], check=True, timeout=60)
+    time.sleep(2.0)
 
 
 def type_url(client, evidence, step):
@@ -92,29 +95,49 @@ def main():
         evidence["capabilities_version"] = json.loads(client.fetch("/v2/capabilities")).get("version")
         call(client, evidence, "settle", "ui.settle", {"mode": "fast"})
 
+        def held_by(node):
+            return str((node or {}).get("value") or (node or {}).get("text") or "")
+
+        def expect_mismatch(case, reason, typed, held):
+            if not isinstance(typed, ClientError):
+                failures.append(f"{case}: typing reported success: {typed} (field holds {held!r})")
+            elif typed.code != "text_mismatch" or (typed.details or {}).get("reason") != reason:
+                failures.append(f"{case}: expected text_mismatch ({reason}), got {typed.code} {typed.details}")
+
+        relaunch("-UITestRefuseFocus")
+        call(client, evidence, "settle-unfocused", "ui.settle", {"mode": "fast"})
+        typed, before, after = type_url(client, evidence, "unfocused")
+        evidence["unfocused"] = {"before": before, "after": after}
+        (args.evidence / "unfocused.png").write_bytes(client.fetch("/v1/screenshot"))
+        held = held_by(after)
+        if URL in held:
+            failures.append(f"unfocused: the fixture took the text, so this check proves nothing: {held!r}")
+        expect_mismatch("unfocused", "unchanged", typed, held)
+
+        relaunch()
+        call(client, evidence, "settle-plain", "ui.settle", {"mode": "fast"})
         typed, before, after = type_url(client, evidence, "plain")
         evidence["plain"] = {"before": before, "after": after}
         (args.evidence / "plain.png").write_bytes(client.fetch("/v1/screenshot"))
-        held = str((after or {}).get("value") or (after or {}).get("text") or "")
+        held = held_by(after)
         if isinstance(typed, ClientError):
-            failures.append(f"plain typing failed: {typed.code} {typed.details}")
+            failures.append(f"plain: typing failed: {typed.code} {typed.details}")
         elif typed.get("text_verification") != "verified":
-            failures.append(f"plain typing was not verified: {typed} (field holds {held!r})")
+            failures.append(f"plain: typing was not verified: {typed} (field holds {held!r})")
         if URL not in held:
-            failures.append(f"the field does not hold the typed URL: {held!r}")
+            failures.append(f"plain: the field does not hold the typed URL: {held!r}")
 
-        relaunch(repeat_slash=True)
+        relaunch("-UITestRepeatSlash")
         call(client, evidence, "settle-repeat", "ui.settle", {"mode": "fast"})
         typed, before, after = type_url(client, evidence, "repeat")
         evidence["repeat"] = {"before": before, "after": after}
         (args.evidence / "repeat.png").write_bytes(client.fetch("/v1/screenshot"))
-        held = str((after or {}).get("value") or (after or {}).get("text") or "")
+        held = held_by(after)
         if "///" not in held:
-            failures.append(f"the fixture did not repeat the slash, so this check proves nothing: {held!r}")
-        if not isinstance(typed, ClientError):
-            failures.append(f"typing into a field that repeated a key reported success: {typed} (field holds {held!r})")
-        elif typed.code != "text_mismatch" or "///" not in str((typed.details or {}).get("field_value")):
-            failures.append(f"expected text_mismatch naming the repeated slash, got {typed.code} {typed.details}")
+            failures.append(f"repeat: the fixture did not repeat the slash, so this check proves nothing: {held!r}")
+        expect_mismatch("repeat", "different", typed, held)
+        if isinstance(typed, ClientError) and "///" not in str((typed.details or {}).get("field_value")):
+            failures.append(f"repeat: the mismatch does not name the repeated slash: {typed.details}")
     except Exception as error:
         failures.append(f"{type(error).__name__}: {error}")
     finally:
