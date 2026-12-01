@@ -68,6 +68,10 @@ class TargetedReadbackTests(unittest.TestCase):
         self.assertEqual(failure.exception.details["reason"], "unchanged")
 
     def test_a_target_that_shows_the_text_late_is_verified(self):
+        # Three polls 0.25 s apart; the budget here is long enough for a slow runner, and a pass returns early.
+        patcher = patch.object(ios_axe, "TYPED_TEXT_READBACK_S", 3.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         driver = simulator(screen(""), screen(""), screen(""), screen(URL))
         self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
 

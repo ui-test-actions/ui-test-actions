@@ -53,6 +53,18 @@ jobs:
           xcrun simctl install "$simulator" "$work/LiveUIFixture.app"
           open -a Simulator --args -CurrentDeviceUDID "$simulator"
           xcrun simctl launch "$simulator" dev.uitest.fixture
+          # As in ios-ax.yml: start the session only once AXe can read the app's tree.
+          observed=
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if "$axe" describe-ui --udid "$simulator" > "$work/preflight.json" 2> "$work/preflight.log" &&
+                python -c 'import json, sys; assert len(json.load(open(sys.argv[1]))[0]["children"]) > 0' "$work/preflight.json"; then
+              observed=1
+              break
+            fi
+            echo "AXe preflight attempt $attempt found no app tree yet"
+            sleep 5
+          done
+          test -n "$observed" || { cat "$work/preflight.log" >&2; exit 1; }
           {
             echo "AXE_BINARY=$axe"
             echo "AXE_DEVICE=$simulator"
