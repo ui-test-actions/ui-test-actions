@@ -57,6 +57,8 @@ final class Fixture: UIViewController {
         field.backgroundColor = .white
         field.autocorrectionType = .no
         field.autocapitalizationType = .none
+        field.accessibilityIdentifier = "fixture.field"
+        field.delegate = self
 
         let apply = UIButton(type: .system)
         apply.setTitle("Apply change", for: .normal)
@@ -145,5 +147,24 @@ final class Fixture: UIViewController {
         status.text = "AFTER · " + (text.isEmpty ? "Button tapped" : text)
         view.backgroundColor = UIColor(red: 23/255, green: 99/255, blue: 59/255, alpha: 1)
         view.endEditing(true)
+    }
+}
+
+extension Fixture: UITextFieldDelegate {
+    /// Launched with `-UITestRefuseFocus YES`, the field never takes focus, so typed keys reach no field.
+    func textFieldShouldBeginEditing(_ textField: UITextField) -> Bool {
+        !UserDefaults.standard.bool(forKey: "UITestRefuseFocus")
+    }
+
+    /// Launched with `-UITestRepeatSlash YES`, the field inserts every typed slash twice, the way a loaded
+    /// simulator repeats a key (#56), so the typed-text read-back can be checked against a known wrong value.
+    func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,
+                   replacementString string: String) -> Bool {
+        guard UserDefaults.standard.bool(forKey: "UITestRepeatSlash"), string == "/",
+              let current = textField.text, let target = Range(range, in: current) else {
+            return true
+        }
+        textField.text = current.replacingCharacters(in: target, with: "//")
+        return false
     }
 }
