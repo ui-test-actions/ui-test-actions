@@ -1519,7 +1519,14 @@ class Automation:
                     "snapshot_id": current["snapshot_id"]}
         x, y, _ = self._clipped_center(node)
         self.check_live()
-        self.dispatch("pointer.click", {"x": x, "y": y})
+        try_semantic_fn = getattr(self.driver, "try_semantic_click", None)
+        sem = try_semantic_fn(node, current) if callable(try_semantic_fn) else None
+        if isinstance(sem, dict) and sem.get("ok"):
+            self.snapshot = None
+            self.history.expire_refs()
+        else:
+            self.dispatch("pointer.click", {"x": x, "y": y})
+        self.trace.click(node, current["nodes"], x, y)
         time.sleep(0.15)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
