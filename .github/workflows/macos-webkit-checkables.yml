@@ -1,6 +1,8 @@
 name: Verify macOS WebKit checkables
-run-name: macOS WebKit checkables · ${{ inputs.harness }}
+run-name: macOS WebKit checkables · ${{ inputs.harness || github.event_name }}
 on:
+  pull_request:
+    paths: ['desktop_driver.py', 'automation.py', 'fixtures/webkit_checkbox.py', 'verification/macos-webkit/**', '.github/workflows/macos-webkit-checkables.yml']
   workflow_dispatch:
     inputs:
       harness:
@@ -12,6 +14,11 @@ permissions:
   contents: read
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        # TEMPORARY for the #49 reproduction: pull requests also run v4.4.5; reduced to this-ref before merge.
+        harness: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.harness) || '["this-ref","v4.4.5"]') }}
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -39,7 +46,7 @@ jobs:
           PY
       - name: Start the in-job client
         env:
-          EXPECT: ${{ inputs.harness == 'this-ref' && '--expect-fixed' || '' }}
+          EXPECT: ${{ matrix.harness == 'this-ref' && '--expect-fixed' || '' }}
         run: |
           args=()
           if [[ -n "$EXPECT" ]]; then args+=("$EXPECT"); fi
@@ -50,7 +57,7 @@ jobs:
             echo "$?" > "$RUNNER_TEMP/webkit-client/exit"
           ) > "$RUNNER_TEMP/webkit-client/client.log" 2>&1 &
       - name: Session on this ref
-        if: inputs.harness == 'this-ref'
+        if: matrix.harness == 'this-ref'
         uses: ./
         with:
           target: macos
@@ -59,7 +66,7 @@ jobs:
           launch: python fixtures/webkit_checkbox.py "$RUNNER_TEMP/webkit-fixture" > "$RUNNER_TEMP/webkit-fixture.log" 2>&1 &
           ready: test -f "$RUNNER_TEMP/webkit-fixture/ready"
       - name: Session on v4.4.5
-        if: inputs.harness == 'v4.4.5'
+        if: matrix.harness == 'v4.4.5'
         uses: ui-test-actions/ui-test-actions@a03b53901601c5a5ce3e7ceb90c91f78a6fe12d2
         with:
           target: macos
@@ -73,13 +80,13 @@ jobs:
           cat "$RUNNER_TEMP/webkit-client/client.log" || true
           test "$(cat "$RUNNER_TEMP/webkit-client/exit" 2>/dev/null)" = 0
       - name: Check the page's own record of checkbox changes
-        if: inputs.harness == 'this-ref'
+        if: matrix.harness == 'this-ref'
         run: python fixtures/webkit_checkbox.py "$RUNNER_TEMP/webkit-fixture" verify
       - name: Retain evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: macos-webkit-checkables-${{ inputs.harness }}
+          name: macos-webkit-checkables-${{ matrix.harness }}
           path: |
             ${{ runner.temp }}/webkit-client/evidence/
             ${{ runner.temp }}/webkit-client/client.log
