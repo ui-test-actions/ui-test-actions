@@ -47,6 +47,8 @@ _SIMULATOR_ORIENTATION_MENUS = {
 
 # How long a native text.insert waits for the typed field to show the text before judging it (#56).
 TYPED_TEXT_READBACK_S = 5.0
+# After the tap that focuses a field, keys sent before the keyboard is up can be lost; wait up to this long for it.
+FOCUS_KEYBOARD_WAIT_S = 2.0
 
 def frame(node):
     geometry = node.get("frame")
@@ -850,39 +852,65 @@ class AxeSimulator:
             values[key] = str(node.get("value") or node.get("text") or "")
         return values
 
+    def _await_keyboard(self, budget_s=None):
+        """Best effort: waits until the software keyboard shows after a focusing tap, so the first keys are not
+        lost while it animates in. With a hardware keyboard it never shows, and typing goes ahead after the wait."""
+        budget_s = FOCUS_KEYBOARD_WAIT_S if budget_s is None else budget_s
+        deadline = time.monotonic() + budget_s
+        while time.monotonic() < deadline:
+            try:
+                if self.keyboard_visible().get("visible"):
+                    return True
+            except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+                pass
+            time.sleep(0.2)
+        return False
+
     def _verify_typed_text(self, before, text, budget_s=None, target=None):
         """Reads the typed field back (#56). AXe types through HID key events, and a late key-up on a loaded
-        simulator makes iOS repeat the key while `axe type` still succeeds. A field that changed without holding
-        the requested text fails with `text_mismatch`; the text is never retyped, which would hide the repeat.
-        With [target] (the resource id of the element the text was typed into) and that field readable, a field
-        that did not change fails too: the text never arrived, for example because the tap did not focus it.
-        Returns "verified", or "unverified" when no readable field changed and there was no readable target."""
-        if before is None:
+        simulator makes iOS repeat the key while `axe type` still succeeds; keys sent before a field has focus
+        reach nothing. The text is never retyped, which would hide either.
+
+        With [target] (the resource id of the element the text was typed into) and that field readable after
+        typing, that field decides: it must hold the text (and differ from [before] when that is known), or the
+        command fails with `text_mismatch`, reason `unchanged` or `different`. [before] may be None when the
+        tree could not be read before typing; the field is still checked afterwards.
+        Without a readable target, any editable field that changed to include the text verifies it, a field
+        that changed to something else fails, and "unverified" means no readable field changed."""
+        if before is None and target is None:
             return "unverified"
-        readable_target = target if target is not None and target in before else None
         budget_s = TYPED_TEXT_READBACK_S if budget_s is None else budget_s
         deadline = time.monotonic() + budget_s
         after = None
+        target_seen = False
+        changed = {}
         while True:
             after = self._editable_values()
-            changed = {key: value for key, value in (after or {}).items() if before.get(key) != value}
-            if readable_target is not None:
-                changed = {readable_target: changed[readable_target]} if readable_target in changed else {}
-            if any(text in value for value in changed.values()):
-                return "verified"
+            if target is not None and after is not None and target in after:
+                target_seen = True
+                value, prior = after[target], (before or {}).get(target)
+                if text in value and value != prior:
+                    return "verified"
+            elif not target_seen and before is not None:
+                changed = {key: value for key, value in (after or {}).items() if before.get(key) != value}
+                if any(text in value for value in changed.values()):
+                    return "verified"
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
-        if readable_target is not None and not changed and readable_target in (after or {}):
-            field, value, reason = readable_target, after[readable_target], "unchanged"
-            message = ("The field did not change after typing; the text did not arrive, perhaps because the tap did "
-                       "not focus it.")
-        elif changed:
+        if target_seen and after is not None and target in after:
+            value, prior = after[target], (before or {}).get(target)
+            field, reason = target, "unchanged" if prior is not None and value == prior else "different"
+        elif changed and not target_seen:
             (field, value), reason = next(iter(changed.items())), "different"
-            message = ("The field does not hold the typed text; iOS may have repeated or dropped a key. "
-                       "Pass verify_text: false for a field that reformats its input.")
         else:
             return "unverified"
+        message = (
+            "The field did not change after typing; the text did not arrive, perhaps because the tap did not focus it."
+            if reason == "unchanged" else
+            "The field does not hold the typed text; iOS may have repeated or dropped a key. "
+            "Pass verify_text: false for a field that reformats its input."
+        )
         raise CommandError(
             "text_mismatch",
             message,
@@ -1509,6 +1537,9 @@ class AxeSimulator:
             method = params.get("method", "auto")
             if method == "native" or (method == "auto" and not replace and _is_plain_ascii_single_line(text)):
                 verify = params.get("verify_text", True) is not False
+                target = params.get("_target_resource_id")
+                if target is not None:
+                    self._await_keyboard()
                 before = self._editable_values() if verify else None
                 try:
                     self.axe("type", "--stdin", stdin=text.encode("utf-8"))
@@ -1518,8 +1549,7 @@ class AxeSimulator:
                 else:
                     result = {"method": "native"}
                     if verify:
-                        result["text_verification"] = self._verify_typed_text(
-                            before, text, target=params.get("_target_resource_id"))
+                        result["text_verification"] = self._verify_typed_text(before, text, target=target)
                     return result
             self.mobile.execute("clipboard.set", {"text": text})
             if replace:

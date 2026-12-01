@@ -32,9 +32,10 @@ def two_fields(endpoint, other=""):
 
 class TargetedReadbackTests(unittest.TestCase):
     def setUp(self):
-        patcher = patch.object(ios_axe, "TYPED_TEXT_READBACK_S", 0.3)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("TYPED_TEXT_READBACK_S", 0.3), ("FOCUS_KEYBOARD_WAIT_S", 0)):
+            patcher = patch.object(ios_axe, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def insert(self, driver, **extra):
         return driver.execute("text.insert", {"text": URL, "method": "native", **extra})
@@ -74,6 +75,40 @@ class TargetedReadbackTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         driver = simulator(screen(""), screen(""), screen(""), screen(URL))
         self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
+
+    def test_an_unreadable_tree_before_typing_still_checks_the_target_after(self):
+        # The real simulator's AXe read timed out before typing, and v4.5.1's first cut then skipped the check.
+        busy = CommandError("driver_timeout", "busy", 504)
+        driver = simulator(busy, screen(URL))
+        self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
+        driver = simulator(busy, *([screen("http:////127.0.0.1:8766//v1")] * 20))
+        with self.assertRaises(CommandError) as failure:
+            self.insert(driver, _target_resource_id="model.endpoint")
+        self.assertEqual(failure.exception.details["reason"], "different")
+
+    def test_a_target_that_cannot_be_read_at_all_stays_unverified(self):
+        busy = CommandError("driver_timeout", "busy", 504)
+        driver = simulator(*([busy] * 20))
+        self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "unverified")
+
+    def test_scoped_typing_waits_for_the_keyboard_before_sending_keys(self):
+        patcher = patch.object(ios_axe, "FOCUS_KEYBOARD_WAIT_S", 2.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        order = []
+        driver = simulator(screen(""), screen(URL))
+        driver.keyboard_visible = lambda: order.append("keyboard") or {"visible": len(order) >= 2}
+        driver.axe.side_effect = lambda *args, **kwargs: order.append("type")
+        self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
+        self.assertEqual(order, ["keyboard", "keyboard", "type"])
+
+    def test_unscoped_typing_does_not_wait_for_the_keyboard(self):
+        patcher = patch.object(ios_axe, "FOCUS_KEYBOARD_WAIT_S", 2.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        driver = simulator(screen(""), screen(URL))
+        driver.keyboard_visible = lambda: self.fail("no keyboard wait without a target")
+        self.assertEqual(self.insert(driver)["text_verification"], "verified")
 
     def test_a_masked_target_stays_unverified(self):
         driver = simulator(*([screen("", secure=True)] * 20))
