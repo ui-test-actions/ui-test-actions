@@ -28,6 +28,14 @@ MAX_DOWNLOAD = 24 * 1024 * 1024
 BUSY_WAIT_S = 150.0
 # Commands that observe without changing the UI. When their response is lost, the client reads the outcome from
 # the session's action ledger instead of reporting it unknown; it never sends them again (#50).
+# App lifecycle commands do launch work around their own wait: terminating stray hosts, dismissing alerts and
+# starting the process, then waiting up to timeout_ms (15 s by default) for the app to be ready. None of that is
+# bounded by the client's default timeout, so these get LIFECYCLE_OVERHEAD_S on top of their wait (#54).
+LIFECYCLE_COMMANDS = frozenset({"app.launch", "app.restart", "app.reset", "app.install", "app.foreground", "app.resume"})
+LIFECYCLE_DEFAULT_WAIT_S = 15
+LIFECYCLE_OVERHEAD_S = 60
+DECLARED_WAIT_MARGIN_S = 10
+
 RECOVERABLE_READS = frozenset({
     "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",
     "windows.list", "element.find", "element.assert", "element.wait", "alert.present", "screenshot.capture",
@@ -477,7 +485,20 @@ class Client:
     def command(self, name, params, request_id=None, *, timeout=None):
         return self.action_result("/v2/action", {
             "request_id": request_id or uuid.uuid4().hex, "command": name, "params": params,
-        }, timeout=timeout)
+        }, timeout=self.command_timeout(name, params) if timeout is None else timeout)
+
+    def command_timeout(self, name, params):
+        """Seconds to wait for a command's response (#54).
+
+        At least the client default, and long enough to cover the wait the command itself declares in timeout_ms,
+        plus the launch work around it for app lifecycle commands. A client that stops waiting first loses the
+        response while the server carries on, and a lost mutation's outcome stays unknown.
+        """
+        declared = params.get("timeout_ms") if isinstance(params, dict) else None
+        wait_s = declared / 1000.0 if type(declared) is int and declared > 0 else 0.0
+        if name in LIFECYCLE_COMMANDS:
+            return max(self.timeout, max(wait_s, LIFECYCLE_DEFAULT_WAIT_S) + LIFECYCLE_OVERHEAD_S)
+        return max(self.timeout, wait_s + DECLARED_WAIT_MARGIN_S) if wait_s else self.timeout
 
     def batch(self, steps, request_id=None, *, policy=None, timeout_ms=None, timeout=None):
         body = {"request_id": request_id or uuid.uuid4().hex, "steps": steps}

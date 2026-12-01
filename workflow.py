@@ -202,12 +202,43 @@ def replay(client, workflow, inputs, output, screenshots=False):
         report.update(status="diverged", error=str(error))
         if isinstance(error, ClientError) and error.payload and isinstance(error.payload.get("error"), dict):
             report["driver_error"] = error.payload["error"].get("code")
+            if report["driver_error"] == "action_outcome_unknown" and isinstance(error.payload.get("request_id"), str):
+                ledger = settled_ledger(client, error.payload["request_id"])
+                if ledger is not None:
+                    report["ledger"] = ledger
         try:
             (output / "failure.png").write_bytes(ui.screenshot())
         except (ClientError, ValueError, OSError):
             pass
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+def settled_ledger(client, request_id, budget_s=120.0):
+    """What the server recorded for an action whose response was lost (#54): its final state, result and duration.
+
+    Evidence only: the step has already diverged and nothing is sent again. None when the session has no entry or
+    the action is still running when the budget ends.
+    """
+    deadline = time.monotonic() + budget_s
+    while True:
+        try:
+            entry = client.action_status(request_id)
+        except (ClientError, ValueError):
+            return None
+        if not isinstance(entry, dict):
+            return None
+        state = entry.get("state")
+        if state != "running" or time.monotonic() >= deadline:
+            error = entry.get("error")
+            return {
+                "request_id": request_id,
+                "state": state,
+                "ok": entry.get("ok"),
+                "duration_ms": entry.get("duration_ms"),
+                "error_code": error.get("code") if isinstance(error, dict) else None,
+            }
+        time.sleep(0.5)
 
 
 def read_mapping(path):
