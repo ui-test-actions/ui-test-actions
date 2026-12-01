@@ -61,6 +61,7 @@ jobs:
         uses: ./
         with:
           target: macos
+          transport: local
           token-sha256: ${{ steps.token.outputs.digest }}
           duration-minutes: '8'
           launch: python fixtures/webkit_checkbox.py "$RUNNER_TEMP/webkit-fixture" > "$RUNNER_TEMP/webkit-fixture.log" 2>&1 &
@@ -70,6 +71,7 @@ jobs:
         uses: ui-test-actions/ui-test-actions@a03b53901601c5a5ce3e7ceb90c91f78a6fe12d2
         with:
           target: macos
+          transport: local
           token-sha256: ${{ steps.token.outputs.digest }}
           duration-minutes: '8'
           launch: python fixtures/webkit_checkbox.py "$RUNNER_TEMP/webkit-fixture" > "$RUNNER_TEMP/webkit-fixture.log" 2>&1 &
