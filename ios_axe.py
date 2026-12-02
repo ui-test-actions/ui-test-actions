@@ -306,6 +306,16 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
     return result
 
 
+MASK_CHARACTERS = frozenset("•●∙*")
+
+
+def _masked(value):
+    """True for a secure field's value: mask characters only, or all but the last, which iOS shows for a moment
+    after it is typed (Kira ui 46884532646: a Compose passphrase field read back as 19 bullets)."""
+    head = value[:-1] if len(value) > 1 else value
+    return bool(value) and all(ch in MASK_CHARACTERS for ch in head)
+
+
 class AxeSimulator:
     # Element-scoped typing passes the target's resource id, so the read-back checks that field (#56).
     accepts_text_target = True
@@ -898,6 +908,9 @@ class AxeSimulator:
                 value, prior = after[target], (before or {}).get(target)
                 if text in value and value != prior:
                     return "verified"
+                if _masked(value) and not _masked(text):
+                    # A secure field Compose does not mark as one: its value is bullets, which cannot show the text.
+                    return "unverified"
             elif not target_seen and before is not None:
                 changed = {key: value for key, value in (after or {}).items() if before.get(key) != value}
                 if any(text in value for value in changed.values()):
@@ -1651,6 +1664,10 @@ class AxeSimulator:
                 if target is not None:
                     self._await_keyboard()
                 before = self._editable_values() if verify else None
+                if verify and before is None and target is not None:
+                    # Without the field's value before typing, a field the keys never reached reads as
+                    # `different` instead of `unchanged` (verify run 46891339358). Try once more, one-shot.
+                    before = self._editable_values(fresh=True)
                 try:
                     self.axe("type", "--stdin", stdin=text.encode("utf-8"))
                 except (RuntimeError, subprocess.SubprocessError):
