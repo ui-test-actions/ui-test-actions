@@ -840,10 +840,12 @@ class AxeSimulator:
             applied["orientation"] = self.set_orientation(params["orientation"])
         return applied
 
-    def _editable_values(self):
-        """Values of the editable, unmasked text nodes on screen keyed by identity, or None when unreadable."""
+    def _editable_values(self, *, fresh=False):
+        """Values of the editable, unmasked text nodes on screen keyed by identity, or None when unreadable.
+        [fresh] reads with a one-shot `axe describe-ui` instead of the long-lived `axe serve` session."""
         try:
-            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+            tree = source_tree(self.observe(timeout=5.0 if not fresh else 10.0, force_oneshot=fresh), self.viewport,
+                               pid_map=self._pid_map())
         except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return None
         values = {}
@@ -903,6 +905,14 @@ class AxeSimulator:
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
+        # Before reporting a mismatch, read once more with a one-shot describe-ui. In the v4.5.2 verify run
+        # 46878971038 the screen showed the typed URL while every read for over 6 s still gave the placeholder.
+        # A mismatch must hold on a fresh read too; the fresh value is reported with it.
+        fresh = self._editable_values(fresh=True) if target is not None else None
+        if fresh is not None and target in fresh:
+            value, prior = fresh[target], (before or {}).get(target)
+            if text in value and value != prior:
+                return "verified"
         if target_seen and after is not None and target in after:
             value, prior = after[target], (before or {}).get(target)
             field, reason = target, "unchanged" if prior is not None and value == prior else "different"
@@ -921,7 +931,8 @@ class AxeSimulator:
             message,
             409,
             details={"requested": text[:256], "field_value": value[:256], "field": str(field)[:256],
-                     "method": "native", "reason": reason},
+                     "method": "native", "reason": reason,
+                     **({"fresh_field_value": fresh[target][:256]} if fresh and target in fresh else {})},
             retryable=False,
         )
 

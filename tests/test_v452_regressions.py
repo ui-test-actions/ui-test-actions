@@ -129,6 +129,39 @@ class VerifiedClearTests(unittest.TestCase):
         self.assertEqual(singles, ["42", "42", "42", "76", "76"], "Cmd+A's backspace, then 2 + 2 deletes")
 
 
+class FreshReadBeforeMismatchTests(unittest.TestCase):
+    """v4.5.2 verify run 46878971038: the screen showed the typed URL while every `axe serve` read for over 6 s
+    still gave the placeholder. A mismatch is reported only when a one-shot read agrees."""
+
+    URL = "http://127.0.0.1:8766/v1"
+
+    def setUp(self):
+        for name, value in (("FOCUS_KEYBOARD_WAIT_S", 0), ("TYPED_TEXT_READBACK_S", 0.3)):
+            patcher = patch.object(ios_axe, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def driver(self, served, oneshot):
+        driver = simulator()
+        driver.observe = lambda *, force_oneshot=False, timeout=10.0: oneshot if force_oneshot else served
+        return driver
+
+    def insert(self, driver):
+        return driver.execute("text.insert", {"text": self.URL, "method": "native",
+                                              "_target_resource_id": "model.endpoint"})
+
+    def test_a_stale_served_tree_gives_way_to_a_fresh_read(self):
+        driver = self.driver(screen("Enter test text"), screen(self.URL))
+        self.assertEqual(self.insert(driver)["text_verification"], "verified")
+
+    def test_a_mismatch_that_holds_on_a_fresh_read_fails_with_both_values(self):
+        driver = self.driver(screen("Enter test text"), screen("Enter test text"))
+        with self.assertRaises(CommandError) as failure:
+            self.insert(driver)
+        self.assertEqual(failure.exception.code, "text_mismatch")
+        self.assertEqual(failure.exception.details["fresh_field_value"], "Enter test text")
+
+
 class ClearResponseWaitTests(unittest.TestCase):
     def test_text_clear_waits_longer_than_the_default(self):
         work = tempfile.TemporaryDirectory()
