@@ -39,9 +39,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
+/// Launched with `-UITestIgnoreSelectAll YES`, the field refuses Select All, as Compose text fields on iOS ignore
+/// Cmd+A, so a text.clear that trusted Cmd+A would delete one character and report success (#59).
+final class FixtureField: UITextField {
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(selectAll(_:)) && UserDefaults.standard.bool(forKey: "UITestIgnoreSelectAll") {
+            return false
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        if UserDefaults.standard.bool(forKey: "UITestIgnoreSelectAll") { return }
+        super.selectAll(sender)
+    }
+}
+
 final class Fixture: UIViewController {
     private let status = UILabel()
-    private let field = UITextField()
+    private let field = FixtureField()
 
     override func viewDidLoad() {
         super.viewDidLoad()

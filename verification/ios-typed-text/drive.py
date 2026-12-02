@@ -6,6 +6,9 @@ Each case relaunches the fixture with its launch flags, then types a URL into th
 2. No flags: the field must hold the URL and the result must say `text_verification: verified`.
 3. `-UITestRepeatSlash YES`: every typed slash lands twice. The command must fail with `text_mismatch`, reason
    `different`, naming what the field holds.
+4. `-UITestIgnoreSelectAll YES` (#59): the field refuses Select All, as Compose fields do. After typing the URL,
+   `text.clear` must leave the field empty and say `text_verification: verified`; typing a new name must then give
+   exactly that name, not the old text with the name appended.
 
 Every result and the field's node before and after each step go to evidence.json. With --expect-fixed it exits
 non-zero unless both checks hold.
@@ -138,6 +141,29 @@ def main():
         expect_mismatch("repeat", "different", typed, held)
         if isinstance(typed, ClientError) and "///" not in str((typed.details or {}).get("field_value")):
             failures.append(f"repeat: the mismatch does not name the repeated slash: {typed.details}")
+
+        relaunch("-UITestIgnoreSelectAll")
+        call(client, evidence, "settle-clear", "ui.settle", {"mode": "fast"})
+        typed, before, after = type_url(client, evidence, "clear-typed")
+        if isinstance(typed, ClientError) or URL not in held_by(after):
+            failures.append(f"clear: the URL was not typed first, so this check proves nothing: {held_by(after)!r}")
+        cleared = call(client, evidence, "clear", "text.clear", {"selector": FIELD})
+        time.sleep(1.0)
+        after_clear = field_node(client, evidence, "clear-after")
+        renamed = call(client, evidence, "clear-retype", "text.insert",
+                       {"text": "Renamed", "method": "native", "replace": False, "selector": FIELD})
+        time.sleep(1.0)
+        after_rename = field_node(client, evidence, "clear-renamed")
+        evidence["clear"] = {"after_clear": after_clear, "after_rename": after_rename}
+        (args.evidence / "clear.png").write_bytes(client.fetch("/v1/screenshot"))
+        if isinstance(cleared, ClientError):
+            failures.append(f"clear: text.clear failed: {cleared.code} {cleared.details}")
+        elif cleared.get("text_verification") != "verified":
+            failures.append(f"clear: text.clear was not verified: {cleared}")
+        if URL[:4] in held_by(after_clear):
+            failures.append(f"clear: the field still holds text after text.clear: {held_by(after_clear)!r}")
+        if isinstance(renamed, ClientError) or held_by(after_rename) != "Renamed":
+            failures.append(f"clear: retyping gave {held_by(after_rename)!r}, not exactly 'Renamed'")
     except Exception as error:
         failures.append(f"{type(error).__name__}: {error}")
     finally:

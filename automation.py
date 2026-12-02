@@ -1653,7 +1653,7 @@ class Automation:
                 raise CommandError("element_not_actionable", "Target element did not accept focus.", 422,
                                    details={"element_id": node["id"], "reason": "not_focused"})
         clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "ref", "index", "verify_focus")}
-        if name != "text.clear" and node.get("resource_id") and getattr(self.driver, "accepts_text_target", False):
+        if node.get("resource_id") and getattr(self.driver, "accepts_text_target", False):
             clean["_target_resource_id"] = node["resource_id"]
         res = self.driver.execute(name, clean)
         if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():

@@ -49,6 +49,11 @@ _SIMULATOR_ORIENTATION_MENUS = {
 TYPED_TEXT_READBACK_S = 5.0
 # After the tap that focuses a field, keys sent before the keyboard is up can be lost; wait up to this long for it.
 FOCUS_KEYBOARD_WAIT_S = 2.0
+# text.clear read-back (#59): rounds of deletes, and the most deletes per round.
+CLEAR_ROUNDS = 3
+CLEAR_MAX_KEYS = 400
+CLEAR_PROBE = "x"
+
 
 def frame(node):
     geometry = node.get("frame")
@@ -835,10 +840,12 @@ class AxeSimulator:
             applied["orientation"] = self.set_orientation(params["orientation"])
         return applied
 
-    def _editable_values(self):
-        """Values of the editable, unmasked text nodes on screen keyed by identity, or None when unreadable."""
+    def _editable_values(self, *, fresh=False):
+        """Values of the editable, unmasked text nodes on screen keyed by identity, or None when unreadable.
+        [fresh] reads with a one-shot `axe describe-ui` instead of the long-lived `axe serve` session."""
         try:
-            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+            tree = source_tree(self.observe(timeout=5.0 if not fresh else 10.0, force_oneshot=fresh), self.viewport,
+                               pid_map=self._pid_map())
         except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return None
         values = {}
@@ -898,6 +905,14 @@ class AxeSimulator:
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
+        # Before reporting a mismatch, read once more with a one-shot describe-ui. In the v4.5.2 verify run
+        # 46878971038 the screen showed the typed URL while every read for over 6 s still gave the placeholder.
+        # A mismatch must hold on a fresh read too; the fresh value is reported with it.
+        fresh = self._editable_values(fresh=True) if target is not None else None
+        if fresh is not None and target in fresh:
+            value, prior = fresh[target], (before or {}).get(target)
+            if text in value and value != prior:
+                return "verified"
         if target_seen and after is not None and target in after:
             value, prior = after[target], (before or {}).get(target)
             field, reason = target, "unchanged" if prior is not None and value == prior else "different"
@@ -916,9 +931,104 @@ class AxeSimulator:
             message,
             409,
             details={"requested": text[:256], "field_value": value[:256], "field": str(field)[:256],
-                     "method": "native", "reason": reason},
+                     "method": "native", "reason": reason,
+                     **({"fresh_field_value": fresh[target][:256]} if fresh and target in fresh else {})},
             retryable=False,
         )
+
+    def _field_state(self, target):
+        """(value, placeholder) of the editable, unmasked field tagged [target], or None when it cannot be read."""
+        try:
+            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        for node in tree["nodes"]:
+            props = node.get("properties") or {}
+            if node.get("resource_id") != target or not props.get("editable") or props.get("password"):
+                continue
+            placeholder = str((node.get("native") or {}).get("placeholder") or "")
+            return str(node.get("value") or node.get("text") or ""), placeholder
+        return None
+
+    def _delete_keys(self, count):
+        """[count] backspaces then [count] forward deletes, so the field empties wherever the focusing tap put the
+        caret. One `axe key-sequence` call; single key presses if this AXe build has no key-sequence."""
+        codes = [str(HID_KEYS["backspace"])] * count + [str(HID_KEYS["delete"])] * count
+        try:
+            self.axe("key-sequence", "--keycodes", ",".join(codes), timeout=5 + 0.15 * len(codes))
+        except (RuntimeError, subprocess.SubprocessError):
+            for code in codes:
+                self.axe("key", code)
+
+    def _finish_clear(self, target):
+        """Makes text.clear true to its name (#59). Compose text fields on iOS ignore Cmd+A, so Cmd+A then
+        Backspace deleted one character and the command still answered `cleared: true` (Kira ui 46813955260:
+        "Plan the organize test" became "Plan the organize tes", and the next typing was appended to it).
+
+        The field is read back. While it holds text, as many deletes as it has characters are sent, in bounded
+        rounds. AXe reports an empty UITextField's placeholder as its value, so a value that deletes no longer
+        change is probed: one typed character that leaves the field holding exactly that character proves the
+        field was empty, and a backspace removes it again. A field that still holds text fails with
+        `409 text_mismatch`, reason `not_cleared`. A field that cannot be read stays `unverified`, as typing does.
+        """
+        state = self._field_state(target)
+        for _ in range(CLEAR_ROUNDS):
+            if state is None:
+                return {"cleared": True, "text_verification": "unverified"}
+            value, placeholder = state
+            if value == "" or (placeholder and value == placeholder):
+                return {"cleared": True, "text_verification": "verified"}
+            sent = min(len(value), CLEAR_MAX_KEYS)
+            self._delete_keys(sent)
+            state = self._field_state(target)
+            if state is None:
+                return {"cleared": True, "text_verification": "unverified"}
+            if state[0] == "" or (state[1] and state[0] == state[1]):
+                return {"cleared": True, "text_verification": "verified"}
+            # Enough deletes for every character were sent, yet the field still shows text: its placeholder
+            # reported as the value, or text the deletes could not remove. The probe tells them apart at once,
+            # with no further round of reads and deletes (a round costs seconds on a loaded simulator).
+            if sent == len(value) or state[0] == value:
+                empty = self._probe_empty(target, state)
+                if empty is None:
+                    return {"cleared": True, "text_verification": "unverified"}
+                if empty:
+                    return {"cleared": True, "text_verification": "verified"}
+                if state[0] == value:
+                    break  # deletes change nothing: the field keeps its text
+        if state is None:
+            return {"cleared": True, "text_verification": "unverified"}
+        value, placeholder = state
+        if value == "" or (placeholder and value == placeholder):
+            return {"cleared": True, "text_verification": "verified"}
+        raise CommandError(
+            "text_mismatch",
+            "The field still holds text after clearing it.",
+            409,
+            details={"requested": "", "field_value": value[:256], "field": str(target)[:256],
+                     "method": "native", "reason": "not_cleared"},
+            retryable=False,
+        )
+
+    def _probe_empty(self, target, before):
+        """True when the field holds exactly one typed probe character (so it was empty), False when it holds more,
+        None when it cannot be read. [before] is the field's state just read. The probe is deleted again either way."""
+        self.axe("type", "--stdin", stdin=CLEAR_PROBE.encode("utf-8"))
+        try:
+            # Compose fields update their AX value late on a loaded simulator (#56): wait for a change.
+            deadline = time.monotonic() + TYPED_TEXT_READBACK_S
+            while True:
+                state = self._field_state(target)
+                if state is not None and (before is None or state[0] != before[0]):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+        finally:
+            self.key(["backspace"])
+        if state is None:
+            return None
+        return state[0] == CLEAR_PROBE
 
     def key(self, keys):
         names = [key.lower() for key in keys]
@@ -1557,9 +1667,14 @@ class AxeSimulator:
             self.key(["command", "v"])
             return {"method": "clipboard"}
         if command == "text.clear":
+            target = params.get("_target_resource_id")
+            if target is not None:
+                self._await_keyboard()
             self.key(["command", "a"])
             self.key(["backspace"])
-            return {"cleared": True}
+            if target is None:
+                return {"cleared": True}
+            return self._finish_clear(target)
         if command == "keyboard.press":
             self.key(params["keys"])
         elif command == "pointer.double_tap":
