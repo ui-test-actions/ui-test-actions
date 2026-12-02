@@ -53,5 +53,34 @@ class MaskedFieldTests(unittest.TestCase):
         self.assertFalse(ios_axe._masked("a••"))
 
 
+class UnreadableBeforeTests(unittest.TestCase):
+    """Verify run 46891339358: the read before typing timed out, so lost keys were reported as `different`."""
+
+    def setUp(self):
+        for name, value in (("FOCUS_KEYBOARD_WAIT_S", 0), ("TYPED_TEXT_READBACK_S", 0.3)):
+            patcher = patch.object(ios_axe, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_failed_read_before_typing_is_retried_one_shot(self):
+        busy = CommandError("driver_timeout", "busy", 504)
+        served = iter([busy] + [screen("Enter test text")] * 20)
+
+        def observe(*, force_oneshot=False, timeout=10.0):
+            if force_oneshot:
+                return screen("Enter test text")
+            value = next(served)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        driver = simulator()
+        driver.observe = observe
+        with self.assertRaises(CommandError) as failure:
+            driver.execute("text.insert", {"text": PASSPHRASE, "method": "native",
+                                           "_target_resource_id": "model.endpoint"})
+        self.assertEqual(failure.exception.details["reason"], "unchanged")
+
+
 if __name__ == "__main__":
     unittest.main()

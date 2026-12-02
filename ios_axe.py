@@ -1664,6 +1664,10 @@ class AxeSimulator:
                 if target is not None:
                     self._await_keyboard()
                 before = self._editable_values() if verify else None
+                if verify and before is None and target is not None:
+                    # Without the field's value before typing, a field the keys never reached reads as
+                    # `different` instead of `unchanged` (verify run 46891339358). Try once more, one-shot.
+                    before = self._editable_values(fresh=True)
                 try:
                     self.axe("type", "--stdin", stdin=text.encode("utf-8"))
                 except (RuntimeError, subprocess.SubprocessError):
