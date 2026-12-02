@@ -49,6 +49,11 @@ _SIMULATOR_ORIENTATION_MENUS = {
 TYPED_TEXT_READBACK_S = 5.0
 # After the tap that focuses a field, keys sent before the keyboard is up can be lost; wait up to this long for it.
 FOCUS_KEYBOARD_WAIT_S = 2.0
+# text.clear read-back (#59): rounds of deletes, and the most deletes per round.
+CLEAR_ROUNDS = 3
+CLEAR_MAX_KEYS = 400
+CLEAR_PROBE = "x"
+
 
 def frame(node):
     geometry = node.get("frame")
@@ -920,6 +925,92 @@ class AxeSimulator:
             retryable=False,
         )
 
+    def _field_state(self, target):
+        """(value, placeholder) of the editable, unmasked field tagged [target], or None when it cannot be read."""
+        try:
+            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        for node in tree["nodes"]:
+            props = node.get("properties") or {}
+            if node.get("resource_id") != target or not props.get("editable") or props.get("password"):
+                continue
+            placeholder = str((node.get("native") or {}).get("placeholder") or "")
+            return str(node.get("value") or node.get("text") or ""), placeholder
+        return None
+
+    def _delete_keys(self, count):
+        """[count] backspaces then [count] forward deletes, so the field empties wherever the focusing tap put the
+        caret. One `axe key-sequence` call; single key presses if this AXe build has no key-sequence."""
+        codes = [str(HID_KEYS["backspace"])] * count + [str(HID_KEYS["delete"])] * count
+        try:
+            self.axe("key-sequence", "--keycodes", ",".join(codes), timeout=5 + 0.15 * len(codes))
+        except (RuntimeError, subprocess.SubprocessError):
+            for code in codes:
+                self.axe("key", code)
+
+    def _finish_clear(self, target):
+        """Makes text.clear true to its name (#59). Compose text fields on iOS ignore Cmd+A, so Cmd+A then
+        Backspace deleted one character and the command still answered `cleared: true` (Kira ui 46813955260:
+        "Plan the organize test" became "Plan the organize tes", and the next typing was appended to it).
+
+        The field is read back. While it holds text, as many deletes as it has characters are sent, in bounded
+        rounds. AXe reports an empty UITextField's placeholder as its value, so a value that deletes no longer
+        change is probed: one typed character that leaves the field holding exactly that character proves the
+        field was empty, and a backspace removes it again. A field that still holds text fails with
+        `409 text_mismatch`, reason `not_cleared`. A field that cannot be read stays `unverified`, as typing does.
+        """
+        state = self._field_state(target)
+        for _ in range(CLEAR_ROUNDS):
+            if state is None:
+                return {"cleared": True, "text_verification": "unverified"}
+            value, placeholder = state
+            if value == "" or (placeholder and value == placeholder):
+                return {"cleared": True, "text_verification": "verified"}
+            self._delete_keys(min(len(value), CLEAR_MAX_KEYS))
+            state = self._field_state(target)
+            if state is not None and state[0] == value:
+                empty = self._probe_empty(target)
+                if empty is None:
+                    return {"cleared": True, "text_verification": "unverified"}
+                if empty:
+                    return {"cleared": True, "text_verification": "verified"}
+                break
+        if state is None:
+            return {"cleared": True, "text_verification": "unverified"}
+        value, placeholder = state
+        if value == "" or (placeholder and value == placeholder):
+            return {"cleared": True, "text_verification": "verified"}
+        raise CommandError(
+            "text_mismatch",
+            "The field still holds text after clearing it.",
+            409,
+            details={"requested": "", "field_value": value[:256], "field": str(target)[:256],
+                     "method": "native", "reason": "not_cleared"},
+            retryable=False,
+        )
+
+    def _probe_empty(self, target):
+        """True when the field holds exactly one typed probe character (so it was empty), False when it holds more,
+        None when it cannot be read. The probe is deleted again either way."""
+        before = self._field_state(target)
+        self.axe("type", "--stdin", stdin=CLEAR_PROBE.encode("utf-8"))
+        try:
+            # Compose fields update their AX value late on a loaded simulator (#56): wait for a change.
+            deadline = time.monotonic() + TYPED_TEXT_READBACK_S
+            while True:
+                state = self._field_state(target)
+                if state is not None and (before is None or state[0] != before[0]):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+        finally:
+            self.key(["backspace"])
+        if state is None:
+            return None
+        return state[0] == CLEAR_PROBE
+
     def key(self, keys):
         names = [key.lower() for key in keys]
         mods = [MODIFIERS[key] for key in names if key in MODIFIERS]
@@ -1557,9 +1648,14 @@ class AxeSimulator:
             self.key(["command", "v"])
             return {"method": "clipboard"}
         if command == "text.clear":
+            target = params.get("_target_resource_id")
+            if target is not None:
+                self._await_keyboard()
             self.key(["command", "a"])
             self.key(["backspace"])
-            return {"cleared": True}
+            if target is None:
+                return {"cleared": True}
+            return self._finish_clear(target)
         if command == "keyboard.press":
             self.key(params["keys"])
         elif command == "pointer.double_tap":
