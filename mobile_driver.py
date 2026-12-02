@@ -53,6 +53,10 @@ _A11Y_DAEMON_PACKAGE = "dev.uitest.a11ydaemon"
 _A11Y_DAEMON_RUNNER = "dev.uitest.a11ydaemon/.DaemonInstrumentation"
 _EMULATOR_HW = frozenset({"ranchu", "goldfish", "cutf_cvm", "vbox86"})
 _MAX_TEXT_BYTES = 16384
+# A field tapped a moment ago starts input only when the app restarts it; until then the IME answers NO_FOCUS.
+IME_FOCUS_WAIT_S = 2.0
+# How long a targeted Android insert waits for the accessibility tree to show the committed text.
+ANDROID_TYPED_READBACK_S = 3.0
 _MAX_HIERARCHY_BYTES = 2 << 20
 _ANDROID_KEYS = {
     "alt": "ALT_LEFT", "back": "BACK", "backspace": "DEL", "ctrl": "CTRL_LEFT",
@@ -841,11 +845,12 @@ class AndroidIme:
         raise RuntimeError("Android test input method did not register with the emulator")
 
     def execute(self, operation, text=None):
-        for _ in range(4):
+        deadline = time.monotonic() + IME_FOCUS_WAIT_S
+        while True:
             code, data = self._broadcast(operation, text)
             if code == 42:
                 return base64.b64decode(data or "", validate=True).decode("utf-8")
-            if code != 43:
+            if code != 43 or time.monotonic() >= deadline:
                 break
             time.sleep(0.125)
         if code == 43:
@@ -1068,12 +1073,65 @@ class MobileDriver:
         self.simctl("pbcopy", stdin=_utf8(params["text"]))
         return {}
 
+    @property
+    def accepts_text_target(self):
+        return self.target == "android" and self.ime is not None
+
+    def _android_field_values(self):
+        """Text of the editable, unmasked nodes on screen keyed by resource id, or None when unreadable."""
+        try:
+            self.invalidate_a11y_cache()
+            tree = self._snapshot({"force_refresh": True})
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        values = {}
+        for node in tree.get("nodes", []):
+            props = node.get("properties") or {}
+            if node.get("resource_id") and props.get("editable") and not props.get("password"):
+                values[node["resource_id"]] = str(node.get("text") or "")
+        return values
+
+    def _verify_android_text(self, target, before, text, replace):
+        """Reads the targeted field back after the IME commit (#63). The commit answers success even when the text
+        reached no field, so the field decides. The text is never committed again, which could double it."""
+        deadline = time.monotonic() + ANDROID_TYPED_READBACK_S
+        after = None
+        while True:
+            after = self._android_field_values()
+            if after is not None and target in after:
+                value, prior = after[target], (before or {}).get(target)
+                if (replace and value == text) or (text in value and value != prior):
+                    return "verified"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if after is None or target not in after:
+            return "unverified"
+        value, prior = after[target], (before or {}).get(target)
+        reason = "unchanged" if prior is not None and value == prior else "different"
+        message = (
+            "The field did not change after the input method committed the text; it reached no field."
+            if reason == "unchanged" else
+            "The field does not hold the committed text. Pass verify_text: false for a field that reformats its input."
+        )
+        raise CommandError(
+            "text_mismatch", message, 409,
+            details={"requested": text[:256], "field_value": value[:256], "field": str(target)[:256],
+                     "method": "ime", "reason": reason},
+            retryable=False,
+        )
+
     def _text(self, params, *, force_replace=False):
         entry = params["text"]
         replace = True if force_replace else bool(params.get("replace"))
         if self.ime:
+            target = params.get("_target_resource_id") if self.target == "android" else None
+            verify = target is not None and params.get("verify_text", True) is not False
+            before = self._android_field_values() if verify else None
             self.ime.execute("text.replace" if replace else "text.insert", entry)
-            return {}
+            if not verify:
+                return {}
+            return {"text_verification": self._verify_android_text(target, before, entry, replace)}
         self._require_simulator_focus()
         self.simctl("pbcopy", stdin=_utf8(entry))
         if replace:

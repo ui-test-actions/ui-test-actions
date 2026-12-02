@@ -1,0 +1,125 @@
+"""Regression tests for v4.5.4: Android text committed to no field was reported as typed (#63).
+
+Kira's live run 46904712004 typed a URL into a field that had just appeared. The test input method answered
+success, the field stayed empty, and the step passed. Without a started editor,
+InputMethodService.getCurrentInputConnection() falls back to the window's bound connection, whose commitText()
+returns true and reaches no field.
+"""
+
+import re
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import mobile_driver
+from contract import CommandError
+from mobile_driver import AndroidIme, MobileDriver
+
+URL = "http://127.0.0.1:8767/openai/v1"
+
+
+def tree(value, *, field="model.endpoint", password=False):
+    return {"nodes": [
+        {"resource_id": "model.save", "text": "Save", "properties": {"enabled": False}},
+        {"resource_id": field, "text": value, "properties": {"editable": True, "password": password}},
+    ]}
+
+
+def android(*trees):
+    driver = object.__new__(MobileDriver)
+    driver.target = "android"
+    driver.ime = MagicMock()
+    driver.ime.execute.return_value = ""
+    driver.invalidate_a11y_cache = MagicMock()
+    reads = list(trees)
+
+    def snapshot(params=None):
+        item = reads.pop(0) if len(reads) > 1 else reads[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+    driver._snapshot = MagicMock(side_effect=snapshot)
+    return driver
+
+
+class AndroidReadBackTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(mobile_driver, "ANDROID_TYPED_READBACK_S", 0.3)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def insert(self, driver, **extra):
+        return driver._text(
+            {"text": URL, "replace": True, "_target_resource_id": "model.endpoint", **extra})
+
+    def test_the_driver_takes_the_target_field(self):
+        self.assertTrue(android(tree("")).accepts_text_target)
+        driver = android(tree(""))
+        driver.ime = None
+        self.assertFalse(driver.accepts_text_target)
+
+    def test_a_commit_that_reached_no_field_fails_as_unchanged(self):
+        driver = android(tree(""))
+        with self.assertRaises(CommandError) as failure:
+            self.insert(driver)
+        self.assertEqual(failure.exception.status, 409)
+        self.assertEqual(failure.exception.code, "text_mismatch")
+        self.assertEqual(failure.exception.details["reason"], "unchanged")
+        self.assertEqual(failure.exception.details["field_value"], "")
+        driver.ime.execute.assert_called_once_with("text.replace", URL)
+
+    def test_text_that_landed_verifies(self):
+        driver = android(tree(""), tree(""), tree(URL))
+        self.assertEqual(self.insert(driver), {"text_verification": "verified"})
+        driver.ime.execute.assert_called_once()
+
+    def test_a_replace_with_the_same_text_verifies(self):
+        self.assertEqual(self.insert(android(tree(URL))), {"text_verification": "verified"})
+
+    def test_text_that_landed_beside_old_text_fails_as_different(self):
+        driver = android(tree("http://old"), tree("http://old" + URL[:-3]))
+        with self.assertRaises(CommandError) as failure:
+            driver._text({"text": URL, "_target_resource_id": "model.endpoint"})
+        self.assertEqual(failure.exception.details["reason"], "different")
+
+    def test_an_unreadable_or_secret_field_stays_unverified(self):
+        busy = RuntimeError("daemon busy")
+        self.assertEqual(self.insert(android(busy)), {"text_verification": "unverified"})
+        self.assertEqual(self.insert(android(tree("", password=True))), {"text_verification": "unverified"})
+
+    def test_without_a_target_or_with_verify_off_nothing_is_read(self):
+        driver = android(tree(""))
+        self.assertEqual(driver._text({"text": URL, "replace": True}), {})
+        self.assertEqual(self.insert(driver, verify_text=False), {})
+        driver._snapshot.assert_not_called()
+
+
+class ImeFocusWaitTests(unittest.TestCase):
+    def test_no_focus_is_retried_until_the_field_starts_input(self):
+        ime = object.__new__(AndroidIme)
+        ime._broadcast = MagicMock(side_effect=[(43, None)] * 5 + [(42, "")])
+        with patch.object(mobile_driver.time, "sleep"):
+            self.assertEqual(ime.execute("text.insert", URL), "")
+        self.assertEqual(ime._broadcast.call_count, 6, "longer than the old four tries")
+
+    def test_no_focus_still_fails_after_the_wait(self):
+        ime = object.__new__(AndroidIme)
+        ime._broadcast = MagicMock(return_value=(43, None))
+        with patch.object(mobile_driver, "IME_FOCUS_WAIT_S", 0.05):
+            with self.assertRaises(CommandError) as failure:
+                ime.execute("text.insert", URL)
+        self.assertEqual(failure.exception.code, "element_not_actionable")
+
+
+class SessionImeSourceTests(unittest.TestCase):
+    def test_text_operations_need_a_started_editor(self):
+        source = (Path(__file__).resolve().parent.parent / "mobile_ime" / "SessionIme.java").read_text(encoding="utf-8")
+        self.assertIn("getCurrentInputStarted()", source)
+        self.assertIn("InputType.TYPE_NULL", source)
+        self.assertEqual(len(re.findall(r"= getCurrentInputConnection\(\)", source)), 0,
+                         "text operations use editorConnection(), never the fallback connection")
+        self.assertEqual(len(re.findall(r"= editorConnection\(\)", source)), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

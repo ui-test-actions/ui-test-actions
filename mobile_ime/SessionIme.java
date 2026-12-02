@@ -9,7 +9,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
+import android.text.InputType;
 import android.util.Base64;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import java.nio.charset.StandardCharsets;
 
@@ -54,6 +56,19 @@ public final class SessionIme extends InputMethodService {
         return false;
     }
 
+    /**
+     * The connection of a started text editor, or null. Without a started input, getCurrentInputConnection()
+     * falls back to the window's bound connection: commitText() on it returns true and the text reaches no field.
+     * A field tapped a moment ago starts input only once the app restarts it (#63).
+     */
+    private InputConnection editorConnection() {
+        EditorInfo editor = getCurrentInputEditorInfo();
+        if (!getCurrentInputStarted() || editor == null || editor.inputType == InputType.TYPE_NULL) {
+            return null;
+        }
+        return getCurrentInputConnection();
+    }
+
     private int dispatch(Intent intent, BroadcastReceiver reply) {
         String operation = intent.getStringExtra("operation");
         if ("ping".equals(operation)) {
@@ -74,7 +89,7 @@ public final class SessionIme extends InputMethodService {
             return OK;
         }
         if ("text.clear".equals(operation)) {
-            InputConnection connection = getCurrentInputConnection();
+            InputConnection connection = editorConnection();
             if (connection == null) {
                 return NO_FOCUS;
             }
@@ -97,7 +112,7 @@ public final class SessionIme extends InputMethodService {
             return OK;
         }
         if ("text.insert".equals(operation) || "text.replace".equals(operation)) {
-            InputConnection connection = getCurrentInputConnection();
+            InputConnection connection = editorConnection();
             if (connection == null) {
                 return NO_FOCUS;
             }
