@@ -967,15 +967,24 @@ class AxeSimulator:
             value, placeholder = state
             if value == "" or (placeholder and value == placeholder):
                 return {"cleared": True, "text_verification": "verified"}
-            self._delete_keys(min(len(value), CLEAR_MAX_KEYS))
+            sent = min(len(value), CLEAR_MAX_KEYS)
+            self._delete_keys(sent)
             state = self._field_state(target)
-            if state is not None and state[0] == value:
-                empty = self._probe_empty(target)
+            if state is None:
+                return {"cleared": True, "text_verification": "unverified"}
+            if state[0] == "" or (state[1] and state[0] == state[1]):
+                return {"cleared": True, "text_verification": "verified"}
+            # Enough deletes for every character were sent, yet the field still shows text: its placeholder
+            # reported as the value, or text the deletes could not remove. The probe tells them apart at once,
+            # with no further round of reads and deletes (a round costs seconds on a loaded simulator).
+            if sent == len(value) or state[0] == value:
+                empty = self._probe_empty(target, state)
                 if empty is None:
                     return {"cleared": True, "text_verification": "unverified"}
                 if empty:
                     return {"cleared": True, "text_verification": "verified"}
-                break
+                if state[0] == value:
+                    break  # deletes change nothing: the field keeps its text
         if state is None:
             return {"cleared": True, "text_verification": "unverified"}
         value, placeholder = state
@@ -990,10 +999,9 @@ class AxeSimulator:
             retryable=False,
         )
 
-    def _probe_empty(self, target):
+    def _probe_empty(self, target, before):
         """True when the field holds exactly one typed probe character (so it was empty), False when it holds more,
-        None when it cannot be read. The probe is deleted again either way."""
-        before = self._field_state(target)
+        None when it cannot be read. [before] is the field's state just read. The probe is deleted again either way."""
         self.axe("type", "--stdin", stdin=CLEAR_PROBE.encode("utf-8"))
         try:
             # Compose fields update their AX value late on a loaded simulator (#56): wait for a change.

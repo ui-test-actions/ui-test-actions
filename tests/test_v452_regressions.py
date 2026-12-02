@@ -5,10 +5,13 @@ answered `cleared: true`. In Kira's ui run 46813955260 "Plan the organize test" 
 and the rename typed next was appended to it.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import call, patch
 
 import ios_axe
+from agent import SLOW_COMMAND_WAIT_S, Client
 from contract import CommandError
 from test_v450_regressions import screen, simulator
 
@@ -74,6 +77,22 @@ class VerifiedClearTests(unittest.TestCase):
                          {"cleared": True, "text_verification": "verified"})
         self.assertEqual(driver.axe.call_args_list[-1], call("key", "42"), "the probe is deleted again")
 
+    def test_a_placeholder_shown_after_a_full_delete_is_probed_without_another_round(self):
+        # Kira's verify run 46874683837: the URL's deletes left the placeholder reported as the value. A second round
+        # of reads and deletes pushed the command past the client's 38 s wait, and its answer was lost.
+        url = "http://127.0.0.1:8766/v1"
+        driver = simulator(screen(url), screen("Enter test text"), screen("x"))
+        self.assertEqual(self.clear(driver, _target_resource_id="model.endpoint"),
+                         {"cleared": True, "text_verification": "verified"})
+        self.assertEqual(len(self.key_sequences(driver)), 1, "one round of deletes, then the probe")
+        self.assertEqual(driver.observe.call_count, 3, "read, read after the deletes, one probe read")
+
+    def test_text_left_after_a_full_delete_gets_another_round(self):
+        # Some deletes were lost: the probe shows real text, so the next round deletes it.
+        driver = simulator(screen("abcdef"), screen("abc"), screen("abcx"), screen(""))
+        self.assertEqual(self.clear(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
+        self.assertEqual(len(self.key_sequences(driver)), 2)
+
     def test_long_text_takes_bounded_rounds(self):
         patcher = patch.object(ios_axe, "CLEAR_MAX_KEYS", 3)
         patcher.start()
@@ -108,6 +127,19 @@ class VerifiedClearTests(unittest.TestCase):
         self.assertEqual(self.clear(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
         singles = [c.args[1] for c in driver.axe.call_args_list if c.args[0] == "key"]
         self.assertEqual(singles, ["42", "42", "42", "76", "76"], "Cmd+A's backspace, then 2 + 2 deletes")
+
+
+class ClearResponseWaitTests(unittest.TestCase):
+    def test_text_clear_waits_longer_than_the_default(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        token_file = Path(work.name, "token")
+        token_file.write_text("d" * 64, encoding="utf-8")
+        client = Client({"transport": "local", "url": "http://127.0.0.1:9"}, token_file, timeout=38)
+        self.addCleanup(client.close)
+        self.assertEqual(client.command_timeout("text.clear", {}), SLOW_COMMAND_WAIT_S["text.clear"])
+        self.assertGreaterEqual(SLOW_COMMAND_WAIT_S["text.clear"], 90)
+        self.assertEqual(client.command_timeout("text.insert", {"text": "x"}), 38)
 
 
 if __name__ == "__main__":

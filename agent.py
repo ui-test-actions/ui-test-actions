@@ -35,6 +35,9 @@ LIFECYCLE_COMMANDS = frozenset({"app.launch", "app.restart", "app.reset", "app.i
 LIFECYCLE_DEFAULT_WAIT_S = 15
 LIFECYCLE_OVERHEAD_S = 60
 DECLARED_WAIT_MARGIN_S = 10
+# Commands whose own work can outlast the default response wait (#59: an iOS text.clear reads the field back, deletes
+# and probes it, about 40 s on a loaded simulator). Seconds to wait for their response.
+SLOW_COMMAND_WAIT_S = {"text.clear": 120}
 
 RECOVERABLE_READS = frozenset({
     "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",
@@ -498,7 +501,8 @@ class Client:
         wait_s = declared / 1000.0 if type(declared) is int and declared > 0 else 0.0
         if name in LIFECYCLE_COMMANDS:
             return max(self.timeout, max(wait_s, LIFECYCLE_DEFAULT_WAIT_S) + LIFECYCLE_OVERHEAD_S)
-        return max(self.timeout, wait_s + DECLARED_WAIT_MARGIN_S) if wait_s else self.timeout
+        floor = max(self.timeout, SLOW_COMMAND_WAIT_S.get(name, 0))
+        return max(floor, wait_s + DECLARED_WAIT_MARGIN_S) if wait_s else floor
 
     def batch(self, steps, request_id=None, *, policy=None, timeout_ms=None, timeout=None):
         body = {"request_id": request_id or uuid.uuid4().hex, "steps": steps}
