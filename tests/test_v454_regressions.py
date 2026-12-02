@@ -144,6 +144,57 @@ class TypingResponseWaitTests(unittest.TestCase):
         self.assertEqual(client.command_timeout("pointer.click", {"x": 1, "y": 1}), 38)
 
 
+class SlowFirstReadTests(unittest.TestCase):
+    """#66, Kira live run 46920912371: the typed URL was in the field, but the step's 5 s expect failed with
+    driver_timeout because its only read (a loaded simulator's describe-ui) outlasted the wait."""
+
+    NODE = {"id": "f1", "parent_id": None, "role": "textbox", "resource_id": "model.endpoint",
+            "text": URL, "value": URL, "visible": True, "enabled": True,
+            "bounds": {"x": 10, "y": 10, "width": 300, "height": 44}}
+
+    def run_wait(self, outcomes):
+        from automation import Automation
+        clock = [1000.0]
+        calls = []
+
+        class Driver:
+            def capabilities(self):
+                return {"tree.snapshot", "element.wait"}
+
+            def execute(self, command, params):
+                outcome = outcomes[min(len(calls), len(outcomes) - 1)]
+                calls.append(command)
+                clock[0] += 6.0  # every read outlasts the 5 s wait
+                if outcome == "slow":
+                    raise CommandError("driver_timeout", "AXe describe-ui timed out", 504, retryable=True,
+                                       retry_after_ms=500)
+                return {"nodes": [dict(SlowFirstReadTests.NODE)], "truncated": False}
+
+        driver = Driver()
+        session = MagicMock()
+        session.target, session.driver, session.size, session.startup = "ios", driver, (402, 874), {}
+        session.deadline = 10 ** 9
+        auto = Automation(session, driver)
+        with patch("automation.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("automation.time.sleep", return_value=None):
+            status, reply = auto.execute({"request_id": "late-read", "command": "element.wait", "params": {
+                "selector": {"resource_id": "model.endpoint", "text_contains": URL},
+                "state": "present", "timeout_ms": 5000}})
+        return status, reply, calls
+
+    def test_a_wait_whose_only_read_timed_out_reads_once_more(self):
+        status, reply, calls = self.run_wait(["slow", "ok"])
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply["result"]["matched"], 1)
+        self.assertEqual(len(calls), 2)
+
+    def test_the_late_read_is_made_once(self):
+        status, reply, calls = self.run_wait(["slow", "slow", "slow"])
+        self.assertEqual(status, 504)
+        self.assertEqual(reply["error"]["code"], "driver_timeout")
+        self.assertEqual(len(calls), 2, "one late read, never an endless loop")
+
+
 class SessionImeSourceTests(unittest.TestCase):
     def test_text_operations_need_a_started_editor(self):
         source = (Path(__file__).resolve().parent.parent / "mobile_ime" / "SessionIme.java").read_text(encoding="utf-8")
