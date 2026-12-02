@@ -167,7 +167,7 @@ class LostResponseTests(unittest.TestCase):
         timer.start()
         self.addCleanup(timer.cancel)
         with self.assertRaises(ClientError) as lost:
-            self.client(timeout=0.5).command("text.insert", {"text": "once"}, "lost-write")
+            self.client(timeout=0.5).command("text.insert", {"text": "once"}, "lost-write", timeout=0.5)
         self.assertEqual(lost.exception.code, "action_outcome_unknown")
         self.assertEqual(lost.exception.payload["request_id"], "lost-write")
         self.assertTrue(self.driver.insert_started.wait(5))

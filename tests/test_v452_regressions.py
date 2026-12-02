@@ -172,7 +172,8 @@ class ClearResponseWaitTests(unittest.TestCase):
         self.addCleanup(client.close)
         self.assertEqual(client.command_timeout("text.clear", {}), SLOW_COMMAND_WAIT_S["text.clear"])
         self.assertGreaterEqual(SLOW_COMMAND_WAIT_S["text.clear"], 90)
-        self.assertEqual(client.command_timeout("text.insert", {"text": "x"}), 38)
+        # Since v4.5.4 typing waits as long as clearing (#65); other commands keep the default.
+        self.assertEqual(client.command_timeout("pointer.click", {"x": 1, "y": 1}), 38)
 
 
 if __name__ == "__main__":

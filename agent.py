@@ -35,9 +35,12 @@ LIFECYCLE_COMMANDS = frozenset({"app.launch", "app.restart", "app.reset", "app.i
 LIFECYCLE_DEFAULT_WAIT_S = 15
 LIFECYCLE_OVERHEAD_S = 60
 DECLARED_WAIT_MARGIN_S = 10
-# Commands whose own work can outlast the default response wait (#59: an iOS text.clear reads the field back, deletes
-# and probes it, about 40 s on a loaded simulator). Seconds to wait for their response.
-SLOW_COMMAND_WAIT_S = {"text.clear": 120}
+# Commands whose own work can outlast the default response wait. Seconds to wait for their response.
+# #59: an iOS text.clear reads the field back, deletes and probes it, about 40 s on a loaded simulator.
+# #65: an iOS text.insert waits for the keyboard, reads the field before and after typing (each read up to 5 s, a
+# one-shot retry up to 10 s) and re-checks a mismatch fresh; Kira's live run 46904814540 lost a correct insert's answer
+# after 38 s. An Android insert waits up to 2 s for input to start and reads the field back for up to 3 s.
+SLOW_COMMAND_WAIT_S = {"text.clear": 120, "text.insert": 120, "text.replace": 120}
 
 RECOVERABLE_READS = frozenset({
     "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",

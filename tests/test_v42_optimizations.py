@@ -1444,7 +1444,9 @@ class TestIssue28IosHybridLatencyAndDeadlines(unittest.TestCase):
 
         with patch("ios_axe.select.select", return_value=([], [], [])):
             res = sim._axe_serve("describe-ui", timeout=0.05)
-        self.assertIsNone(res)
+        # Since v4.5.4 (#67) a command sent without a reply is marked as such, not as never sent.
+        import ios_axe
+        self.assertIs(res, ios_axe._SENT_NO_REPLY)
         self.assertIsNone(sim._serve_proc)
 
     def test_axe_serve_partial_line_without_newline_respects_deadline(self):

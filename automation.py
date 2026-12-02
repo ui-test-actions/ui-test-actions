@@ -1365,6 +1365,9 @@ class Automation:
             last_obs = None
             last_transient_error = None
             attempt = 0
+            # #66: a single slow read can use up a short wait. When the deadline passes before any read succeeded,
+            # one more read is made, so the condition is judged on the screen and not on the read's timeout.
+            late_read_used = False
             while True:
                 self.check_live()
                 try:
@@ -1372,6 +1375,13 @@ class Automation:
                     last_transient_error = None
                 except CommandError as err:
                     attempt += 1
+                    late_read = (err.retryable and last_obs is None and not late_read_used
+                                 and time.monotonic() >= deadline)
+                    if late_read:
+                        late_read_used = True
+                        last_transient_error = err
+                        time.sleep(interval)
+                        continue
                     if err.retryable and time.monotonic() < deadline:
                         last_transient_error = err
                         remaining = deadline - time.monotonic()
