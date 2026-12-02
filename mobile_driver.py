@@ -1131,7 +1131,12 @@ class MobileDriver:
             self.ime.execute("text.replace" if replace else "text.insert", entry)
             if not verify:
                 return {}
-            return {"text_verification": self._verify_android_text(target, before, entry, replace)}
+            try:
+                return {"text_verification": self._verify_android_text(target, before, entry, replace)}
+            finally:
+                # The read-back filled the accessibility cache, perhaps while the app was still recomposing (a send
+                # button replacing a voice button). The next command starts from a fresh tree, as it did before.
+                self.invalidate_a11y_cache()
         self._require_simulator_focus()
         self.simctl("pbcopy", stdin=_utf8(entry))
         if replace:

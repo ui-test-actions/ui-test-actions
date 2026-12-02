@@ -73,6 +73,21 @@ class AndroidReadBackTests(unittest.TestCase):
         self.assertEqual(self.insert(driver), {"text_verification": "verified"})
         driver.ime.execute.assert_called_once()
 
+    def test_the_next_command_reads_a_fresh_tree(self):
+        # Kira live run 46907512110: after the read-back, the send button that replaced the voice button was not
+        # found ("0 actionable elements") although the screen showed it. The cache is cleared after the last read.
+        for trees, fails in (((tree(""), tree(URL)), False), ((tree(""),), True)):
+            driver = android(*trees)
+            order = MagicMock()
+            order.attach_mock(driver._snapshot, "read")
+            order.attach_mock(driver.invalidate_a11y_cache, "invalidate")
+            if fails:
+                with self.assertRaises(CommandError):
+                    self.insert(driver)
+            else:
+                self.insert(driver)
+            self.assertEqual([c[0] for c in order.mock_calls][-1], "invalidate")
+
     def test_a_replace_with_the_same_text_verifies(self):
         self.assertEqual(self.insert(android(tree(URL))), {"text_verification": "verified"})
 
