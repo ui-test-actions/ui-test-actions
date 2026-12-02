@@ -81,7 +81,8 @@ class LifecycleTimeoutTests(unittest.TestCase):
 
     def test_other_commands_keep_the_default_unless_they_declare_a_longer_wait(self):
         client = self.client(timeout=38)
-        self.assertEqual(client.command_timeout("text.insert", {"text": "x"}), 38)
+        # Typing waits longer since v4.5.4 (#65, test_v454_regressions); a click keeps the default.
+        self.assertEqual(client.command_timeout("pointer.click", {"x": 1, "y": 1}), 38)
         self.assertEqual(client.command_timeout("element.wait", {"timeout_ms": 10000}), 38)
         self.assertEqual(client.command_timeout("element.wait", {"timeout_ms": 30000}), 40)
         self.assertEqual(client.command_timeout("ui.settle", None), 38)
@@ -94,7 +95,7 @@ class LifecycleTimeoutTests(unittest.TestCase):
 
     def test_a_lost_mutation_reports_what_the_server_recorded_without_resending(self):
         with self.assertRaises(ClientError) as lost:
-            self.client(timeout=0.5).command("text.insert", {"text": "once"}, "lost-insert")
+            self.client(timeout=0.5).command("text.insert", {"text": "once"}, "lost-insert", timeout=0.5)
         self.assertEqual(lost.exception.code, "action_outcome_unknown")
 
         ledger = settled_ledger(self.client(), "lost-insert", budget_s=10)

@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import mobile_driver
 from contract import CommandError
 from mobile_driver import AndroidIme, MobileDriver
+from agent import SLOW_COMMAND_WAIT_S, Client
 
 URL = "http://127.0.0.1:8767/openai/v1"
 
@@ -124,6 +125,23 @@ class ImeFocusWaitTests(unittest.TestCase):
             with self.assertRaises(CommandError) as failure:
                 ime.execute("text.insert", URL)
         self.assertEqual(failure.exception.code, "element_not_actionable")
+
+
+class TypingResponseWaitTests(unittest.TestCase):
+    """Kira live run 46904814540: a correct iOS insert into a picker search lost its answer after the client's 38 s
+    wait, on a simulator where each click took 5-11 s; the field held the text."""
+
+    def test_typing_waits_as_long_as_clearing(self):
+        import tempfile
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        token_file = Path(work.name, "token")
+        token_file.write_text("d" * 64, encoding="utf-8")
+        client = Client({"transport": "local", "url": "http://127.0.0.1:9"}, token_file, timeout=38)
+        self.addCleanup(client.close)
+        for name in ("text.insert", "text.replace"):
+            self.assertEqual(client.command_timeout(name, {"text": "gpt-4o-mini"}), SLOW_COMMAND_WAIT_S["text.clear"])
+        self.assertEqual(client.command_timeout("pointer.click", {"x": 1, "y": 1}), 38)
 
 
 class SessionImeSourceTests(unittest.TestCase):
