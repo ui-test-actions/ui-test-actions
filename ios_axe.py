@@ -46,6 +46,8 @@ _SIMULATOR_ORIENTATION_MENUS = {
 
 
 # How long a native text.insert waits for the typed field to show the text before judging it (#56).
+# axe serve took a command but gave no reply in time: the command may have run (#67).
+_SENT_NO_REPLY = object()
 TYPED_TEXT_READBACK_S = 5.0
 # After the tap that focuses a field, keys sent before the keyboard is up can be lost; wait up to this long for it.
 FOCUS_KEYBOARD_WAIT_S = 2.0
@@ -454,7 +456,7 @@ class AxeSimulator:
                 self._reset_serve()
                 if self._serve_consecutive_timeouts >= 2:
                     self._serve_failed = True
-                return None
+                return _SENT_NO_REPLY
             self._serve_consecutive_timeouts = 0
             # AXe serve returns `axe.output.command-result` JSON envelopes:
             # {"schema": "...", "didError": false, "data": {"result": ...}}
@@ -503,6 +505,12 @@ class AxeSimulator:
             # Give axe serve enough room for heavy UIKit menus/keyboards while reserving time for a one-shot fallback.
             serve_timeout = min(max(1.0, total * 0.55), 10.0)
             served = self._axe_serve(*args, timeout=serve_timeout)
+            if served is _SENT_NO_REPLY:
+                if args[0] != "describe-ui":
+                    # #67: the input was handed to axe serve and may have run. Sending it again one-shot could tap
+                    # or type twice, so the command times out instead and the caller decides from the screen.
+                    raise subprocess.TimeoutExpired([self.binary, *args], serve_timeout)
+                served = None
             if served is not None:
                 self._last_engine = "axe_serve"
                 return served
@@ -1305,9 +1313,13 @@ class AxeSimulator:
         )
         if getattr(self, "_use_serve", False):
             first = self._axe_serve(*tap_cmd)
+            if first is _SENT_NO_REPLY:
+                raise subprocess.TimeoutExpired([self.binary, *tap_cmd], 6.0)  # #67: never tap again blindly
             if first is not None:
                 time.sleep(gap_s)
                 second = self._axe_serve(*tap_cmd)
+                if second is _SENT_NO_REPLY:
+                    raise subprocess.TimeoutExpired([self.binary, *tap_cmd], 6.0)
                 if second is not None:
                     self._last_engine = "axe_serve"
                     return {"taps": 2, "x": int(x), "y": int(y),

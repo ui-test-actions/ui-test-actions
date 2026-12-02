@@ -195,6 +195,52 @@ class SlowFirstReadTests(unittest.TestCase):
         self.assertEqual(len(calls), 2, "one late read, never an endless loop")
 
 
+class NoResendAfterServeTimeoutTests(unittest.TestCase):
+    """#67, Kira live run 46933835913: a tap's axe serve reply timed out on a loaded simulator, and the driver then
+    sent the same tap one-shot. The first tap had landed (the next screen was showing)."""
+
+    def sim(self, served):
+        import os
+        import subprocess as sp
+        import tempfile
+        import ios_axe
+        from ios_axe import AxeSimulator
+        tmp = tempfile.NamedTemporaryFile(delete=False)
+        tmp.close()
+        self.addCleanup(lambda: os.path.exists(tmp.name) and os.unlink(tmp.name))
+        sim = AxeSimulator(tmp.name, MagicMock(device="SIM-UDID", app_ids=set()), xctest=None)
+        sim._use_serve = True
+        sim._axe_serve = MagicMock(return_value=served)
+        sim._axe_oneshot = MagicMock(return_value=b"{}")
+        return sim, sp, ios_axe
+
+    def test_a_tap_without_a_reply_is_not_sent_again(self):
+        import ios_axe
+        sim, sp, _ = self.sim(ios_axe._SENT_NO_REPLY)
+        with self.assertRaises(sp.TimeoutExpired):
+            sim.axe("tap", "-x", "10", "-y", "20")
+        sim._axe_oneshot.assert_not_called()
+
+    def test_a_read_without_a_reply_still_falls_back(self):
+        import ios_axe
+        sim, _, _ = self.sim(ios_axe._SENT_NO_REPLY)
+        self.assertEqual(sim.axe("describe-ui"), b"{}")
+        sim._axe_oneshot.assert_called_once()
+
+    def test_a_double_tap_without_a_reply_is_not_repeated(self):
+        import ios_axe
+        sim, sp, _ = self.sim(ios_axe._SENT_NO_REPLY)
+        with self.assertRaises(sp.TimeoutExpired):
+            sim._double_tap(10, 20)
+        self.assertEqual(sim._axe_serve.call_count, 1)
+        sim._axe_oneshot.assert_not_called()
+
+    def test_a_serve_that_never_took_the_command_falls_back(self):
+        sim, _, _ = self.sim(None)
+        sim.axe("tap", "-x", "10", "-y", "20")
+        sim._axe_oneshot.assert_called_once()
+
+
 class SessionImeSourceTests(unittest.TestCase):
     def test_text_operations_need_a_started_editor(self):
         source = (Path(__file__).resolve().parent.parent / "mobile_ime" / "SessionIme.java").read_text(encoding="utf-8")
