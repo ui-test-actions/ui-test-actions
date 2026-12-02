@@ -78,10 +78,11 @@ class TargetedReadbackTests(unittest.TestCase):
 
     def test_an_unreadable_tree_before_typing_still_checks_the_target_after(self):
         # The real simulator's AXe read timed out before typing, and v4.5.1's first cut then skipped the check.
+        # Since v4.5.3 an unreadable read before typing is retried once, one-shot; here both reads fail.
         busy = CommandError("driver_timeout", "busy", 504)
-        driver = simulator(busy, screen(URL))
+        driver = simulator(busy, busy, screen(URL))
         self.assertEqual(self.insert(driver, _target_resource_id="model.endpoint")["text_verification"], "verified")
-        driver = simulator(busy, *([screen("http:////127.0.0.1:8766//v1")] * 20))
+        driver = simulator(busy, busy, *([screen("http:////127.0.0.1:8766//v1")] * 20))
         with self.assertRaises(CommandError) as failure:
             self.insert(driver, _target_resource_id="model.endpoint")
         self.assertEqual(failure.exception.details["reason"], "different")
