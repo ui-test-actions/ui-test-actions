@@ -13,19 +13,26 @@ import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Outbound WSS client that bridges multiplexed streams from a remote GitHub Actions runner
  * (`remote_device.py` RemoteAdbRelayBroker) strictly to `127.0.0.1:<liveAdbdPort>`.
  *
- * Security invariants:
- * - Only accepts `wss://` URLs (TLS required).
+ * Security & correctness invariants:
+ * - Only accepts `wss://` URLs (TLS required; loopback `ws://127.0.0.1` permitted only when
+ *   explicitly enabled by automated loopback tests).
  * - Only dials loopback `127.0.0.1` — never exposes LAN or arbitrary ports.
+ * - Strict per-stream FIFO write ordering via dedicated queue per stream (prevents ADB framing corruption).
+ * - Automatic exponential-backoff reconnect on transient network changes (Wi-Fi <-> 5G),
+ *   halting immediately on user kill-switch, runner `FRAME_REVOKE`, or `FRAME_AUTH_DENY`.
  * - Inner ADB TLSv1.3 / RSA mutual auth remains intact end-to-end.
- * - Supports instant user-initiated `FRAME_REVOKE` kill switch.
  */
 class WebSocketAdbBridge(
     private val wssUrl: String,
@@ -33,29 +40,50 @@ class WebSocketAdbBridge(
     private val approvalCode: String?,
     private val adbdPortProvider: () -> Int,
     private val onStatus: (String) -> Unit,
+    private val allowInsecureLoopbackWs: Boolean = false,
+    private val deviceIdOverride: String? = null,
 ) {
+    private class StreamSession(
+        val socket: Socket,
+        val writeQueue: LinkedBlockingQueue<ByteArray> = LinkedBlockingQueue(),
+        val closed: AtomicBoolean = AtomicBoolean(false),
+    )
+
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    private val ioPool = Executors.newCachedThreadPool()
-    private val streams = ConcurrentHashMap<Int, Socket>()
+    private val ioPool: ExecutorService = Executors.newCachedThreadPool()
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val streams = ConcurrentHashMap<Int, StreamSession>()
     private val stopped = AtomicBoolean(false)
+    private val reconnectAttempts = AtomicInteger(0)
     @Volatile private var ws: WebSocket? = null
 
     fun connect() {
-        require(wssUrl.startsWith("wss://")) { "Only TLS wss:// relay URLs are permitted." }
-        onStatus("Connecting to remote runner...")
+        val validScheme = wssUrl.startsWith("wss://") ||
+            (allowInsecureLoopbackWs && (wssUrl.startsWith("ws://127.0.0.1:") || wssUrl.startsWith("ws://localhost:")))
+        require(validScheme) { "Only TLS wss:// relay URLs are permitted." }
+        openWebSocket()
+    }
+
+    private fun openWebSocket() {
+        if (stopped.get()) return
+        val attempt = reconnectAttempts.get()
+        onStatus(if (attempt == 0) "Connecting to remote runner..." else "Reconnecting (attempt $attempt)...")
         val request = Request.Builder().url(wssUrl).build()
         ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                val model = runCatching { Build.MODEL }.getOrNull().orEmpty().ifBlank { "Android" }
+                val mfg = runCatching { Build.MANUFACTURER }.getOrNull().orEmpty().ifBlank { "Android" }
+                val release = runCatching { Build.VERSION.RELEASE }.getOrNull().orEmpty()
                 val auth = JSONObject().apply {
                     put("token", token)
-                    put("device_id", "${Build.MANUFACTURER}-${Build.MODEL}")
-                    put("model", Build.MODEL)
-                    put("android_version", Build.VERSION.RELEASE)
+                    put("device_id", deviceIdOverride ?: "$mfg-$model")
+                    put("model", model)
+                    put("android_version", release)
                     put("adbd_port", adbdPortProvider())
                     put("app_version", "5.0.0")
                     if (!approvalCode.isNullOrBlank()) put("approval_code", approvalCode)
@@ -66,24 +94,30 @@ class WebSocketAdbBridge(
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val frame = runCatching { RelayProtocol.decode(bytes.toByteArray()) }.getOrNull() ?: return
                 when (frame.type) {
-                    RelayProtocol.FRAME_AUTH_OK -> onStatus("Connected (ADB port ${adbdPortProvider()})")
+                    RelayProtocol.FRAME_AUTH_OK -> {
+                        reconnectAttempts.set(0)
+                        onStatus("Connected (ADB port ${adbdPortProvider()})")
+                    }
                     RelayProtocol.FRAME_AUTH_DENY -> {
+                        stopped.set(true)
                         onStatus("Authentication denied")
-                        closeAll("auth_denied")
+                        closeAllStreams()
+                        webSocket.close(1008, "auth_denied")
+                        ws = null
                     }
                     RelayProtocol.FRAME_PING -> sendFrame(webSocket, RelayProtocol.FRAME_PONG, 0, frame.payload)
                     RelayProtocol.FRAME_REVOKE -> {
+                        stopped.set(true)
                         onStatus("Session revoked by runner")
-                        closeAll("revoked_by_runner")
+                        closeAllStreams()
+                        webSocket.close(1000, "revoked")
+                        ws = null
                     }
                     RelayProtocol.FRAME_OPEN -> openLocalAdbStream(webSocket, frame.streamId)
                     RelayProtocol.FRAME_DATA -> {
-                        val sock = streams[frame.streamId] ?: return
-                        ioPool.execute {
-                            runCatching {
-                                sock.getOutputStream().write(frame.payload)
-                                sock.getOutputStream().flush()
-                            }.onFailure { closeStream(webSocket, frame.streamId) }
+                        val session = streams[frame.streamId] ?: return
+                        if (!session.closed.get()) {
+                            session.writeQueue.offer(frame.payload)
                         }
                     }
                     RelayProtocol.FRAME_CLOSE -> closeStream(webSocket, frame.streamId, notify = false)
@@ -91,15 +125,34 @@ class WebSocketAdbBridge(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!stopped.get()) onStatus("Disconnected: ${t.message ?: "network error"}")
-                closeAll("network_failure")
+                if (ws === webSocket) ws = null
+                closeAllStreams()
+                if (!stopped.get()) {
+                    onStatus("Disconnected: ${t.message ?: "network error"} — retrying")
+                    scheduleReconnect()
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (!stopped.get()) onStatus("Closed ($code)")
-                closeAll("ws_closed")
+                if (ws === webSocket) ws = null
+                closeAllStreams()
+                if (!stopped.get() && code != 1000) {
+                    onStatus("Closed ($code) — reconnecting")
+                    scheduleReconnect()
+                } else if (!stopped.get()) {
+                    onStatus("Closed ($code)")
+                }
             }
         })
+    }
+
+    private fun scheduleReconnect() {
+        if (stopped.get()) return
+        val attempt = reconnectAttempts.incrementAndGet()
+        val delaySec = minOf(15L, 1L shl minOf(attempt - 1, 4))
+        runCatching {
+            scheduler.schedule({ openWebSocket() }, delaySec, TimeUnit.SECONDS)
+        }
     }
 
     fun revokeAndDisconnect(reason: String = "user_kill_switch") {
@@ -109,7 +162,12 @@ class WebSocketAdbBridge(
             sendFrame(socket, RelayProtocol.FRAME_REVOKE, 0, payload)
             socket.close(1000, reason)
         }
-        closeAll(reason)
+        ws = null
+        closeAllStreams()
+        runCatching { scheduler.shutdownNow() }
+        runCatching { ioPool.shutdownNow() }
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
         onStatus("Disconnected ($reason)")
     }
 
@@ -124,12 +182,29 @@ class WebSocketAdbBridge(
                 val sock = Socket()
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress("127.0.0.1", port), 4000)
-                streams[streamId] = sock
+                val session = StreamSession(sock)
+                streams[streamId] = session
                 sendFrame(webSocket, RelayProtocol.FRAME_OPEN_OK, streamId)
+                // Dedicated FIFO writer preserves exact TCP byte ordering for ADB TLS/CNXN packets.
+                ioPool.execute { pumpWsToSocket(webSocket, streamId, session) }
                 pumpSocketToWs(webSocket, streamId, sock.getInputStream())
             } catch (e: Exception) {
                 sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, (e.message ?: "connect_failed").toByteArray())
             }
+        }
+    }
+
+    private fun pumpWsToSocket(webSocket: WebSocket, streamId: Int, session: StreamSession) {
+        try {
+            val out = session.socket.getOutputStream()
+            while (!stopped.get() && !session.closed.get()) {
+                val chunk = session.writeQueue.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                if (chunk.isEmpty()) break
+                out.write(chunk)
+                out.flush()
+            }
+        } catch (_: Exception) {
+            closeStream(webSocket, streamId, notify = true)
         }
     }
 
@@ -148,7 +223,12 @@ class WebSocketAdbBridge(
     }
 
     private fun closeStream(webSocket: WebSocket, streamId: Int, notify: Boolean = true) {
-        streams.remove(streamId)?.let { runCatching { it.close() } }
+        streams.remove(streamId)?.let { session ->
+            if (session.closed.compareAndSet(false, true)) {
+                session.writeQueue.offer(ByteArray(0))
+                runCatching { session.socket.close() }
+            }
+        }
         if (notify && !stopped.get()) {
             sendFrame(webSocket, RelayProtocol.FRAME_CLOSE, streamId)
         }
@@ -159,9 +239,12 @@ class WebSocketAdbBridge(
         webSocket.send(encoded.toByteString(0, encoded.size))
     }
 
-    private fun closeAll(@Suppress("UNUSED_PARAMETER") reason: String) {
-        for ((_, sock) in streams) runCatching { sock.close() }
+    private fun closeAllStreams() {
+        for ((_, session) in streams) {
+            session.closed.set(true)
+            session.writeQueue.offer(ByteArray(0))
+            runCatching { session.socket.close() }
+        }
         streams.clear()
-        ws = null
     }
 }

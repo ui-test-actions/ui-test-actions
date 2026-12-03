@@ -1,0 +1,131 @@
+name: Build & Publish Android Phone Relay APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release_tag:
+        description: Optional GitHub Release tag to attach signed APK + SHA-256 asset (e.g. v5.0.0); leave blank for workflow artifact only
+        type: string
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'android_phone_relay/**'
+      - 'remote_device.py'
+      - 'scripts/verify_phone_relay_interop.py'
+      - '.github/workflows/build-phone-relay-apk.yml'
+  pull_request:
+    paths:
+      - 'android_phone_relay/**'
+      - 'scripts/verify_phone_relay_interop.py'
+      - '.github/workflows/build-phone-relay-apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+
+      - name: Run Kotlin unit tests
+        working-directory: android_phone_relay
+        run: gradle --no-daemon :app:testDebugUnitTest
+
+      - name: Verify live Kotlin WebSocketAdbBridge <-> Python RemoteAdbRelayBroker protocol interop
+        run: python3 scripts/verify_phone_relay_interop.py
+
+      - name: Prepare signing keystore (release secret or ephemeral CI release keystore)
+        id: keystore
+        env:
+          UITA_RELAY_KEYSTORE_B64: ${{ secrets.UITA_RELAY_KEYSTORE_B64 }}
+          UITA_RELAY_KEYSTORE_PASSWORD: ${{ secrets.UITA_RELAY_KEYSTORE_PASSWORD }}
+          UITA_RELAY_KEY_ALIAS: ${{ secrets.UITA_RELAY_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KS_DIR="$RUNNER_TEMP/relay-keystore"
+          mkdir -p "$KS_DIR"
+          chmod 700 "$KS_DIR"
+          KS_PATH="$KS_DIR/uita-relay.jks"
+          if [[ -n "${UITA_RELAY_KEYSTORE_B64:-}" ]]; then
+            printf '%s' "$UITA_RELAY_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            echo "mode=release-secret" >> "$GITHUB_OUTPUT"
+            echo "UITA_RELAY_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "UITA_RELAY_KEY_ALIAS=${UITA_RELAY_KEY_ALIAS:-uita-relay}" >> "$GITHUB_ENV"
+          else
+            # Generate an ephemeral self-signed APK signing key for installable CI builds
+            PW="uita-ci-ephemeral-signing-pass"
+            keytool -genkeypair -noprompt \
+              -keystore "$KS_PATH" \
+              -storepass "$PW" \
+              -keypass "$PW" \
+              -alias uita-relay \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=ui-test-actions Phone Relay, O=ui-test-actions, C=US"
+            chmod 600 "$KS_PATH"
+            echo "mode=ci-ephemeral-release" >> "$GITHUB_OUTPUT"
+            echo "UITA_RELAY_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "UITA_RELAY_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+            echo "UITA_RELAY_KEY_ALIAS=uita-relay" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and sign release APK
+        working-directory: android_phone_relay
+        env:
+          UITA_RELAY_KEYSTORE_PASSWORD: ${{ secrets.UITA_RELAY_KEYSTORE_PASSWORD || env.UITA_RELAY_KEYSTORE_PASSWORD }}
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Verify APK signature and generate SHA-256 checksum
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/relay-dist"
+          mkdir -p "$OUT"
+          APK_SRC="android_phone_relay/app/build/outputs/apk/release/app-release.apk"
+          APK_DST="$OUT/uita-phone-relay-v5.0.0.apk"
+          cp "$APK_SRC" "$APK_DST"
+          APKSIGNER=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_DST"
+          (cd "$OUT" && sha256sum uita-phone-relay-v5.0.0.apk > uita-phone-relay-v5.0.0.apk.sha256)
+          cat "$OUT/uita-phone-relay-v5.0.0.apk.sha256"
+          ls -lh "$OUT"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: uita-phone-relay-apk
+          path: ${{ runner.temp }}/relay-dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish signed APK to GitHub Release assets
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.publish_release_tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/relay-dist/uita-phone-relay-v5.0.0.apk" \
+            "$RUNNER_TEMP/relay-dist/uita-phone-relay-v5.0.0.apk.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+          echo "Published direct download link:"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/uita-phone-relay-v5.0.0.apk"

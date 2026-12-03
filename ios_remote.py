@@ -44,7 +44,7 @@ from remote_device import (
 
 
 IOS_LOCKDOWN_PORT = 62078
-DEFAULT_XCTEST_PORT = 8100
+DEFAULT_XCTEST_PORT = 8199
 
 _UDID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$|^[0-9A-Fa-f]{40}$|^[0-9A-Za-z_-]{8,64}$")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}$")
