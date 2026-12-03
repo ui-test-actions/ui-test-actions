@@ -7,6 +7,7 @@ and the next typing was appended to it.
 """
 
 import unittest
+import unittest.mock
 from unittest.mock import call, patch
 
 import ios_axe
@@ -61,6 +62,42 @@ class UnreadableClearTests(unittest.TestCase):
         driver = simulator(screen("abc"), busy, screen(""))
         self.assertEqual(self.clear(driver), {"cleared": True, "text_verification": "verified"})
         self.assertEqual(driver.observe.call_args_list[2].kwargs.get("force_oneshot"), True)
+
+
+class UnreadableTypingTests(unittest.TestCase):
+    """The live iOS typed-text check on this branch: typing into an unfocused field answered `unverified` while the
+    field still showed its placeholder, because every `axe serve` read after typing failed and the one-shot read
+    that did see the field was used only to confirm success."""
+
+    def setUp(self):
+        for name, value in (("FOCUS_KEYBOARD_WAIT_S", 0), ("TYPED_TEXT_READBACK_S", 0.3)):
+            patcher = patch.object(ios_axe, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def serve_fails_after_typing(placeholder):
+        """The first read (before typing) works; later serve reads time out; one-shot reads show [placeholder]."""
+        reads = {"n": 0}
+
+        def observe(*, force_oneshot=False, timeout=10.0):
+            reads["n"] += 1
+            if force_oneshot:
+                return screen(placeholder)
+            if reads["n"] == 1:
+                return screen(placeholder)
+            raise CommandError("driver_timeout", "busy", 504)
+        return observe
+
+    def test_a_fresh_read_without_the_text_is_a_mismatch_even_when_serve_reads_failed(self):
+        driver = simulator()
+        driver.observe = unittest.mock.Mock(side_effect=self.serve_fails_after_typing("Enter test text"))
+        with self.assertRaises(CommandError) as failure:
+            driver.execute("text.insert", {"text": "http://127.0.0.1:8766/v1", "method": "native",
+                                           "_target_resource_id": "model.endpoint"})
+        self.assertEqual(failure.exception.code, "text_mismatch")
+        self.assertEqual(failure.exception.details["reason"], "unchanged")
+        self.assertEqual(failure.exception.details["field_value"], "Enter test text")
 
 
 if __name__ == "__main__":
