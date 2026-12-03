@@ -698,6 +698,39 @@ class TestV51IosImprovements(unittest.TestCase):
             product_version = "27.0.1"
             peer_info = {"Services": {ios_native_driver.RSD_SVC_SCREEN_CAPTURE: {}}}
 
+        class _FakeRsdWithAx:
+            product_version = "27.0.1"
+            peer_info = {
+                "Services": {
+                    ios_native_driver.RSD_SVC_SCREEN_CAPTURE: {},
+                    ios_native_driver.RSD_SVC_AX_AUDIT: {},
+                    ios_native_driver.RSD_SVC_DISPLAY: {},
+                    ios_native_driver.RSD_SVC_UNIVERSAL_HID: {},
+                }
+            }
+
+        class _SingleMarkerItem:
+            def __init__(self, caption: str):
+                self.caption = caption
+                self.spoken_description = caption
+                self.estimated_uid = "uid-single"
+
+        class _SingleMarkerAudit:
+            def __init__(self, _rsd):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            async def iter_elements(self):
+                yield _SingleMarkerItem("BEFORE · Ready for input")
+                yield _SingleMarkerItem("Unrelated system alert")
+
+        fake_ax_mod = types.ModuleType("pymobiledevice3.services.accessibilityaudit")
+        fake_ax_mod.AccessibilityAudit = _SingleMarkerAudit
         fake_dvt_mod = types.ModuleType("pymobiledevice3.services.dvt.instruments.dvt_provider")
         fake_dvt_mod.DvtProvider = _FakeDvtProvider
         fake_pc_mod = types.ModuleType("pymobiledevice3.services.dvt.instruments.process_control")
@@ -712,6 +745,7 @@ class TestV51IosImprovements(unittest.TestCase):
         mods = {
             "pymobiledevice3": types.ModuleType("pymobiledevice3"),
             "pymobiledevice3.services": types.ModuleType("pymobiledevice3.services"),
+            "pymobiledevice3.services.accessibilityaudit": fake_ax_mod,
             "pymobiledevice3.services.dvt": types.ModuleType("pymobiledevice3.services.dvt"),
             "pymobiledevice3.services.dvt.instruments": fake_inst,
             "pymobiledevice3.services.dvt.instruments.dvt_provider": fake_dvt_mod,
@@ -719,29 +753,48 @@ class TestV51IosImprovements(unittest.TestCase):
             "pymobiledevice3.services.dvt.instruments.device_info": fake_di_mod,
         }
         with mock.patch.dict(sys.modules, mods), tempfile.TemporaryDirectory() as td:
-            # 1. Empty proclist MUST fail closed and never capture screenshot or send HID
-            rep1 = asyncio.run(
-                qualify_physical_ios._run_native_ios27_benchmark(
-                    _FakeRsdNoAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+            with (
+                mock.patch.object(ios_native_driver.NativeIos27Session, "screenshot", side_effect=AssertionError("screenshot called")) as shot_mock,
+                mock.patch.object(ios_native_driver.NativeIos27Session, "hid_session", side_effect=AssertionError("hid_session called")) as hid_mock,
+            ):
+                # 1. Empty proclist (even with ax_audit available) MUST fail closed on proclist before screenshot/HID
+                rep1 = asyncio.run(
+                    qualify_physical_ios._run_native_ios27_benchmark(
+                        _FakeRsdWithAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                    )
                 )
-            )
-            self.assertFalse(rep1["ok"])
-            self.assertFalse(rep1["checks"]["fixture_foreground"]["ok"])
-            self.assertNotIn("coredevice_screenshot", rep1["checks"])
-            self.assertNotIn("universal_hid_session", rep1["checks"])
+                self.assertFalse(rep1["ok"])
+                self.assertFalse(rep1["checks"]["fixture_foreground"]["ok"])
+                self.assertIn("proclist", rep1["checks"]["fixture_foreground"]["error"])
+                self.assertNotIn("coredevice_screenshot", rep1["checks"])
+                self.assertNotIn("universal_hid_session", rep1["checks"])
 
-            # 2. Alive PID but missing ax_audit on dev.uitest.fixture MUST also fail closed
-            fake_di_mod.DeviceInfo = _AliveProcListDeviceInfo
-            rep2 = asyncio.run(
-                qualify_physical_ios._run_native_ios27_benchmark(
-                    _FakeRsdNoAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                # 2. Alive PID but missing ax_audit on dev.uitest.fixture MUST also fail closed
+                fake_di_mod.DeviceInfo = _AliveProcListDeviceInfo
+                rep2 = asyncio.run(
+                    qualify_physical_ios._run_native_ios27_benchmark(
+                        _FakeRsdNoAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                    )
                 )
-            )
-            self.assertFalse(rep2["ok"])
-            self.assertFalse(rep2["checks"]["fixture_foreground"]["ok"])
-            self.assertIn("ax_audit", rep2["checks"]["fixture_foreground"]["error"])
-            self.assertNotIn("coredevice_screenshot", rep2["checks"])
-            self.assertNotIn("universal_hid_session", rep2["checks"])
+                self.assertFalse(rep2["ok"])
+                self.assertFalse(rep2["checks"]["fixture_foreground"]["ok"])
+                self.assertIn("ax_audit", rep2["checks"]["fixture_foreground"]["error"])
+                self.assertNotIn("coredevice_screenshot", rep2["checks"])
+                self.assertNotIn("universal_hid_session", rep2["checks"])
+
+                # 3. Alive PID + ax_audit available, but ONLY 1 matching marker MUST fail closed before screenshot/HID
+                rep3 = asyncio.run(
+                    qualify_physical_ios._run_native_ios27_benchmark(
+                        _FakeRsdWithAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                    )
+                )
+                self.assertFalse(rep3["ok"])
+                self.assertFalse(rep3["checks"]["fixture_foreground"]["ok"])
+                self.assertIn("LiveUIFixture-specific markers", rep3["checks"]["fixture_foreground"]["error"])
+                self.assertNotIn("coredevice_screenshot", rep3["checks"])
+                self.assertNotIn("universal_hid_session", rep3["checks"])
+                self.assertEqual(shot_mock.call_count, 0)
+                self.assertEqual(hid_mock.call_count, 0)
 
 
 if __name__ == "__main__":
