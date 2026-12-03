@@ -76,6 +76,10 @@ xcodebuild build-for-testing \
   -configuration Release \
   -destination 'generic/platform=iOS' \
   -derivedDataPath "$derived" \
+  SWIFT_OPTIMIZATION_LEVEL=-Osize \
+  STRIP_INSTALLED_PRODUCT=YES \
+  COPY_PHASE_STRIP=YES \
+  DEBUG_INFORMATION_FORMAT=dwarf \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGN_IDENTITY="" \
@@ -90,12 +94,57 @@ if [[ ! -d "$runner_app" ]]; then
   exit 1
 fi
 
+# Compute canonical deterministic runner identity hash (sources + project + build recipe + bundle ID + signing profile UUID)
+runner_hash="$(python3 - "$root_dir" "$runner_bid" "$sign_id" "$runner_plist" <<'PY'
+import hashlib, json, plistlib, sys
+from pathlib import Path
+root = Path(sys.argv[1]).resolve()
+runner_bid = sys.argv[2]
+sign_id = sys.argv[3]
+prof = plistlib.loads(Path(sys.argv[4]).read_bytes())
+h = hashlib.sha256()
+meta = {
+    "schema": "uita_runner_identity_v2",
+    "protocol_version": 2,
+    "runner_bundle_id": runner_bid,
+    "sign_id": sign_id,
+    "profile_uuid": str(prof.get("UUID") or ""),
+    "team_ids": list(prof.get("TeamIdentifier") or []),
+}
+h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+for rel in (
+    "ios_xctest/RunnerTests/UitaXCTestRunner.swift",
+    "ios_xctest/RunnerTests/Info.plist",
+    "ios_xctest/HostApp/AppDelegate.swift",
+    "ios_xctest/HostApp/Info.plist",
+    "ios_xctest/UitaXCTestRunner.xcodeproj/project.pbxproj",
+    "scripts/build_ios_xctest_device.sh",
+):
+    p = root / rel
+    if p.is_file():
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(p.read_bytes())
+        h.update(b"\x00")
+print(h.hexdigest()[:24])
+PY
+)"
+# Numeric monotonic-compatible CFBundleVersion derived from hash (max 3 dot-separated ints, Apple format)
+runner_build_ver="$(python3 - "$runner_hash" <<'PY'
+import sys
+hv = int(sys.argv[1][:12], 16)
+print(f"2.{(hv >> 16) & 0xFFFF}.{hv & 0xFFFF}")
+PY
+)"
+
 package_ipa() {
   local app_path="$1"
   local profile_path="$2"
   local ipa_out="$3"
   local outer_bid="$4"
   local inner_bid="${5:-}"
+  local stamp_hash="${6:-}"
+  local stamp_build_ver="${7:-}"
 
   local stage="$out_dir/stage_$(basename "$ipa_out" .ipa)"
   rm -rf "$stage"
@@ -103,12 +152,51 @@ package_ipa() {
   cp -R "$app_path" "$stage/Payload/"
   local staged_app="$stage/Payload/$(basename "$app_path")"
 
-  # Update outer CFBundleIdentifier to match the exact provisioning profile
+  # Remove unused Swift Testing.framework ONLY if NO Mach-O binary in the runner bundle links against it.
+  if [[ "${UITA_STRIP_SWIFT_TESTING:-1}" == "1" && -d "$staged_app/Frameworks/Testing.framework" ]]; then
+    local testing_referenced=0
+    while IFS= read -r -d '' bin_file; do
+      if [[ "$bin_file" == *"/Testing.framework/"* ]]; then
+        continue
+      fi
+      if otool -L "$bin_file" 2>/dev/null | grep -q "Testing.framework"; then
+        testing_referenced=1
+        break
+      fi
+    done < <(find "$staged_app" -type f -perm +111 -print0 2>/dev/null)
+    if [[ "$testing_referenced" -eq 0 ]]; then
+      echo "Stripping unlinked Testing.framework from runner bundle" >&2
+      rm -rf "$staged_app/Frameworks/Testing.framework"
+    else
+      echo "Keeping Testing.framework (referenced by a runner binary)" >&2
+    fi
+  fi
+
+  # Update outer CFBundleIdentifier + deterministic runner identity metadata BEFORE signing
   if [[ -n "$outer_bid" && -f "$staged_app/Info.plist" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $outer_bid" "$staged_app/Info.plist"
+    if [[ -n "$stamp_hash" ]]; then
+      /usr/libexec/PlistBuddy -c "Delete :UitaRunnerHash" "$staged_app/Info.plist" 2>/dev/null || true
+      /usr/libexec/PlistBuddy -c "Add :UitaRunnerHash string $stamp_hash" "$staged_app/Info.plist"
+      /usr/libexec/PlistBuddy -c "Delete :UitaProtocolVersion" "$staged_app/Info.plist" 2>/dev/null || true
+      /usr/libexec/PlistBuddy -c "Add :UitaProtocolVersion integer 2" "$staged_app/Info.plist"
+    fi
+    if [[ -n "$stamp_build_ver" ]]; then
+      /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $stamp_build_ver" "$staged_app/Info.plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $stamp_build_ver" "$staged_app/Info.plist"
+    fi
   fi
   if [[ -n "$inner_bid" && -f "$staged_app/PlugIns/UitaRunnerUITests.xctest/Info.plist" ]]; then
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $inner_bid" "$staged_app/PlugIns/UitaRunnerUITests.xctest/Info.plist"
+    local inner_plist="$staged_app/PlugIns/UitaRunnerUITests.xctest/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $inner_bid" "$inner_plist"
+    if [[ -n "$stamp_hash" ]]; then
+      /usr/libexec/PlistBuddy -c "Delete :UitaRunnerHash" "$inner_plist" 2>/dev/null || true
+      /usr/libexec/PlistBuddy -c "Add :UitaRunnerHash string $stamp_hash" "$inner_plist"
+    fi
+    if [[ -n "$stamp_build_ver" ]]; then
+      /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $stamp_build_ver" "$inner_plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $stamp_build_ver" "$inner_plist"
+    fi
   fi
 
   cp "$profile_path" "$staged_app/embedded.mobileprovision"
@@ -142,14 +230,18 @@ PY
   codesign --verify --deep --strict --verbose=2 "$staged_app" >&2
 
   rm -f "$ipa_out"
-  (cd "$stage" && zip -qr "$ipa_out" Payload)
+  (cd "$stage" && zip -9 -qr "$ipa_out" Payload)
 }
 
-package_ipa "$runner_app" "$runner_profile" "$out_dir/UitaRunnerUITests-Runner.ipa" "$runner_bid" "$xctest_inner_bid"
+package_ipa "$runner_app" "$runner_profile" "$out_dir/UitaRunnerUITests-Runner.ipa" "$runner_bid" "$xctest_inner_bid" "$runner_hash" "$runner_build_ver"
+runner_size="$(stat -f%z "$out_dir/UitaRunnerUITests-Runner.ipa" 2>/dev/null || stat -c%s "$out_dir/UitaRunnerUITests-Runner.ipa")"
 echo "RUNNER_BUNDLE_ID=$runner_bid"
+echo "RUNNER_HASH=$runner_hash"
+echo "RUNNER_BUILD_VERSION=$runner_build_ver"
+echo "RUNNER_SIZE_BYTES=$runner_size"
 echo "RUNNER_IPA=$out_dir/UitaRunnerUITests-Runner.ipa"
 
 if [[ -n "$host_profile" && -f "$host_profile" && -d "$host_app" ]]; then
-  package_ipa "$host_app" "$host_profile" "$out_dir/UitaRunnerHost.ipa" "$host_bid" ""
+  package_ipa "$host_app" "$host_profile" "$out_dir/UitaRunnerHost.ipa" "$host_bid" "" "" ""
   echo "HOST_IPA=$out_dir/UitaRunnerHost.ipa"
 fi

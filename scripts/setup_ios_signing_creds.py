@@ -676,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=DEFAULT_PRIVATE_REPO, help=f"Target GitHub repo (default: {DEFAULT_PRIVATE_REPO})")
     parser.add_argument("--env", default=DEFAULT_ENV, help=f"Target GitHub Environment (default: {DEFAULT_ENV})")
     parser.add_argument("--allow-public-repo", action="store_true", help="Explicitly allow uploading to a public repo (NOT recommended)")
+    parser.add_argument("--single-secret", action="store_true", help="Upload ONE consolidated UITA_IOS_SIGNING_BUNDLE secret (auto-checks GitHub 48 KB limit)")
     args = parser.parse_args(argv)
 
     if not (args.preflight or args.bootstrap_profiles or args.upload):
@@ -827,20 +828,53 @@ def main(argv: list[str] | None = None) -> int:
                 export_identity_to_p12(chosen_sha1, p12_path, p12_pass)
                 p12_bytes = p12_path.read_bytes()
 
-            _upload_secret(args.repo, args.env, "APPLE_CERT_P12_B64", base64.b64encode(p12_bytes).decode("ascii"))
-            _upload_secret(args.repo, args.env, "APPLE_CERT_PASSWORD", p12_pass)
-            _upload_secret(
-                args.repo,
-                args.env,
-                "APPLE_FIXTURE_PROFILE_B64",
-                base64.b64encode(fix_path.read_bytes()).decode("ascii"),
-            )
-            _upload_secret(
-                args.repo,
-                args.env,
-                "APPLE_RUNNER_PROFILE_B64",
-                base64.b64encode(run_path.read_bytes()).decode("ascii"),
-            )
+            uploaded: list[str] = []
+            bundle_meta: dict[str, Any] | None = None
+            if args.single_secret:
+                from ios_remote import IosSigningBundleStore
+
+                exported = IosSigningBundleStore.export_bundle(
+                    cert_p12_bytes=p12_bytes,
+                    cert_password=p12_pass,
+                    fixture_profile_bytes=fix_path.read_bytes(),
+                    runner_profile_bytes=run_path.read_bytes(),
+                    enforce_github_limit=False,
+                )
+                if exported["fits_github_secret_limit"]:
+                    _upload_secret(args.repo, args.env, "UITA_IOS_SIGNING_BUNDLE", exported["bundle_b64"])
+                    uploaded = ["UITA_IOS_SIGNING_BUNDLE"]
+                    bundle_meta = {
+                        "encoded_bytes": exported["encoded_bytes"],
+                        "deduplicated_wildcard_profile": exported["deduplicated_wildcard_profile"],
+                    }
+                else:
+                    print(
+                        f"WARNING: Consolidated signing bundle ({exported['encoded_bytes']} bytes) exceeds GitHub's 48 KB secret limit; "
+                        "falling back to 4 separate signing secrets.",
+                        file=sys.stderr,
+                    )
+
+            if not uploaded:
+                _upload_secret(args.repo, args.env, "APPLE_CERT_P12_B64", base64.b64encode(p12_bytes).decode("ascii"))
+                _upload_secret(args.repo, args.env, "APPLE_CERT_PASSWORD", p12_pass)
+                _upload_secret(
+                    args.repo,
+                    args.env,
+                    "APPLE_FIXTURE_PROFILE_B64",
+                    base64.b64encode(fix_path.read_bytes()).decode("ascii"),
+                )
+                _upload_secret(
+                    args.repo,
+                    args.env,
+                    "APPLE_RUNNER_PROFILE_B64",
+                    base64.b64encode(run_path.read_bytes()).decode("ascii"),
+                )
+                uploaded = [
+                    "APPLE_CERT_P12_B64",
+                    "APPLE_CERT_PASSWORD",
+                    "APPLE_FIXTURE_PROFILE_B64",
+                    "APPLE_RUNNER_PROFILE_B64",
+                ]
             print(
                 json.dumps(
                     {
@@ -850,12 +884,8 @@ def main(argv: list[str] | None = None) -> int:
                         "environment": args.env,
                         "validation": validation,
                         "cert_sha1_prefix": chosen_sha1[:8],
-                        "uploaded_secrets": [
-                            "APPLE_CERT_P12_B64",
-                            "APPLE_CERT_PASSWORD",
-                            "APPLE_FIXTURE_PROFILE_B64",
-                            "APPLE_RUNNER_PROFILE_B64",
-                        ],
+                        "uploaded_secrets": uploaded,
+                        **({"signing_bundle": bundle_meta} if bundle_meta else {}),
                     },
                     indent=2,
                 )

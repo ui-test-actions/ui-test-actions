@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+import uuid
 import zipfile
 
 from remote_device import (
@@ -44,7 +46,10 @@ from remote_device import (
 
 
 IOS_LOCKDOWN_PORT = 62078
+DEFAULT_REMOTE_PAIRING_PORT = 49152
 DEFAULT_XCTEST_PORT = 8199
+GITHUB_SECRET_MAX_BYTES = 48 * 1024
+SUPPORTED_IOS_TRANSPORTS = ("auto", "direct", "wireguard", "ikev2", "ssh-tunnel", "tailscale")
 
 _UDID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$|^[0-9A-Fa-f]{40}$|^[0-9A-Za-z_-]{8,64}$")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}$")
@@ -125,14 +130,38 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
                 raise ValueError("IPA archive is missing a `Payload/<App>.app/` bundle.")
             info_plists = [n for n in names if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
             bundle_id = None
+            bundle_version = None
+            short_version = None
+            runner_hash = None
+            protocol_version = None
             if info_plists:
                 with suppress(Exception):
                     parsed = plistlib.loads(zf.read(info_plists[0]))
                     if isinstance(parsed, dict):
                         bundle_id = parsed.get("CFBundleIdentifier")
-            has_embedded_profile = any(
-                re.fullmatch(r"Payload/[^/]+\.app/embedded\.mobileprovision", n) for n in names
-            )
+                        bundle_version = parsed.get("CFBundleVersion")
+                        short_version = parsed.get("CFBundleShortVersionString")
+                        runner_hash = parsed.get("UitaRunnerHash")
+                        protocol_version = parsed.get("UitaProtocolVersion")
+            profile_entries = [
+                n for n in names if re.fullmatch(r"Payload/[^/]+\.app/embedded\.mobileprovision", n)
+            ]
+            has_embedded_profile = bool(profile_entries)
+            profile_uuid = None
+            profile_expiration = None
+            if profile_entries:
+                with suppress(Exception):
+                    raw_prof = zf.read(profile_entries[0])
+                    start = raw_prof.find(b"<?xml")
+                    end = raw_prof.find(b"</plist>")
+                    if start >= 0 and end > start:
+                        pdoc = plistlib.loads(raw_prof[start : end + len(b"</plist>")])
+                        if isinstance(pdoc, dict):
+                            profile_uuid = pdoc.get("UUID")
+                            exp = pdoc.get("ExpirationDate")
+                            if isinstance(exp, datetime):
+                                exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
+                                profile_expiration = exp_utc.isoformat()
     except zipfile.BadZipFile:
         raise ValueError("IPA file is not a valid zip archive.") from None
     return {
@@ -140,8 +169,61 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
         "size_bytes": size,
         "sha256": sha256.hexdigest(),
         "bundle_id": bundle_id,
+        "bundle_version": str(bundle_version) if bundle_version is not None else None,
+        "short_version": str(short_version) if short_version is not None else None,
+        "runner_hash": str(runner_hash) if runner_hash else None,
+        "protocol_version": int(protocol_version) if isinstance(protocol_version, int) else None,
         "has_embedded_mobileprovision": has_embedded_profile,
+        "profile_uuid": str(profile_uuid) if profile_uuid else None,
+        "profile_expiration": profile_expiration,
     }
+
+
+def decide_runner_reuse(
+    installed_app: dict[str, Any] | None,
+    runner_meta: dict[str, Any],
+    *,
+    force_reinstall: bool = False,
+) -> dict[str, Any]:
+    """Decide whether an already-installed `UitaRunnerUITests.xctrunner` is eligible for safe reuse.
+
+    `InstallationProxy` `Lookup` is a fast pre-filter only; runtime proof still requires fresh
+    `XCUITestService` launch authorization + authenticated `/health` identity match.
+    """
+    if force_reinstall:
+        return {"can_reuse": False, "reason": "force_reinstall_requested"}
+    if not isinstance(installed_app, dict) or not installed_app:
+        return {"can_reuse": False, "reason": "not_installed"}
+
+    want_hash = str(runner_meta.get("runner_hash") or "").strip()
+    want_ver = str(runner_meta.get("bundle_version") or "").strip()
+    have_hash = str(installed_app.get("UitaRunnerHash") or "").strip()
+    have_ver = str(installed_app.get("CFBundleVersion") or "").strip()
+
+    if want_hash and have_hash:
+        if have_hash == want_hash:
+            return {"can_reuse": True, "reason": "hash_matched_lookup", "expected_hash": want_hash}
+        return {
+            "can_reuse": False,
+            "reason": "hash_mismatch",
+            "expected_hash": want_hash,
+            "installed_hash": have_hash,
+        }
+    if want_ver and have_ver:
+        if have_ver == want_ver:
+            return {
+                "can_reuse": True,
+                "reason": "bundle_version_candidate",
+                "expected_hash": want_hash or None,
+                "expected_version": want_ver,
+            }
+        return {
+            "can_reuse": False,
+            "reason": "bundle_version_mismatch",
+            "expected_version": want_ver,
+            "installed_version": have_ver,
+        }
+    return {"can_reuse": False, "reason": "missing_version_metadata"}
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +318,20 @@ class IosPairingRecordStore:
         return doc
 
     @classmethod
+    def normalize_remote_pairing_plist(cls, raw_bytes: bytes) -> bytes:
+        """Normalize Rust `idevice`/`idevice_pair` RemotePairing keys (`identifier`/`alt_irk`) to
+        `pymobiledevice3` portable keys (`host_identifier`/`peer_alt_irk`) when needed."""
+        doc = cls.validate_remote_pairing_plist(raw_bytes)
+        changed = False
+        if not doc.get("host_identifier") and isinstance(doc.get("identifier"), str) and doc["identifier"].strip():
+            doc["host_identifier"] = doc["identifier"].strip()
+            changed = True
+        if not doc.get("peer_alt_irk") and isinstance(doc.get("alt_irk"), (bytes, bytearray)):
+            doc["peer_alt_irk"] = bytes(doc["alt_irk"])
+            changed = True
+        return plistlib.dumps(doc) if changed else raw_bytes
+
+    @classmethod
     def export_bundle(
         cls,
         *,
@@ -258,8 +354,7 @@ class IosPairingRecordStore:
             payload["lockdown_plist_b64"] = base64.b64encode(raw).decode("ascii")
             payload["sha256_lockdown"] = hashlib.sha256(raw).hexdigest()
         if remote_pairing_plist_path:
-            raw_rp = Path(remote_pairing_plist_path).read_bytes()
-            cls.validate_remote_pairing_plist(raw_rp)
+            raw_rp = cls.normalize_remote_pairing_plist(Path(remote_pairing_plist_path).read_bytes())
             payload["remote_pairing_plist_b64"] = base64.b64encode(raw_rp).decode("ascii")
             payload["sha256_remote_pairing"] = hashlib.sha256(raw_rp).hexdigest()
         raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -294,7 +389,7 @@ class IosPairingRecordStore:
             raw_rp = base64.b64decode(data["remote_pairing_plist_b64"], validate=True)
             if data.get("sha256_remote_pairing") and hashlib.sha256(raw_rp).hexdigest() != data["sha256_remote_pairing"]:
                 raise ValueError("RemotePairing plist SHA-256 check failed.")
-            self.validate_remote_pairing_plist(raw_rp)
+            raw_rp = self.normalize_remote_pairing_plist(raw_rp)
             dest_rp = self.dir / f"remote_{clean_udid}.plist"
             self._write_secret_file(dest_rp, raw_rp)
             self.remote_pairing_plist_path = dest_rp
@@ -346,6 +441,296 @@ class IosPairingRecordStore:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Consolidated Signing Bundle Store (`UITA_IOS_SIGNING_BUNDLE`)
+# ---------------------------------------------------------------------------
+
+class IosSigningBundleStore:
+    """Packs and restores Apple signing cert + provisioning profiles as ONE versioned GitHub Secret.
+
+    Collapses the 4 separate signing secrets (`APPLE_CERT_P12_B64`, `APPLE_CERT_PASSWORD`,
+    `APPLE_FIXTURE_PROFILE_B64`, `APPLE_RUNNER_PROFILE_B64`) into a single `UITA_IOS_SIGNING_BUNDLE`
+    while validating GitHub Actions' 48 KB secret size ceiling and staging files `0o600` with
+    zero-overwrite scrubbing on exit.
+    """
+
+    KIND = "uita_ios_signing_bundle"
+
+    def __init__(self, work_dir: Path | None = None):
+        self._owns_dir = work_dir is None
+        if work_dir is None:
+            self.dir = Path(tempfile.mkdtemp(prefix="uita-ios-signing-"))
+        else:
+            self.dir = Path(work_dir)
+            self.dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(self.dir, 0o700)
+        self._closed = False
+        self.files: list[Path] = []
+        self.cert_p12_path: Path | None = None
+        self.cert_password: str = ""
+        self.fixture_profile_path: Path | None = None
+        self.runner_profile_path: Path | None = None
+
+    @classmethod
+    def export_bundle(
+        cls,
+        *,
+        cert_p12_bytes: bytes,
+        cert_password: str,
+        fixture_profile_bytes: bytes,
+        runner_profile_bytes: bytes | None = None,
+        enforce_github_limit: bool = True,
+    ) -> dict[str, Any]:
+        if not cert_p12_bytes:
+            raise ValueError("cert_p12_bytes is empty.")
+        if not cert_password:
+            raise ValueError("cert_password is required.")
+        if not fixture_profile_bytes:
+            raise ValueError("fixture_profile_bytes is empty.")
+        same_profile = bool(runner_profile_bytes and runner_profile_bytes == fixture_profile_bytes)
+        payload: dict[str, Any] = {
+            "version": REMOTE_BUNDLE_VERSION,
+            "kind": cls.KIND,
+            "cert_p12_b64": base64.b64encode(cert_p12_bytes).decode("ascii"),
+            "sha256_cert_p12": hashlib.sha256(cert_p12_bytes).hexdigest(),
+            "cert_password": cert_password,
+            "fixture_profile_b64": base64.b64encode(fixture_profile_bytes).decode("ascii"),
+            "sha256_fixture_profile": hashlib.sha256(fixture_profile_bytes).hexdigest(),
+        }
+        if same_profile:
+            payload["runner_uses_fixture_profile"] = True
+        elif runner_profile_bytes:
+            payload["runner_profile_b64"] = base64.b64encode(runner_profile_bytes).decode("ascii")
+            payload["sha256_runner_profile"] = hashlib.sha256(runner_profile_bytes).hexdigest()
+        raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        encoded = base64.b64encode(raw_json).decode("ascii")
+        fits_github = len(encoded.encode("ascii")) <= GITHUB_SECRET_MAX_BYTES
+        if enforce_github_limit and not fits_github:
+            raise ValueError(
+                f"Consolidated signing bundle is {len(encoded)} bytes, exceeding GitHub's "
+                f"{GITHUB_SECRET_MAX_BYTES}-byte secret limit. Use separate signing secrets instead."
+            )
+        return {
+            "bundle_b64": encoded,
+            "encoded_bytes": len(encoded.encode("ascii")),
+            "fits_github_secret_limit": fits_github,
+            "deduplicated_wildcard_profile": same_profile,
+        }
+
+    def _write_secret_file(self, path: Path, content: bytes) -> None:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+                fh.flush()
+        finally:
+            with suppress(OSError):
+                os.chmod(path, 0o600)
+        if path not in self.files:
+            self.files.append(path)
+
+    def restore_bundle(self, bundle_b64: str) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("IosSigningBundleStore is closed.")
+        if not bundle_b64 or not bundle_b64.strip():
+            raise ValueError("Empty iOS signing bundle.")
+        try:
+            data = json.loads(base64.b64decode(bundle_b64.strip(), validate=True).decode("utf-8"))
+        except Exception:
+            raise ValueError("Invalid base64 JSON iOS signing bundle.") from None
+        if not isinstance(data, dict) or data.get("kind") != self.KIND:
+            raise ValueError("Unrecognized iOS signing bundle format.")
+        if data.get("version") != REMOTE_BUNDLE_VERSION:
+            raise ValueError(f"Unsupported iOS signing bundle version: {data.get('version')!r}")
+
+        p12_raw = base64.b64decode(str(data.get("cert_p12_b64") or ""), validate=True)
+        if data.get("sha256_cert_p12") and hashlib.sha256(p12_raw).hexdigest() != data["sha256_cert_p12"]:
+            raise ValueError("Signing bundle PKCS#12 SHA-256 check failed.")
+        fix_raw = base64.b64decode(str(data.get("fixture_profile_b64") or ""), validate=True)
+        if data.get("sha256_fixture_profile") and hashlib.sha256(fix_raw).hexdigest() != data["sha256_fixture_profile"]:
+            raise ValueError("Signing bundle fixture profile SHA-256 check failed.")
+
+        self.cert_password = str(data.get("cert_password") or "")
+        if not self.cert_password:
+            raise ValueError("Signing bundle missing cert_password.")
+
+        self.cert_p12_path = self.dir / "dev.p12"
+        self._write_secret_file(self.cert_p12_path, p12_raw)
+        self.fixture_profile_path = self.dir / "fixture.mobileprovision"
+        self._write_secret_file(self.fixture_profile_path, fix_raw)
+
+        if data.get("runner_uses_fixture_profile"):
+            self.runner_profile_path = self.dir / "runner.mobileprovision"
+            self._write_secret_file(self.runner_profile_path, fix_raw)
+        elif data.get("runner_profile_b64"):
+            run_raw = base64.b64decode(str(data["runner_profile_b64"]), validate=True)
+            if data.get("sha256_runner_profile") and hashlib.sha256(run_raw).hexdigest() != data["sha256_runner_profile"]:
+                raise ValueError("Signing bundle runner profile SHA-256 check failed.")
+            self.runner_profile_path = self.dir / "runner.mobileprovision"
+            self._write_secret_file(self.runner_profile_path, run_raw)
+
+        return {
+            "dir": str(self.dir),
+            "cert_p12_path": str(self.cert_p12_path),
+            "fixture_profile_path": str(self.fixture_profile_path),
+            "runner_profile_path": str(self.runner_profile_path) if self.runner_profile_path else None,
+        }
+
+    def cleanup(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.cert_password = ""
+        for path in list(self.files):
+            _secure_wipe_file(path)
+        self.files.clear()
+        self.cert_p12_path = None
+        self.fixture_profile_path = None
+        self.runner_profile_path = None
+        if self._owns_dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def __enter__(self) -> "IosSigningBundleStore":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# 1c. Native App-Free iOS IKEv2 On-Demand VPN Profile Generator (.mobileconfig)
+# ---------------------------------------------------------------------------
+
+def generate_ios_ikev2_mobileconfig(
+    *,
+    remote_address: str,
+    remote_identifier: str,
+    local_identifier: str,
+    display_name: str = "UI Test Actions IKEv2",
+    auth_method: str = "Certificate",
+    client_cert_p12_bytes: bytes | None = None,
+    client_cert_password: str = "",
+    ca_cert_der_bytes: bytes | None = None,
+    eap_username: str = "",
+    eap_password: str = "",
+    enable_on_demand: bool = True,
+) -> bytes:
+    """Generate a native Apple `.mobileconfig` XML plist for app-free iOS IKEv2 On-Demand VPN.
+
+    Requires NO App Store app on the iPhone — the user installs the profile explicitly in
+    Settings -> General -> VPN & Device Management and can revoke/remove it in one tap.
+    """
+    host = (remote_address or "").strip()
+    if not host or any(ch in host for ch in (" ", "\n", "\r", "/", "\\")):
+        raise ValueError(f"Invalid IKEv2 remote_address: {remote_address!r}")
+    rem_id = (remote_identifier or "").strip()
+    loc_id = (local_identifier or "").strip()
+    if not rem_id or not loc_id:
+        raise ValueError("remote_identifier and local_identifier are required.")
+    if auth_method not in ("Certificate", "EAP"):
+        raise ValueError(f"Unsupported IKEv2 auth_method: {auth_method!r} (expected 'Certificate' or 'EAP').")
+
+    base_id = f"dev.uitest.ikev2.{uuid.uuid4().hex[:12]}"
+    payloads: list[dict[str, Any]] = []
+    cert_uuid: str | None = None
+
+    if ca_cert_der_bytes:
+        payloads.append({
+            "PayloadType": "com.apple.security.root",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": f"{base_id}.ca",
+            "PayloadUUID": str(uuid.uuid4()).upper(),
+            "PayloadDisplayName": f"{display_name} Root CA",
+            "PayloadContent": bytes(ca_cert_der_bytes),
+        })
+
+    if auth_method == "Certificate" and client_cert_p12_bytes:
+        cert_uuid = str(uuid.uuid4()).upper()
+        cert_payload: dict[str, Any] = {
+            "PayloadType": "com.apple.security.pkcs12",
+            "PayloadVersion": 1,
+            "PayloadIdentifier": f"{base_id}.clientcert",
+            "PayloadUUID": cert_uuid,
+            "PayloadDisplayName": f"{display_name} Client Identity",
+            "PayloadContent": bytes(client_cert_p12_bytes),
+        }
+        if client_cert_password:
+            cert_payload["Password"] = client_cert_password
+        payloads.append(cert_payload)
+
+    ikev2_cfg: dict[str, Any] = {
+        "RemoteAddress": host,
+        "RemoteIdentifier": rem_id,
+        "LocalIdentifier": loc_id,
+        "DeadPeerDetectionRate": "Medium",
+        "DisableMOBIKE": 0,
+        "EnablePFS": 1,
+        "NATKeepAliveOffloadEnable": 1,
+        "NATKeepAliveInterval": 20,
+        "IKESecurityAssociationParameters": {
+            "EncryptionAlgorithm": "AES-256-GCM",
+            "IntegrityAlgorithm": "SHA2-256",
+            "DiffieHellmanGroup": 19,
+            "LifeTimeInMinutes": 1440,
+        },
+        "ChildSecurityAssociationParameters": {
+            "EncryptionAlgorithm": "AES-256-GCM",
+            "IntegrityAlgorithm": "SHA2-256",
+            "DiffieHellmanGroup": 19,
+            "LifeTimeInMinutes": 1440,
+        },
+    }
+    if auth_method == "Certificate":
+        ikev2_cfg["AuthenticationMethod"] = "Certificate"
+        if cert_uuid:
+            ikev2_cfg["PayloadCertificateUUID"] = cert_uuid
+    else:
+        ikev2_cfg["AuthenticationMethod"] = "None"
+        ikev2_cfg["ExtendedAuthEnabled"] = 1
+        if eap_username:
+            ikev2_cfg["AuthName"] = eap_username
+        if eap_password:
+            ikev2_cfg["AuthPassword"] = eap_password
+
+    vpn_payload: dict[str, Any] = {
+        "PayloadType": "com.apple.vpn.managed",
+        "PayloadVersion": 1,
+        "PayloadIdentifier": f"{base_id}.vpn",
+        "PayloadUUID": str(uuid.uuid4()).upper(),
+        "PayloadDisplayName": display_name,
+        "UserDefinedName": display_name,
+        "VPNType": "IKEv2",
+        "IKEv2": ikev2_cfg,
+    }
+    if enable_on_demand:
+        vpn_payload["OnDemandEnabled"] = 1
+        vpn_payload["OnDemandRules"] = [
+            {"InterfaceTypeMatch": "WiFi", "Action": "Connect"},
+            {"InterfaceTypeMatch": "Cellular", "Action": "Connect"},
+            {"Action": "Connect"},
+        ]
+    payloads.append(vpn_payload)
+
+    profile = {
+        "PayloadType": "Configuration",
+        "PayloadVersion": 1,
+        "PayloadIdentifier": base_id,
+        "PayloadUUID": str(uuid.uuid4()).upper(),
+        "PayloadDisplayName": display_name,
+        "PayloadDescription": (
+            "App-free IKEv2 On-Demand VPN profile for remote physical iPhone CI connectivity. "
+            "Remove this profile in Settings -> General -> VPN & Device Management to revoke access."
+        ),
+        "PayloadRemovalDisallowed": False,
+        "PayloadContent": payloads,
+    }
+    return plistlib.dumps(profile, fmt=plistlib.FMT_XML)
+
+
+# ---------------------------------------------------------------------------
 # 2. Pluggable Cross-Platform Direct Remote iOS Client
 # ---------------------------------------------------------------------------
 
@@ -356,20 +741,31 @@ class IosTunnelInfo:
     rsd_host: str | None = None
     rsd_port: int | None = None
     lockdown_port: int = IOS_LOCKDOWN_PORT
+    remote_pairing_port: int = DEFAULT_REMOTE_PAIRING_PORT
+    transport: str = "auto"
     backend: str = "pymobiledevice3"
     hardware_verified: bool = False
 
 
 class IosRemoteClient:
-    """Controls a remote physical iOS device directly over VPN using portable pairing records.
+    """Controls a remote physical iOS device over pluggable private/authenticated transports.
+
+    Supported connectivity transports (`transport` parameter):
+    - `direct`: Caller-routed LAN / private subnet / self-hosted LAN runner (zero Tailscale, zero app)
+    - `wireguard`: Self-hosted or router WireGuard network (zero Tailscale account)
+    - `ikev2`: Native iOS `.mobileconfig` IKEv2 On-Demand VPN (zero App Store app on iPhone)
+    - `ssh-tunnel`: Router/OpenWrt/jump-host forwarded private endpoint
+    - `tailscale`: Optional Tailscale tailnet overlay (OIDC or OAuth)
+    - `auto`: Auto-accepts any private/routed endpoint supplied by caller
 
     Backend priority (auto-selected or explicitly requested):
-    1. `pymobiledevice3` (Python CLI — full lockdown, RemotePairing userspace TCP tunnel, DVT, DDI)
+    1. `pymobiledevice3` (Python library/CLI — full lockdown, RemotePairing UserspaceRsdTunnel, CoreDevice, DVT, DDI)
     2. `idevice` (`jkcoxson/idevice` Rust CLI — zero-root TCP RSD tunnel + CoreDeviceProxy)
     3. `go-ios` (`ios` Go CLI — Wi-Fi lockdownd / install / launch fallback)
     """
 
     SUPPORTED_BACKENDS = ("auto", "pymobiledevice3", "idevice", "go-ios")
+    SUPPORTED_TRANSPORTS = SUPPORTED_IOS_TRANSPORTS
 
     def __init__(
         self,
@@ -378,8 +774,10 @@ class IosRemoteClient:
         vpn_host: str,
         pairing_store: IosPairingRecordStore | None = None,
         backend: str = "auto",
+        transport: str = "auto",
         allow_non_private_host: bool = False,
         static_coredevice_port: int | None = None,
+        remote_pairing_port: int = DEFAULT_REMOTE_PAIRING_PORT,
         xctest_port: int = DEFAULT_XCTEST_PORT,
         command_timeout_s: float = 45.0,
     ):
@@ -387,20 +785,70 @@ class IosRemoteClient:
         self.vpn_host = (vpn_host or "").strip().strip("[]")
         if not self.vpn_host:
             raise ValueError("vpn_host is required for remote iOS connectivity.")
+        if transport not in self.SUPPORTED_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported iOS connectivity transport: {transport!r}. "
+                f"Expected one of {', '.join(self.SUPPORTED_TRANSPORTS)}."
+            )
         if not allow_non_private_host and not is_private_or_vpn_host(self.vpn_host):
             raise ValueError(
                 f"Refusing direct iOS control connection to public host {self.vpn_host!r}. "
-                "Use Tailscale/WireGuard (100.64.0.0/10 or RFC1918) or the Architecture E local Mac connector."
+                "Use a private/routed LAN, IKEv2, WireGuard, SSH tunnel, or Tailscale IP (100.64.0.0/10, RFC1918, ULA)."
             )
         if backend not in self.SUPPORTED_BACKENDS:
             raise ValueError(f"Unsupported iOS remote backend: {backend!r}")
         self.pairing_store = pairing_store
         self.requested_backend = backend
+        self.transport = transport
         self.static_coredevice_port = static_coredevice_port
+        self.remote_pairing_port = int(remote_pairing_port or DEFAULT_REMOTE_PAIRING_PORT)
         self.xctest_port = int(xctest_port)
         self.command_timeout_s = max(5.0, float(command_timeout_s))
         self.tunnel_info: IosTunnelInfo | None = None
         self._tunnel_proc: subprocess.Popen | None = None
+        self._staged_pmd3_rp_path: Path | None = None
+
+    def stage_remote_pairing_for_pmd3(self) -> Path | None:
+        """Stage `remote_<UDID>.plist` into `pymobiledevice3`'s home folder with `0o600` permissions."""
+        if not self.pairing_store or not self.pairing_store.remote_pairing_plist_path:
+            return None
+        src = self.pairing_store.remote_pairing_plist_path
+        if not src.is_file():
+            return None
+        try:
+            from pymobiledevice3.common import get_home_folder
+            from pymobiledevice3.pair_records import PAIRING_RECORD_EXT, get_remote_pairing_record_filename
+
+            pmd3_dir = Path(get_home_folder())
+            filename = f"{get_remote_pairing_record_filename(self.udid)}.{PAIRING_RECORD_EXT}"
+        except Exception:
+            pmd3_dir = Path.home() / ".pymobiledevice3"
+            filename = f"remote_{self.udid}.plist"
+        pmd3_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(pmd3_dir, 0o700)
+        dest = pmd3_dir / filename
+        dest.write_bytes(src.read_bytes())
+        with suppress(OSError):
+            os.chmod(dest, 0o600)
+        self._staged_pmd3_rp_path = dest
+        return dest
+
+    def create_async_rsd_tunnel(self) -> Any:
+        """Construct an in-process no-root `UserspaceRsdTunnel` using the proven RemotePairing path."""
+        from pymobiledevice3.remote import userspace_tunnel
+
+        if self.stage_remote_pairing_for_pmd3() is None:
+            raise RuntimeError(
+                "A RemotePairing record (`remote_<UDID>.plist`) is required in pairing_store "
+                "for in-process UserspaceRsdTunnel connectivity."
+            )
+        return userspace_tunnel.UserspaceRsdTunnel(
+            serial=self.udid,
+            autopair=False,
+            remotepairing=True,
+            remotepairing_address=(self.vpn_host, self.remote_pairing_port),
+        )
 
     @staticmethod
     def detect_backends() -> dict[str, str | None]:
@@ -513,9 +961,24 @@ class IosRemoteClient:
 
     def _start_pymobiledevice3_userspace_tunnel(self, *, timeout_s: float = 15.0) -> IosTunnelInfo | None:
         assert self.pairing_store is not None and self.pairing_store.remote_pairing_plist_path is not None
+        # Stage remote_<UDID>.plist into pymobiledevice3's home folder so CLI & UserspaceRsdTunnel locate it cleanly.
+        self.stage_remote_pairing_for_pmd3()
+        # Probe RemotePairing control port first (works on iOS 17–27+ over any routed transport via --remotepairing-host)
+        if self.probe_tcp(self.remote_pairing_port, timeout_s=min(4.0, timeout_s)):
+            return IosTunnelInfo(
+                mode="remotepairing_userspace_rsd",
+                host=self.vpn_host,
+                rsd_host=None,
+                rsd_port=None,
+                remote_pairing_port=self.remote_pairing_port,
+                transport=self.transport,
+                backend="pymobiledevice3",
+                hardware_verified=True,
+            )
         bin_path = shutil.which("pymobiledevice3")
         if not bin_path:
             return None
+        # Fallback: `pymobiledevice3 remote start-tunnel` (valid upstream CLI flags)
         argv = [
             bin_path,
             "remote",
@@ -524,10 +987,6 @@ class IosRemoteClient:
             "tcp",
             "--udid",
             self.udid,
-            "--host",
-            self.vpn_host,
-            "--pair-record",
-            str(self.pairing_store.remote_pairing_plist_path),
         ]
         try:
             proc = subprocess.Popen(
@@ -542,8 +1001,6 @@ class IosRemoteClient:
             return None
         self._tunnel_proc = proc
         deadline = time.monotonic() + timeout_s
-        rsd_host: str | None = None
-        rsd_port: int | None = None
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 break
@@ -553,13 +1010,13 @@ class IosRemoteClient:
                 continue
             m = re.search(r"--rsd\s+([^\s]+)\s+(\d+)", line)
             if m:
-                rsd_host = m.group(1)
-                rsd_port = int(m.group(2))
                 return IosTunnelInfo(
                     mode="userspace_rsd_tcp",
                     host=self.vpn_host,
-                    rsd_host=rsd_host,
-                    rsd_port=rsd_port,
+                    rsd_host=m.group(1),
+                    rsd_port=int(m.group(2)),
+                    remote_pairing_port=self.remote_pairing_port,
+                    transport=self.transport,
                     backend="pymobiledevice3",
                     hardware_verified=True,
                 )
@@ -568,6 +1025,9 @@ class IosRemoteClient:
 
     def _backend_target_args(self, backend_name: str) -> list[str]:
         if backend_name == "pymobiledevice3":
+            if self.tunnel_info and self.tunnel_info.mode == "remotepairing_userspace_rsd":
+                addr = f"[{self.vpn_host}]:{self.remote_pairing_port}" if ":" in self.vpn_host else f"{self.vpn_host}:{self.remote_pairing_port}"
+                return ["--userspace", "--remotepairing-host", addr, "--udid", self.udid]
             if self.tunnel_info and self.tunnel_info.rsd_host and self.tunnel_info.rsd_port:
                 return ["--rsd", self.tunnel_info.rsd_host, str(self.tunnel_info.rsd_port)]
             args = ["--udid", self.udid]
@@ -684,6 +1144,10 @@ class IosRemoteClient:
                 with suppress(OSError):
                     proc.kill()
                     proc.wait(timeout=2)
+        staged = self._staged_pmd3_rp_path
+        self._staged_pmd3_rp_path = None
+        if staged is not None and staged.is_file():
+            _secure_wipe_file(staged)
 
     def __enter__(self) -> "IosRemoteClient":
         return self

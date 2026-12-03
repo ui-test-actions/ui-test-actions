@@ -94,13 +94,64 @@ final class UitaXCTestRunner: XCTestCase {
         listener.cancel()
     }
 
-    private func handleConnection(_ conn: NWConnection) {
-        conn.start(queue: serverQueue)
-        readRequest(conn: conn, buffer: Data())
+    private static let protocolVersion = 2
+    private static let maxKeepAliveRequests = 256
+    private static let keepAliveIdleSeconds: TimeInterval = 60.0
+
+    private var runnerHash: String {
+        if let h = Bundle.main.infoDictionary?["UitaRunnerHash"] as? String, !h.isEmpty {
+            return h
+        }
+        if let h = Bundle(for: UitaXCTestRunner.self).infoDictionary?["UitaRunnerHash"] as? String, !h.isEmpty {
+            return h
+        }
+        return ""
     }
 
-    private func readRequest(conn: NWConnection, buffer: Data) {
+    private var runnerBundleId: String {
+        (Bundle.main.infoDictionary?["CFBundleIdentifier"] as? String) ?? ""
+    }
+
+    private var runnerBundleVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        conn.start(queue: serverQueue)
+        readRequest(conn: conn, buffer: Data(), handledCount: 0)
+    }
+
+    private func readRequest(conn: NWConnection, buffer: Data, handledCount: Int) {
+        var idleTimer: DispatchWorkItem?
+        if handledCount > 0 {
+            let timer = DispatchWorkItem { [weak conn] in
+                conn?.cancel()
+            }
+            idleTimer = timer
+            serverQueue.asyncAfter(deadline: .now() + Self.keepAliveIdleSeconds, execute: timer)
+        }
+
+        // Check if a complete pipelined/buffered request is already in `buffer`.
+        if let parsed = Self.tryParseHTTPRequest(from: buffer) {
+            idleTimer?.cancel()
+            if parsed.invalid {
+                conn.cancel()
+                return
+            }
+            self.dispatchHTTP(
+                conn: conn,
+                method: parsed.method,
+                target: parsed.target,
+                headers: parsed.headers,
+                body: parsed.body,
+                remainder: parsed.remainder,
+                handledCount: handledCount
+            )
+            return
+        }
+
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] chunk, _, isComplete, error in
+            idleTimer?.cancel()
             guard let self = self else {
                 conn.cancel()
                 return
@@ -113,43 +164,73 @@ final class UitaXCTestRunner: XCTestCase {
                 conn.cancel()
                 return
             }
-            if let headerRange = data.range(of: Data("\r\n\r\n".utf8)) {
-                let headerData = data.subdata(in: 0..<headerRange.lowerBound)
-                let bodyStart = headerRange.upperBound
-                let headerStr = String(data: headerData, encoding: .utf8) ?? ""
-                let lines = headerStr.components(separatedBy: "\r\n")
-                var contentLength = 0
-                var headers: [String: String] = [:]
-                for line in lines.dropFirst() {
-                    if let idx = line.firstIndex(of: ":") {
-                        let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                        let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                        if k == "content-length" {
-                            guard headers[k] == nil, let n = Int(v), n >= 0, n <= 1_048_576 - bodyStart else {
-                                conn.cancel()
-                                return
-                            }
-                            contentLength = n
-                        }
-                        headers[k] = v
-                    }
-                }
-                if data.count - bodyStart >= contentLength {
-                    let body = data.subdata(in: bodyStart..<(bodyStart + contentLength))
-                    let reqLine = lines.first ?? "GET / HTTP/1.1"
-                    let parts = reqLine.split(separator: " ")
-                    let method = parts.count > 0 ? String(parts[0]) : "GET"
-                    let target = parts.count > 1 ? String(parts[1]) : "/"
-                    self.dispatchHTTP(conn: conn, method: method, target: target, headers: headers, body: body)
+            if let parsed = Self.tryParseHTTPRequest(from: data) {
+                if parsed.invalid {
+                    conn.cancel()
                     return
                 }
+                self.dispatchHTTP(
+                    conn: conn,
+                    method: parsed.method,
+                    target: parsed.target,
+                    headers: parsed.headers,
+                    body: parsed.body,
+                    remainder: parsed.remainder,
+                    handledCount: handledCount
+                )
+                return
             }
             if isComplete || error != nil {
                 conn.cancel()
                 return
             }
-            self.readRequest(conn: conn, buffer: data)
+            self.readRequest(conn: conn, buffer: data, handledCount: handledCount)
         }
+    }
+
+    private struct ParsedHTTPRequest {
+        let invalid: Bool
+        let method: String
+        let target: String
+        let headers: [String: String]
+        let body: Data
+        let remainder: Data
+    }
+
+    private static func tryParseHTTPRequest(from data: Data) -> ParsedHTTPRequest? {
+        guard let headerRange = data.range(of: Data("\r\n\r\n".utf8)) else {
+            return nil
+        }
+        let headerData = data.subdata(in: 0..<headerRange.lowerBound)
+        let bodyStart = headerRange.upperBound
+        let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+        let lines = headerStr.components(separatedBy: "\r\n")
+        var contentLength = 0
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                if k == "content-length" {
+                    guard headers[k] == nil, let n = Int(v), n >= 0, n <= 1_048_576 - bodyStart else {
+                        return ParsedHTTPRequest(invalid: true, method: "", target: "", headers: [:], body: Data(), remainder: Data())
+                    }
+                    contentLength = n
+                }
+                headers[k] = v
+            }
+        }
+        guard data.count - bodyStart >= contentLength else {
+            return nil
+        }
+        let bodyEnd = bodyStart + contentLength
+        let body = data.subdata(in: bodyStart..<bodyEnd)
+        let remainder = bodyEnd < data.count ? data.subdata(in: bodyEnd..<data.count) : Data()
+        let reqLine = lines.first ?? "GET / HTTP/1.1"
+        let parts = reqLine.split(separator: " ")
+        let method = parts.count > 0 ? String(parts[0]) : "GET"
+        let target = parts.count > 1 ? String(parts[1]) : "/"
+        return ParsedHTTPRequest(invalid: false, method: method, target: target, headers: headers, body: body, remainder: remainder)
     }
 
     private func verifyToken(_ headers: [String: String]) -> Bool {
@@ -164,18 +245,51 @@ final class UitaXCTestRunner: XCTestCase {
         return diff == 0
     }
 
-    private func sendJSON(_ conn: NWConnection, status: Int, object: [String: Any]) {
+    private func sendJSON(
+        _ conn: NWConnection,
+        status: Int,
+        object: [String: Any],
+        keepAlive: Bool = false,
+        remainder: Data = Data(),
+        handledCount: Int = 0
+    ) {
         let body = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
-        sendRaw(conn, status: status, contentType: "application/json", body: body)
+        sendRaw(
+            conn,
+            status: status,
+            contentType: "application/json",
+            body: body,
+            keepAlive: keepAlive,
+            remainder: remainder,
+            handledCount: handledCount
+        )
     }
 
-    private func sendRaw(_ conn: NWConnection, status: Int, contentType: String, body: Data) {
+    private func sendRaw(
+        _ conn: NWConnection,
+        status: Int,
+        contentType: String,
+        body: Data,
+        keepAlive: Bool = false,
+        remainder: Data = Data(),
+        handledCount: Int = 0
+    ) {
         let reason = status == 200 ? "OK" : (status == 401 ? "Unauthorized" : (status == 404 ? "Not Found" : "Error"))
-        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let canKeepAlive = keepAlive && status == 200 && !shouldStop && (handledCount + 1) < Self.maxKeepAliveRequests
+        let connHeader = canKeepAlive
+            ? "Connection: keep-alive\r\nKeep-Alive: timeout=\(Int(Self.keepAliveIdleSeconds)), max=\(Self.maxKeepAliveRequests)"
+            : "Connection: close"
+        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n\(connHeader)\r\n\r\n"
         var packet = Data(head.utf8)
         packet.append(body)
-        conn.send(content: packet, completion: .contentProcessed { _ in
-            conn.cancel()
+        conn.send(content: packet, completion: .contentProcessed { [weak self] sendErr in
+            guard let self = self, canKeepAlive, sendErr == nil else {
+                conn.cancel()
+                return
+            }
+            self.serverQueue.async {
+                self.readRequest(conn: conn, buffer: remainder, handledCount: handledCount + 1)
+            }
         })
     }
 
@@ -195,10 +309,15 @@ final class UitaXCTestRunner: XCTestCase {
         method: String,
         target: String,
         headers: [String: String],
-        body: Data
+        body: Data,
+        remainder: Data,
+        handledCount: Int
     ) {
+        let clientWantsClose = (headers["connection"] ?? "").lowercased().contains("close")
+        let keepAlive = !clientWantsClose
+
         if !verifyToken(headers) {
-            sendJSON(conn, status: 401, object: ["ok": false, "error": "unauthorized"])
+            sendJSON(conn, status: 401, object: ["ok": false, "error": "unauthorized"], keepAlive: false)
             return
         }
         let (path, query) = parseQuery(target)
@@ -206,16 +325,28 @@ final class UitaXCTestRunner: XCTestCase {
 
         if path == "/health" {
             let up = Int(Date().timeIntervalSince(startTime) * 1000)
-            sendJSON(conn, status: 200, object: [
-                "ok": true,
-                "engine": "ios_xctest",
-                "uptime_ms": up,
-            ])
+            sendJSON(
+                conn,
+                status: 200,
+                object: [
+                    "ok": true,
+                    "engine": "ios_xctest",
+                    "protocol_version": Self.protocolVersion,
+                    "keep_alive": true,
+                    "runner_hash": runnerHash,
+                    "bundle_id": runnerBundleId,
+                    "bundle_version": runnerBundleVersion,
+                    "uptime_ms": up,
+                ],
+                keepAlive: keepAlive,
+                remainder: remainder,
+                handledCount: handledCount
+            )
             return
         }
         if path == "/shutdown" {
             shouldStop = true
-            sendJSON(conn, status: 200, object: ["ok": true, "closing": true])
+            sendJSON(conn, status: 200, object: ["ok": true, "closing": true], keepAlive: false)
             return
         }
 
@@ -234,16 +365,57 @@ final class UitaXCTestRunner: XCTestCase {
                 let extraRaw = query["extra_bundles"] ?? ""
                 let extraBundles = extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles, budgetMs: budgetMs)
-                self.sendJSON(conn, status: 200, object: payload)
+                self.sendJSON(conn, status: 200, object: payload, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("GET", "/screenshot"):
-                let png = XCUIScreen.main.screenshot().pngRepresentation
-                self.sendRaw(conn, status: 200, contentType: "image/png", body: png)
+                let fmt = (query["format"] ?? "png").lowercased()
+                let rawScale = Double(query["scale"] ?? "1.0") ?? 1.0
+                let scale = max(0.25, min(1.0, rawScale))
+                let rawQuality = Double(query["quality"] ?? "80") ?? 80.0
+                let quality = CGFloat(max(20.0, min(98.0, rawQuality)) / 100.0)
+                let shot = XCUIScreen.main.screenshot()
+                if fmt == "jpeg" || fmt == "jpg" {
+                    var img = shot.image
+                    if scale < 0.99 {
+                        let targetSize = CGSize(
+                            width: max(1, round(img.size.width * CGFloat(scale))),
+                            height: max(1, round(img.size.height * CGFloat(scale)))
+                        )
+                        let rendererFormat = UIGraphicsImageRendererFormat()
+                        rendererFormat.scale = 1.0
+                        let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
+                        img = renderer.image { _ in
+                            img.draw(in: CGRect(origin: .zero, size: targetSize))
+                        }
+                    }
+                    if let jpg = img.jpegData(compressionQuality: quality) {
+                        self.sendRaw(conn, status: 200, contentType: "image/jpeg", body: jpg, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                    } else {
+                        self.sendRaw(conn, status: 200, contentType: "image/png", body: shot.pngRepresentation, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                    }
+                } else if scale < 0.99 {
+                    let img = shot.image
+                    let targetSize = CGSize(
+                        width: max(1, round(img.size.width * CGFloat(scale))),
+                        height: max(1, round(img.size.height * CGFloat(scale)))
+                    )
+                    let rendererFormat = UIGraphicsImageRendererFormat()
+                    rendererFormat.scale = 1.0
+                    let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
+                    let resized = renderer.image { _ in
+                        img.draw(in: CGRect(origin: .zero, size: targetSize))
+                    }
+                    let png = resized.pngData() ?? shot.pngRepresentation
+                    self.sendRaw(conn, status: 200, contentType: "image/png", body: png, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                } else {
+                    let png = shot.pngRepresentation
+                    self.sendRaw(conn, status: 200, contentType: "image/png", body: png, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                }
 
             case ("POST", "/tap"):
                 guard let x = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
                       let y = jsonBody["y"] as? Double ?? (jsonBody["y"] as? Int).map(Double.init) else {
-                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing x/y"])
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing x/y"], keepAlive: false)
                     return
                 }
                 let t0 = Date()
@@ -258,24 +430,22 @@ final class UitaXCTestRunner: XCTestCase {
                 var targetBundleUsed = effectiveBundleId.isEmpty ? "com.apple.springboard" : effectiveBundleId
                 var injectedSequences = 1
                 var matchedModal: [String: Any]? = nil
+                var modalCheckMs = 0.0
 
-                // For single taps inside an active modal (UIAlertController / sheet / dialog / popover),
-                // activate the exact XCUIElement button directly rather than tapping a SpringBoard
-                // screen coordinate. Calling springboard.coordinate(...).tap() while an in-app
-                // UIAlertController is presented can trigger XCTest's automatic UI-interruption
-                // handler (dismissing the alert) followed by a second tap at the same (x, y) on the
-                // uncovered underlying screen.
                 // When target explicitly reports in_modal == false, skip modal queries and dispatch
                 // directly via SpringBoard screen coordinates so externally-launched Compose/UIKit
-                // apps reliably receive taps without XCTest quiescence drops.
+                // apps reliably receive taps without XCTest quiescence drops or 8x modal IPC overhead.
                 let explicitNonModal = (targetInfo?["in_modal"] as? Bool) == false
-                if duration < 0.15 && count == 1 && !explicitNonModal,
-                   let modalMatch = self.findModalButton(
-                       bundleId: effectiveBundleId,
-                       x: x,
-                       y: y,
-                       target: targetInfo
-                   ) {
+                let tModal = Date()
+                let modalMatch: ModalButtonMatch? = (duration < 0.15 && count == 1 && !explicitNonModal)
+                    ? self.findModalButton(bundleId: effectiveBundleId, x: x, y: y, target: targetInfo)
+                    : nil
+                if !explicitNonModal {
+                    modalCheckMs = round(Date().timeIntervalSince(tModal) * 1000.0 * 100.0) / 100.0
+                }
+
+                let tDispatch = Date()
+                if let modalMatch = modalMatch {
                     modalMatch.button.tap()
                     dispatchMethod = "xcui_modal_element_tap"
                     targetBundleUsed = modalMatch.bundleId
@@ -304,6 +474,7 @@ final class UitaXCTestRunner: XCTestCase {
                         injectedSequences = 1
                     }
                 }
+                let dispatchMs = round(Date().timeIntervalSince(tDispatch) * 1000.0 * 100.0) / 100.0
                 let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
                 var resp: [String: Any] = [
                     "ok": true,
@@ -313,36 +484,42 @@ final class UitaXCTestRunner: XCTestCase {
                     "injected_touch_sequences": injectedSequences,
                     "dispatch_method": dispatchMethod,
                     "target_bundle_id": targetBundleUsed,
+                    "modal_check_ms": modalCheckMs,
+                    "dispatch_ms": dispatchMs,
                     "elapsed_ms": elapsedMs,
                 ]
                 if let mm = matchedModal {
                     resp["matched_modal"] = mm
                 }
-                self.sendJSON(conn, status: 200, object: resp)
+                self.sendJSON(conn, status: 200, object: resp, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("POST", "/drag"):
                 guard let x1 = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
                       let y1 = jsonBody["y"] as? Double ?? (jsonBody["y"] as? Int).map(Double.init),
                       let x2 = jsonBody["end_x"] as? Double ?? (jsonBody["end_x"] as? Int).map(Double.init),
                       let y2 = jsonBody["end_y"] as? Double ?? (jsonBody["end_y"] as? Int).map(Double.init) else {
-                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing drag coordinates"])
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing drag coordinates"], keepAlive: false)
                     return
                 }
+                let t0 = Date()
                 let hold = jsonBody["hold"] as? Double ?? 0.05
                 let (start, _, _) = self.screenCoordinate(x: x1, y: y1, bundleId: self.defaultBundleId)
                 let (end, _, _) = self.screenCoordinate(x: x2, y: y2, bundleId: self.defaultBundleId)
                 start.press(forDuration: max(0.05, hold), thenDragTo: end)
-                self.sendJSON(conn, status: 200, object: ["ok": true])
+                let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
+                self.sendJSON(conn, status: 200, object: ["ok": true, "elapsed_ms": elapsedMs], keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("POST", "/type"):
                 guard let text = jsonBody["text"] as? String else {
-                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing text"])
+                    self.sendJSON(conn, status: 400, object: ["ok": false, "error": "missing text"], keepAlive: false)
                     return
                 }
+                let t0 = Date()
                 let bundleId = (jsonBody["bundle_id"] as? String) ?? self.defaultBundleId
                 let app = bundleId.isEmpty ? XCUIApplication() : XCUIApplication(bundleIdentifier: bundleId)
                 app.typeText(text)
-                self.sendJSON(conn, status: 200, object: ["ok": true])
+                let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
+                self.sendJSON(conn, status: 200, object: ["ok": true, "elapsed_ms": elapsedMs], keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("POST", "/button"):
                 let name = (jsonBody["name"] as? String ?? "home").lowercased()
@@ -356,7 +533,7 @@ final class UitaXCTestRunner: XCTestCase {
                     XCUIDevice.shared.press(.volumeDown)
                 }
                 #endif
-                self.sendJSON(conn, status: 200, object: ["ok": true, "name": name])
+                self.sendJSON(conn, status: 200, object: ["ok": true, "name": name], keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("POST", "/orientation"):
                 let orient = (jsonBody["orientation"] as? String ?? "portrait").lowercased()
@@ -367,10 +544,10 @@ final class UitaXCTestRunner: XCTestCase {
                 case "reverse_portrait": XCUIDevice.shared.orientation = .portraitUpsideDown
                 default: break
                 }
-                self.sendJSON(conn, status: 200, object: ["ok": true, "orientation": orient])
+                self.sendJSON(conn, status: 200, object: ["ok": true, "orientation": orient], keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             default:
-                self.sendJSON(conn, status: 404, object: ["ok": false, "error": "not_found"])
+                self.sendJSON(conn, status: 404, object: ["ok": false, "error": "not_found"], keepAlive: false)
             }
         }
     }
