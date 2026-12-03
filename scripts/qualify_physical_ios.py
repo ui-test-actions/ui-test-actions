@@ -941,12 +941,18 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                 # --- RSD Service Discovery ---
-                services = sorted(getattr(rsd, "services", {}).keys())
+                peer_info_dict = getattr(rsd, "peer_info", None) or {}
+                raw_services = peer_info_dict.get("Services") if isinstance(peer_info_dict, dict) else None
+                if not isinstance(raw_services, dict):
+                    raw_services = getattr(rsd, "services", None) or {}
+                services = sorted(str(k) for k in raw_services.keys())
                 report["stage_b"]["checks"]["rsd_service_discovery"] = {
                     "ok": len(services) > 0,
                     "service_count": len(services),
                     "has_dvt": any("instruments" in s.lower() or "dvt" in s.lower() for s in services),
                     "has_testmanagerd": any("testmanagerd" in s.lower() for s in services),
+                    "has_installation_proxy": any("installation_proxy" in s.lower() for s in services),
+                    "has_mobile_image_mounter": any("mobile_image_mounter" in s.lower() for s in services),
                     "sample_services": services[:25],
                 }
 
@@ -955,15 +961,23 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 try:
                     await asyncio.wait_for(mobile_image_mounter.auto_mount(rsd), timeout=90.0)
                     ddi_res["ok"] = True
+                    ddi_res["already_mounted"] = False
                 except Exception as exc:
-                    ddi_res["error_type"] = type(exc).__name__
-                    ddi_res["error"] = redact_remote_secrets(str(exc))
-                    ddi_res["classification"] = classify_ios_remote_error(str(exc))
+                    if type(exc).__name__ == "AlreadyMountedError" or "already mounted" in str(exc).lower():
+                        ddi_res["ok"] = True
+                        ddi_res["already_mounted"] = True
+                    else:
+                        ddi_res["error_type"] = type(exc).__name__
+                        ddi_res["error"] = redact_remote_secrets(str(exc))
+                        ddi_res["classification"] = classify_ios_remote_error(str(exc))
                 report["stage_b"]["checks"]["ddi_or_cryptex_mount"] = ddi_res
 
                 if connectivity_only:
                     # Lightweight connectivity-only mode avoids capturing personal screen pixels or syslog.
-                    report["stage_b"]["ok"] = report["stage_b"]["checks"]["rsd_service_discovery"]["ok"]
+                    report["stage_b"]["ok"] = (
+                        report["stage_b"]["checks"]["rsd_service_discovery"]["ok"]
+                        and report["stage_b"]["checks"]["ddi_or_cryptex_mount"]["ok"]
+                    )
                     report["ok"] = report["stage_a"]["ok"] and report["stage_b"]["ok"]
                     return report
 
