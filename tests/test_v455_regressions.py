@@ -99,6 +99,24 @@ class UnreadableTypingTests(unittest.TestCase):
         self.assertEqual(failure.exception.details["reason"], "unchanged")
         self.assertEqual(failure.exception.details["field_value"], "Enter test text")
 
+    def test_a_fresh_read_of_bullets_stays_unverified(self):
+        # v4.5.6: a Compose secure field is not marked as a password, so its value is bullets. When only the fresh
+        # read saw it, v4.5.5 reported the correctly typed passphrase as a mismatch (Kira workspace step 51).
+        driver = simulator()
+        reads = {"n": 0}
+
+        def observe(*, force_oneshot=False, timeout=10.0):
+            reads["n"] += 1
+            if force_oneshot:
+                return screen("\u2022" * 18)
+            if reads["n"] == 1:
+                return screen("")
+            raise CommandError("driver_timeout", "busy", 504)
+        driver.observe = unittest.mock.Mock(side_effect=observe)
+        result = driver.execute("text.insert", {"text": "not-the-passphrase", "method": "native",
+                                                "_target_resource_id": "model.endpoint"})
+        self.assertEqual(result, {"method": "native", "text_verification": "unverified"})
+
 
 if __name__ == "__main__":
     unittest.main()

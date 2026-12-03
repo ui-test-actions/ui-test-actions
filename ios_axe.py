@@ -934,6 +934,11 @@ class AxeSimulator:
             value, prior = fresh[target], (before or {}).get(target)
             if text in value and value != prior:
                 return "verified"
+        if fresh is not None and target in fresh and _masked(fresh[target]) and not _masked(text):
+            # A secure field Compose does not mark as one shows bullets, which cannot show the text (#61). The fresh
+            # read must apply the same rule as the reads above (v4.5.5 reported a correctly typed passphrase as a
+            # mismatch when only the fresh read could see the field).
+            return "unverified"
         if fresh is not None and target in fresh:
             # The fresh read found the field without the text. It decides even when every earlier read failed:
             # those failures used to fall through to "unverified" (#75: an unfocused tap left the placeholder).
