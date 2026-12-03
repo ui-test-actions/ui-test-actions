@@ -67,24 +67,37 @@ def _extract_bundle_id(app_id: str, team_id: str) -> tuple[str, bool]:
 def parse_mobileprovision_bytes(raw: bytes, *, source_path: Path | None = None) -> dict[str, Any]:
     """Parse raw `.mobileprovision` CMS bytes (or already-decoded XML plist bytes) into metadata."""
     plist_bytes: bytes | None = None
-    if raw.lstrip().startswith(b"<?xml") or raw.lstrip().startswith(b"bplist"):
+    stripped = raw.lstrip()
+    if stripped.startswith(b"<?xml") or stripped.startswith(b"bplist"):
         plist_bytes = raw
     else:
-        # Try macOS `security cms -D`, with pure-Python XML extraction fallback for cross-platform unit tests.
-        if shutil.which("security"):
-            proc = subprocess.run(
-                ["security", "cms", "-D"],
-                input=raw,
-                capture_output=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                plist_bytes = proc.stdout
-        if plist_bytes is None:
-            start = raw.find(b"<?xml")
-            end = raw.find(b"</plist>")
-            if start >= 0 and end > start:
-                plist_bytes = raw[start : end + len(b"</plist>")]
+        # Apple `.mobileprovision` files embed cleartext XML plist bytes directly inside the CMS
+        # SignedData envelope; extract cleanly without spawning a blocking macOS `security` process.
+        start = raw.find(b"<?xml")
+        end = raw.find(b"</plist>")
+        if start >= 0 and end > start:
+            plist_bytes = raw[start : end + len(b"</plist>")]
+        elif shutil.which("security"):
+            tmp_cms: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile("wb", suffix=".mobileprovision", delete=False) as tf:
+                    tf.write(raw)
+                    tmp_cms = Path(tf.name)
+                proc = subprocess.run(
+                    ["security", "cms", "-D", "-i", str(tmp_cms)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    plist_bytes = proc.stdout
+            except subprocess.TimeoutExpired:
+                plist_bytes = None
+            finally:
+                if tmp_cms is not None and tmp_cms.exists():
+                    with suppress(OSError):
+                        tmp_cms.unlink()
     if not plist_bytes:
         raise ValueError(f"Could not decode provisioning profile CMS payload{f' ({source_path})' if source_path else ''}.")
 
