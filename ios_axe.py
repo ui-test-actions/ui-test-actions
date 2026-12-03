@@ -943,7 +943,12 @@ class AxeSimulator:
             value, prior = fresh[target], (before or {}).get(target)
             if text in value and value != prior:
                 return "verified"
-        if target_seen and after is not None and target in after:
+        if fresh is not None and target in fresh:
+            # The fresh read found the field without the text. It decides even when every earlier read failed:
+            # those failures used to fall through to "unverified" (#75: an unfocused tap left the placeholder).
+            value, prior = fresh[target], (before or {}).get(target)
+            field, reason = target, "unchanged" if prior is not None and value == prior else "different"
+        elif target_seen and after is not None and target in after:
             value, prior = after[target], (before or {}).get(target)
             field, reason = target, "unchanged" if prior is not None and value == prior else "different"
         elif changed and not target_seen:
