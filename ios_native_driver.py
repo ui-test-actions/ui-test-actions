@@ -508,6 +508,7 @@ class NativeIos27Session:
         timeout_s: float = 8.0,
         include_raw_captions: bool = False,
         expected_markers: tuple[str, ...] = (),
+        min_marker_matches: int = 1,
     ) -> dict[str, Any]:
         """Diagnostic runner-free focus-walk via `AccessibilityAudit` (NOT a full atomic snapshot).
 
@@ -550,8 +551,9 @@ class NativeIos27Session:
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
             if expected_markers:
+                req = max(1, int(min_marker_matches))
                 out["expected_markers_matched"] = matched_markers
-                out["fixture_marker_verified"] = len(matched_markers) > 0
+                out["fixture_marker_verified"] = len(matched_markers) >= req
             if include_raw_captions:
                 out["elements"] = raw_elements
             return out

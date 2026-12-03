@@ -637,14 +637,111 @@ class TestV51IosImprovements(unittest.TestCase):
                 sess.inspect_accessibility_audit(
                     max_elements=5,
                     timeout_s=2.0,
-                    expected_markers=("BEFORE",),
+                    expected_markers=("BEFORE · Ready for input", "Swipe row 1", "Swipe row 2"),
+                    min_marker_matches=2,
                 )
             )
             self.assertTrue(res["ok"])
             self.assertTrue(res["raw_captions_omitted"])
-            self.assertTrue(res["fixture_marker_verified"])
+            # Only 1 marker present ("BEFORE · Ready for input"), so min_marker_matches=2 MUST reject!
+            self.assertFalse(res["fixture_marker_verified"])
             self.assertNotIn("elements", res)
             self.assertNotIn("Private SMS", json.dumps(res))
+
+    def test_native_benchmark_fails_closed_on_empty_proclist_or_missing_ax_audit(self):
+        class _FakeDvtProvider:
+            def __init__(self, _rsd):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class _FakeProcessControl:
+            killed: list[int] = []
+
+            def __init__(self, _dvt):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            async def launch(self, _bid):
+                return 4242
+
+            async def kill(self, pid):
+                type(self).killed.append(pid)
+
+        class _EmptyProcListDeviceInfo:
+            def __init__(self, _dvt):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            async def proclist(self):
+                return []
+
+        class _AliveProcListDeviceInfo(_EmptyProcListDeviceInfo):
+            async def proclist(self):
+                return [{"pid": 4242, "name": "LiveUIFixture"}]
+
+        class _FakeRsdNoAx:
+            product_version = "27.0.1"
+            peer_info = {"Services": {ios_native_driver.RSD_SVC_SCREEN_CAPTURE: {}}}
+
+        fake_dvt_mod = types.ModuleType("pymobiledevice3.services.dvt.instruments.dvt_provider")
+        fake_dvt_mod.DvtProvider = _FakeDvtProvider
+        fake_pc_mod = types.ModuleType("pymobiledevice3.services.dvt.instruments.process_control")
+        fake_pc_mod.ProcessControl = _FakeProcessControl
+        fake_di_mod = types.ModuleType("pymobiledevice3.services.dvt.instruments.device_info")
+        fake_di_mod.DeviceInfo = _EmptyProcListDeviceInfo
+        fake_inst = types.ModuleType("pymobiledevice3.services.dvt.instruments")
+        fake_inst.dvt_provider = fake_dvt_mod
+        fake_inst.process_control = fake_pc_mod
+        fake_inst.device_info = fake_di_mod
+
+        mods = {
+            "pymobiledevice3": types.ModuleType("pymobiledevice3"),
+            "pymobiledevice3.services": types.ModuleType("pymobiledevice3.services"),
+            "pymobiledevice3.services.dvt": types.ModuleType("pymobiledevice3.services.dvt"),
+            "pymobiledevice3.services.dvt.instruments": fake_inst,
+            "pymobiledevice3.services.dvt.instruments.dvt_provider": fake_dvt_mod,
+            "pymobiledevice3.services.dvt.instruments.process_control": fake_pc_mod,
+            "pymobiledevice3.services.dvt.instruments.device_info": fake_di_mod,
+        }
+        with mock.patch.dict(sys.modules, mods), tempfile.TemporaryDirectory() as td:
+            # 1. Empty proclist MUST fail closed and never capture screenshot or send HID
+            rep1 = asyncio.run(
+                qualify_physical_ios._run_native_ios27_benchmark(
+                    _FakeRsdNoAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                )
+            )
+            self.assertFalse(rep1["ok"])
+            self.assertFalse(rep1["checks"]["fixture_foreground"]["ok"])
+            self.assertNotIn("coredevice_screenshot", rep1["checks"])
+            self.assertNotIn("universal_hid_session", rep1["checks"])
+
+            # 2. Alive PID but missing ax_audit on dev.uitest.fixture MUST also fail closed
+            fake_di_mod.DeviceInfo = _AliveProcListDeviceInfo
+            rep2 = asyncio.run(
+                qualify_physical_ios._run_native_ios27_benchmark(
+                    _FakeRsdNoAx(), Path(td), target_bid="dev.uitest.fixture", allow_arbitrary_foreground=False
+                )
+            )
+            self.assertFalse(rep2["ok"])
+            self.assertFalse(rep2["checks"]["fixture_foreground"]["ok"])
+            self.assertIn("ax_audit", rep2["checks"]["fixture_foreground"]["error"])
+            self.assertNotIn("coredevice_screenshot", rep2["checks"])
+            self.assertNotIn("universal_hid_session", rep2["checks"])
 
 
 if __name__ == "__main__":

@@ -222,32 +222,43 @@ async def _run_native_ios27_benchmark(
                 if not fg_pid or int(fg_pid) <= 0:
                     raise RuntimeError(f"Fixture launch returned invalid PID {fg_pid!r}")
                 await asyncio.sleep(0.8)
-                # Verify the launched process is still alive in the device process table before capture/HID!
-                pid_alive = True
+                # Fail-closed verification: launched PID MUST appear in the device process table before capture/HID!
+                pid_alive = False
                 try:
                     async with dvt_device_info.DeviceInfo(dvt_fg) as dinfo_svc:
                         procs = await asyncio.wait_for(dinfo_svc.proclist(), timeout=10.0)
-                    if isinstance(procs, list) and procs:
-                        pid_alive = any(int(p.get("pid", -1)) == int(fg_pid) for p in procs if isinstance(p, dict))
+                    if isinstance(procs, list):
+                        pid_alive = any(
+                            isinstance(p, dict) and p.get("pid") is not None and int(p.get("pid")) == int(fg_pid)
+                            for p in procs
+                        )
                 except Exception:
                     pid_alive = False
                 if not pid_alive:
-                    raise RuntimeError(f"Launched fixture PID {fg_pid} is not running in device proclist.")
+                    raise RuntimeError(f"Launched fixture PID {fg_pid} could not be verified alive in device proclist.")
 
-            # When running against the built-in LiveUIFixture and ax_audit is available, verify foreground
-            # accessibility content belongs to the fixture BEFORE any screenshot capture or HID dispatch!
+            # Fail-closed foreground content verification before any screenshot capture or HID dispatch:
+            # For the built-in LiveUIFixture, require AccessibilityAudit to observe at least 2 distinct
+            # fixture-specific markers (never single generic words, and never silently skip when ax_audit is absent).
             fg_marker_verified: bool | None = None
-            if target_bid == "dev.uitest.fixture" and native.capabilities.get("ax_audit"):
+            if target_bid == "dev.uitest.fixture" and not allow_arbitrary_foreground:
+                if not native.capabilities.get("ax_audit"):
+                    raise RuntimeError(
+                        "Cannot verify LiveUIFixture foreground ownership because AccessibilityAudit (ax_audit) "
+                        "is unavailable on this device; refusing runner-free screenshot and HID input "
+                        "(pass --allow-arbitrary-foreground to override)."
+                    )
                 ax_precheck = await native.inspect_accessibility_audit(
                     max_elements=15,
                     timeout_s=10.0,
                     include_raw_captions=False,
-                    expected_markers=("BEFORE", "AFTER", "Swipe row", "Apply change"),
+                    expected_markers=("BEFORE · Ready for input", "Swipe row 1", "Swipe row 2"),
+                    min_marker_matches=2,
                 )
                 fg_marker_verified = bool(ax_precheck.get("fixture_marker_verified"))
                 if not fg_marker_verified:
                     raise RuntimeError(
-                        "Foreground screen did not match LiveUIFixture markers in AccessibilityAudit; "
+                        "Foreground screen did not match >=2 LiveUIFixture-specific markers in AccessibilityAudit; "
                         "refusing runner-free screenshot and HID input to avoid touching an unintended app or system sheet."
                     )
 
