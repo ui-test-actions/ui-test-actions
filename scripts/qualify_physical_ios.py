@@ -475,6 +475,21 @@ async def _connect_tcp_lockdown_resilient(
 
 
 DEFAULT_REMOTE_PAIRING_PORT = 49152
+DEFAULT_REMOTE_XCTEST_PORT = 58199  # Inside 49152-65535 so existing RemotePairing Tailscale ACL covers Stage C!
+
+
+def _png_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Parse (width, height) from a PNG IHDR header without external dependencies."""
+    if not raw or len(raw) < 24 or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    if raw[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", raw[16:24])
+    return (int(w), int(h)) if w > 0 and h > 0 else None
+
+
+def _elapsed_ms(t0: float) -> float:
+    return round((time.monotonic() - t0) * 1000.0, 1)
 
 
 async def _probe_remotepairing_endpoint(
@@ -637,6 +652,8 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
         elif "B" in stages_requested:
             stages_requested.add("A")
 
+    run_t0 = time.monotonic()
+    perf: dict[str, Any] = {}
     report: dict[str, Any] = {
         "vpn_host_masked": _mask_ip(vpn_host),
         "requested_stage": args.stage,
@@ -644,6 +661,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
         "stage_a": {"ran": False, "ok": False, "checks": {}},
         "stage_b": {"ran": False, "ok": False, "checks": {}},
         "stage_c": {"ran": False, "ok": False, "checks": {}},
+        "performance_ms": perf,
         "ok": False,
     }
 
@@ -691,6 +709,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
             # whereas RemotePairing (:49152) answers over Tailscale and exposes all RSD + Lockdown-over-RSD services.
             if staged_home_rp is not None:
                 rp_attempt: dict[str, Any] = {"ok": False, "port": rp_port, "host_family": _ip_family_label(vpn_host)}
+                t_conn = time.monotonic()
                 try:
                     rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
                         serial=udid,
@@ -699,7 +718,9 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                         remotepairing_address=(vpn_host, rp_port),
                     )
                     rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=30.0)
+                    perf["rsd_connect_ms"] = _elapsed_ms(t_conn)
                     rp_attempt["ok"] = True
+                    rp_attempt["connect_ms"] = perf["rsd_connect_ms"]
                     rp_attempt["rsd_udid"] = _mask_udid(str(getattr(rsd, "udid", udid)))
                     rp_attempt["rsd_product_version"] = getattr(rsd, "product_version", None)
                     service_provider = rsd
@@ -828,26 +849,72 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
             }
             report["stage_a"]["checks"]["device_info"] = {"ok": bool(dev_info.get("ProductVersion")), "info": dev_info}
 
-            # List installed apps + install signed IPA directly
+            # List installed apps + install signed IPA directly (+ optional v1 -> v2 update check)
+            installed_target_bid = (args.target_bundle_id or "").strip()
+            installed_runner_bid = (args.runner_bundle_id or "").strip()
             async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
+                t_list = time.monotonic()
                 apps_before = await installer.get_apps(application_type="User")
-                report["stage_a"]["checks"]["list_apps"] = {"ok": True, "user_app_count": len(apps_before)}
+                perf["list_apps_ms"] = _elapsed_ms(t_list)
+                report["stage_a"]["checks"]["list_apps"] = {
+                    "ok": True,
+                    "user_app_count": len(apps_before),
+                    "elapsed_ms": perf["list_apps_ms"],
+                }
 
                 if args.app_ipa:
                     ipa_meta = validate_ipa_archive(args.app_ipa)
-                    target_bid = args.target_bundle_id or ipa_meta["bundle_id"]
-                    await installer.install_from_local(args.app_ipa)
+                    target_bid = installed_target_bid or ipa_meta["bundle_id"]
+                    installed_target_bid = target_bid
+                    t_inst = time.monotonic()
+                    await installer.install_from_local(Path(args.app_ipa))
+                    perf["ipa_v1_install_ms"] = _elapsed_ms(t_inst)
                     apps_after = await installer.get_apps(bundle_identifiers=[target_bid] if target_bid else None)
                     installed_ok = bool(target_bid and target_bid in apps_after)
+                    v1_info = apps_after.get(target_bid, {}) if installed_ok else {}
+                    v1_short = str(v1_info.get("CFBundleShortVersionString") or "")
+                    v1_build = str(v1_info.get("CFBundleVersion") or "")
                     report["stage_a"]["checks"]["ipa_install"] = {
                         "ok": installed_ok,
                         "bundle_id": target_bid,
                         "sha256": ipa_meta["sha256"],
                         "size_bytes": ipa_meta["size_bytes"],
+                        "short_version": v1_short,
+                        "build_version": v1_build,
+                        "elapsed_ms": perf["ipa_v1_install_ms"],
                         "verified_installed": installed_ok,
                     }
                     if not installed_ok:
                         raise RuntimeError(f"IPA installed without error but bundle {target_bid!r} not found in get_apps().")
+
+                    if args.app_update_ipa:
+                        upd_meta = validate_ipa_archive(args.app_update_ipa)
+                        if upd_meta["bundle_id"] != target_bid:
+                            raise RuntimeError(
+                                f"Update IPA bundle_id {upd_meta['bundle_id']!r} does not match v1 {target_bid!r}."
+                            )
+                        t_upd = time.monotonic()
+                        await installer.install_from_local(Path(args.app_update_ipa))
+                        perf["ipa_v2_update_ms"] = _elapsed_ms(t_upd)
+                        apps_v2 = await installer.get_apps(bundle_identifiers=[target_bid])
+                        v2_info = apps_v2.get(target_bid, {})
+                        v2_short = str(v2_info.get("CFBundleShortVersionString") or "")
+                        v2_build = str(v2_info.get("CFBundleVersion") or "")
+                        version_changed = bool(v2_info) and ((v2_short, v2_build) != (v1_short, v1_build))
+                        report["stage_a"]["checks"]["ipa_update"] = {
+                            "ok": version_changed,
+                            "bundle_id": target_bid,
+                            "from_version": f"{v1_short} ({v1_build})",
+                            "to_version": f"{v2_short} ({v2_build})",
+                            "sha256": upd_meta["sha256"],
+                            "size_bytes": upd_meta["size_bytes"],
+                            "elapsed_ms": perf["ipa_v2_update_ms"],
+                            "version_changed": version_changed,
+                        }
+                        if not version_changed:
+                            raise RuntimeError(
+                                f"IPA update installed but version stayed {v1_short} ({v1_build})."
+                            )
                 else:
                     report["stage_a"]["checks"]["ipa_install"] = {"ok": True, "skipped": "no --app-ipa supplied"}
 
@@ -958,6 +1025,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
 
                 # --- Personalized DDI / Cryptex Mount ---
                 ddi_res: dict[str, Any] = {"ok": False}
+                t_ddi = time.monotonic()
                 try:
                     await asyncio.wait_for(mobile_image_mounter.auto_mount(rsd), timeout=90.0)
                     ddi_res["ok"] = True
@@ -970,6 +1038,8 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                         ddi_res["error_type"] = type(exc).__name__
                         ddi_res["error"] = redact_remote_secrets(str(exc))
                         ddi_res["classification"] = classify_ios_remote_error(str(exc))
+                perf["ddi_mount_ms"] = _elapsed_ms(t_ddi)
+                ddi_res["elapsed_ms"] = perf["ddi_mount_ms"]
                 report["stage_b"]["checks"]["ddi_or_cryptex_mount"] = ddi_res
 
                 if connectivity_only:
@@ -981,60 +1051,105 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     report["ok"] = report["stage_a"]["ok"] and report["stage_b"]["ok"]
                     return report
 
-                # --- Launch, Terminate, Screenshot, Syslog ---
-                target_bid = args.target_bundle_id
+                # --- Launch -> Foreground Screenshot -> Terminate -> Syslog ---
+                # Launch LiveUIFixture BEFORE capturing screenshot so the screenshot shows our test fixture,
+                # never the user's personal Home Screen.
+                target_bid = installed_target_bid
                 if not target_bid and args.app_ipa:
                     target_bid = validate_ipa_archive(args.app_ipa)["bundle_id"]
+                    installed_target_bid = target_bid
 
                 async with dvt_provider.DvtProvider(rsd) as dvt:
-                    # Screenshot
+                    launched_pid: int | None = None
+                    pc_res: dict[str, Any] = {"ok": False, "bundle_id": target_bid}
                     shot_res: dict[str, Any] = {"ok": False}
-                    try:
-                        async with dvt_screenshot.Screenshot(dvt) as sc:
-                            png_bytes = await asyncio.wait_for(sc.get_screenshot(), timeout=20.0)
-                        (out_dir / "ios-stage-b-screenshot.png").write_bytes(png_bytes)
-                        shot_res = {
-                            "ok": png_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(png_bytes) > 1000,
-                            "bytes": len(png_bytes),
-                        }
-                    except Exception as exc:
-                        shot_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
-                    report["stage_b"]["checks"]["screenshot"] = shot_res
 
-                    # Launch & Terminate target app
                     if target_bid:
-                        pc_res: dict[str, Any] = {"ok": False, "bundle_id": target_bid}
                         try:
                             async with process_control.ProcessControl(dvt) as pc:
-                                pid = await asyncio.wait_for(pc.launch(target_bid), timeout=20.0)
+                                t_launch = time.monotonic()
+                                launched_pid = await asyncio.wait_for(pc.launch(target_bid), timeout=20.0)
+                                perf["app_launch_ms"] = _elapsed_ms(t_launch)
                                 await asyncio.sleep(1.5)
-                                await asyncio.wait_for(pc.kill(pid), timeout=15.0)
-                                pc_res = {"ok": bool(pid and pid > 0), "bundle_id": target_bid, "pid": pid, "terminated": True}
+
+                                # Capture DVT screenshot while LiveUIFixture is foreground
+                                try:
+                                    t_shot = time.monotonic()
+                                    async with dvt_screenshot.Screenshot(dvt) as sc:
+                                        png_bytes = await asyncio.wait_for(sc.get_screenshot(), timeout=20.0)
+                                    perf["dvt_screenshot_ms"] = _elapsed_ms(t_shot)
+                                    dims = _png_dimensions(png_bytes)
+                                    (out_dir / "ios-stage-b-screenshot.png").write_bytes(png_bytes)
+                                    shot_res = {
+                                        "ok": dims is not None and len(png_bytes) > 1000,
+                                        "bytes": len(png_bytes),
+                                        "width": dims[0] if dims else None,
+                                        "height": dims[1] if dims else None,
+                                        "elapsed_ms": perf["dvt_screenshot_ms"],
+                                    }
+                                except Exception as exc:
+                                    shot_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
+
+                                # Terminate launched fixture app cleanly
+                                t_kill = time.monotonic()
+                                await asyncio.wait_for(pc.kill(launched_pid), timeout=15.0)
+                                perf["app_terminate_ms"] = _elapsed_ms(t_kill)
+                                pc_res = {
+                                    "ok": bool(launched_pid and launched_pid > 0),
+                                    "bundle_id": target_bid,
+                                    "pid": launched_pid,
+                                    "terminated": True,
+                                    "launch_ms": perf["app_launch_ms"],
+                                    "terminate_ms": perf["app_terminate_ms"],
+                                }
                         except Exception as exc:
                             pc_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
                         report["stage_b"]["checks"]["launch_and_terminate"] = pc_res
+                    else:
+                        # No fixture bundle supplied; capture DVT screenshot directly
+                        try:
+                            t_shot = time.monotonic()
+                            async with dvt_screenshot.Screenshot(dvt) as sc:
+                                png_bytes = await asyncio.wait_for(sc.get_screenshot(), timeout=20.0)
+                            perf["dvt_screenshot_ms"] = _elapsed_ms(t_shot)
+                            dims = _png_dimensions(png_bytes)
+                            (out_dir / "ios-stage-b-screenshot.png").write_bytes(png_bytes)
+                            shot_res = {
+                                "ok": dims is not None and len(png_bytes) > 1000,
+                                "bytes": len(png_bytes),
+                                "width": dims[0] if dims else None,
+                                "height": dims[1] if dims else None,
+                                "elapsed_ms": perf["dvt_screenshot_ms"],
+                            }
+                        except Exception as exc:
+                            shot_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
+                    report["stage_b"]["checks"]["screenshot"] = shot_res
 
-                # Syslog (bounded 3-second collection via OsTraceService)
+                # Syslog (bounded 5-second collection via OsTraceService; secrets redacted)
                 sys_res: dict[str, Any] = {"ok": False}
+                t_sys = time.monotonic()
                 try:
                     lines: list[str] = []
                     async with os_trace.OsTraceService(lockdown=rsd) as ost:
                         async def _collect():
                             async for entry in ost.syslog():
-                                lines.append(str(entry))
-                                if len(lines) >= 20:
+                                lines.append(redact_remote_secrets(str(entry)))
+                                if len(lines) >= 25:
                                     break
                         with suppress(asyncio.TimeoutError):
-                            await asyncio.wait_for(_collect(), timeout=5.0)
+                            await asyncio.wait_for(_collect(), timeout=6.0)
+                    perf["syslog_collect_ms"] = _elapsed_ms(t_sys)
                     (out_dir / "ios-syslog-sample.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    sys_res = {"ok": len(lines) > 0, "lines": len(lines)}
+                    sys_res = {"ok": len(lines) > 0, "lines": len(lines), "elapsed_ms": perf["syslog_collect_ms"]}
                 except Exception as exc:
                     sys_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
                 report["stage_b"]["checks"]["syslog"] = sys_res
 
                 b_core_ok = (
                     report["stage_b"]["checks"]["rsd_service_discovery"]["ok"]
+                    and report["stage_b"]["checks"]["ddi_or_cryptex_mount"]["ok"]
                     and report["stage_b"]["checks"]["screenshot"]["ok"]
+                    and report["stage_b"]["checks"]["syslog"]["ok"]
                     and report["stage_b"]["checks"].get("launch_and_terminate", {"ok": True})["ok"]
                 )
                 report["stage_b"]["ok"] = b_core_ok
@@ -1044,119 +1159,272 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
             # =====================================================================
             if "C" in stages_requested and rsd is not None:
                 report["stage_c"]["ran"] = True
-                if not args.runner_ipa or not args.runner_bundle_id or not args.target_bundle_id:
-                    raise ValueError("Stage C requires --runner-ipa, --runner-bundle-id, and --target-bundle-id.")
+                if not args.runner_ipa:
+                    raise ValueError("Stage C requires --runner-ipa.")
+                runner_meta = validate_ipa_archive(args.runner_ipa)
+                runner_bid = installed_runner_bid or runner_meta["bundle_id"]
+                installed_runner_bid = runner_bid
+                target_bid = installed_target_bid
+                if not runner_bid or not target_bid:
+                    raise ValueError("Stage C requires resolved runner and target bundle IDs.")
 
+                t_rinst = time.monotonic()
                 async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
                     if args.host_ipa:
-                        await installer.install_from_local(args.host_ipa)
-                    await installer.install_from_local(args.runner_ipa)
-                report["stage_c"]["checks"]["install_xctest_runner"] = {"ok": True, "runner_bundle_id": args.runner_bundle_id}
+                        await installer.install_from_local(Path(args.host_ipa))
+                    await installer.install_from_local(Path(args.runner_ipa))
+                perf["runner_ipa_install_ms"] = _elapsed_ms(t_rinst)
+                report["stage_c"]["checks"]["install_xctest_runner"] = {
+                    "ok": True,
+                    "runner_bundle_id": runner_bid,
+                    "size_bytes": runner_meta["size_bytes"],
+                    "sha256": runner_meta["sha256"],
+                    "elapsed_ms": perf["runner_ipa_install_ms"],
+                }
+
+                # Launch LiveUIFixture into the foreground so XCTest automates a live, visible app
+                stage_c_app_pid: int | None = None
+                try:
+                    async with dvt_provider.DvtProvider(rsd) as dvt_c:
+                        async with process_control.ProcessControl(dvt_c) as pc_c:
+                            stage_c_app_pid = await asyncio.wait_for(pc_c.launch(target_bid), timeout=20.0)
+                    await asyncio.sleep(1.0)
+                except Exception as exc:
+                    report["stage_c"]["target_prelaunch_warning"] = redact_remote_secrets(
+                        f"{type(exc).__name__}: {exc}"
+                    )
 
                 xctest_token = secrets.token_hex(32)
-                xctest_port = int(args.xctest_port or DEFAULT_XCTEST_PORT)
+                xctest_port = int(args.xctest_port or DEFAULT_REMOTE_XCTEST_PORT)
                 cfg = await TestConfig.create_for(
                     rsd,
-                    runner_bundle_id=args.runner_bundle_id,
-                    target_bundle_id=args.target_bundle_id,
+                    runner_bundle_id=runner_bid,
+                    target_bundle_id=target_bid,
                 )
                 cfg.runner_app_env = {
                     "UITA_XCTEST_TOKEN": xctest_token,
                     "UITA_XCTEST_PORT": str(xctest_port),
-                    "UITA_TARGET_BUNDLE_ID": args.target_bundle_id,
+                    "UITA_TARGET_BUNDLE_ID": target_bid,
                 }
+                cfg.tests_to_run = ["UitaXCTestRunner/testServeForever"]
 
                 xcui_err: list[str] = []
 
                 async def _run_xcuitest():
                     try:
-                        async with XCUITestService(rsd) as svc:
-                            await svc.run(cfg, timeout=300.0)
+                        svc = XCUITestService(rsd)
+                        await svc.run(cfg, timeout=300.0)
                     except asyncio.CancelledError:
                         pass
                     except Exception as exc:
                         xcui_err.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
 
+                t_boot = time.monotonic()
                 xcui_task = asyncio.create_task(_run_xcuitest())
+                client: XCTestClient | None = None
                 try:
-                    xctest_url = f"http://{vpn_host}:{xctest_port}"
+                    xctest_url = f"http://{active_host}:{xctest_port}"
                     client = XCTestClient(
                         xctest_url,
                         token=xctest_token,
-                        timeout_s=15.0,
                         allow_private_network=True,
                     )
                     # Poll /health until UitaXCTestRunner binds & starts serving over Tailscale
                     ready = False
-                    for _ in range(45):
+                    health_payload: dict[str, Any] = {}
+                    for _ in range(60):
                         if xcui_task.done():
                             break
-                        if await asyncio.to_thread(client.health):
-                            ready = True
-                            break
+                        try:
+                            res = await asyncio.to_thread(client.health, timeout=3.0)
+                            if isinstance(res, dict) and res.get("ok"):
+                                ready = True
+                                health_payload = res
+                                break
+                        except Exception:
+                            pass
                         await asyncio.sleep(1.0)
+                    perf["xctest_boot_ms"] = _elapsed_ms(t_boot)
                     report["stage_c"]["checks"]["xctest_server_ready"] = {
                         "ok": ready,
-                        "endpoint": xctest_url,
+                        "port": xctest_port,
+                        "boot_ms": perf["xctest_boot_ms"],
+                        "uptime_ms": health_payload.get("uptime_ms"),
                         "runner_error": xcui_err[0] if xcui_err else None,
                     }
                     if not ready:
-                        raise RuntimeError(f"UitaXCTestRunner did not become healthy at {xctest_url}: {xcui_err}")
+                        raise RuntimeError(
+                            f"UitaXCTestRunner did not become healthy on port {xctest_port}: {xcui_err}"
+                        )
 
-                    # Extract accessibility tree of LiveUIFixture
-                    snap_before = await asyncio.to_thread(client.snapshot, bundle_id=args.target_bundle_id)
+                    # 1. Extract accessibility tree of LiveUIFixture
+                    t_snap1 = time.monotonic()
+                    snap_before = await asyncio.to_thread(
+                        client.snapshot,
+                        None,
+                        bundle_id=target_bid,
+                        include_remote=False,
+                        timeout=15.0,
+                    )
+                    perf["snapshot_before_ms"] = _elapsed_ms(t_snap1)
                     nodes_b = snap_before.get("nodes") or []
+                    texts_b = [
+                        str(n.get("name") or n.get("label") or n.get("text") or "")
+                        for n in nodes_b
+                    ]
+                    before_label_ok = any("BEFORE" in t for t in texts_b)
                     report["stage_c"]["checks"]["accessibility_tree"] = {
-                        "ok": len(nodes_b) > 0,
+                        "ok": len(nodes_b) > 0 and before_label_ok,
                         "node_count": len(nodes_b),
+                        "before_label_found": before_label_ok,
+                        "viewport": list(client.last_viewport) if client.last_viewport else None,
+                        "extract_ms": (snap_before.get("performance") or {}).get("extract_ms"),
+                        "host_total_ms": perf["snapshot_before_ms"],
                     }
 
-                    # Tap text field, type text, tap "Apply change", verify "AFTER · physical-ios-v5", swipe rows
+                    # 2. Locate fixture text field & Apply button from normalized accessibility tree
                     field_node = next(
-                        (n for n in nodes_b if (n.get("role") or "").lower() in ("text_field", "textfield", "text")),
+                        (
+                            n for n in nodes_b
+                            if n.get("accessibility_id") == "fixture.field"
+                            or n.get("resource_id") == "fixture.field"
+                            or (n.get("role") or "").lower() in ("textbox", "text_field", "textfield")
+                            or (n.get("native_role") or "").lower() == "textfield"
+                        ),
                         None,
                     )
                     btn_node = next(
-                        (n for n in nodes_b if "apply change" in str(n.get("name") or n.get("label") or "").lower()),
+                        (
+                            n for n in nodes_b
+                            if (n.get("role") or "").lower() == "button"
+                            and "apply change" in str(n.get("name") or n.get("label") or "").lower()
+                        ),
                         None,
                     )
                     if not field_node or not btn_node or not field_node.get("bounds") or not btn_node.get("bounds"):
-                        raise RuntimeError(f"Could not find fixture field/button in XCTest snapshot ({len(nodes_b)} nodes).")
+                        raise RuntimeError(
+                            f"Could not locate fixture field/button in XCTest snapshot ({len(nodes_b)} nodes)."
+                        )
+
+                    # Record initial y-position of "Swipe row 1" before swiping
+                    row1_before = next(
+                        (n for n in nodes_b if "swipe row 1" == str(n.get("name") or n.get("label") or "").strip().lower()),
+                        None,
+                    )
+                    row1_y_before = (row1_before.get("bounds") or {}).get("y") if row1_before else None
 
                     fb = field_node["bounds"]
                     bb = btn_node["bounds"]
-                    await asyncio.to_thread(client.tap, fb["x"] + fb["width"] // 2, fb["y"] + fb["height"] // 2)
+                    fx, fy = fb["x"] + fb["width"] / 2.0, fb["y"] + fb["height"] / 2.0
+                    bx, by = bb["x"] + bb["width"] / 2.0, bb["y"] + bb["height"] / 2.0
+
+                    # 3. Tap text field
+                    t_tap1 = time.monotonic()
+                    await asyncio.to_thread(client.tap, fx, fy, bundle_id=target_bid)
+                    perf["tap_field_ms"] = _elapsed_ms(t_tap1)
                     await asyncio.sleep(0.5)
-                    await asyncio.to_thread(client.type_text, "physical-ios-v5")
+
+                    # 4. Type text into field
+                    t_type = time.monotonic()
+                    await asyncio.to_thread(client.type_text, "physical-ios-v5", bundle_id=target_bid)
+                    perf["type_text_ms"] = _elapsed_ms(t_type)
                     await asyncio.sleep(0.3)
-                    await asyncio.to_thread(client.tap, bb["x"] + bb["width"] // 2, bb["y"] + bb["height"] // 2)
-                    await asyncio.sleep(0.8)
-                    await asyncio.to_thread(client.swipe, 180, 620, 180, 260, 0.35)
+
+                    # 5. Tap "Apply change" button
+                    t_tap2 = time.monotonic()
+                    await asyncio.to_thread(client.tap, bx, by, bundle_id=target_bid)
+                    perf["tap_apply_ms"] = _elapsed_ms(t_tap2)
+                    await asyncio.sleep(0.7)
+
+                    # 6. Swipe scroll view up using viewport coordinates
+                    vp_w, vp_h = client.last_viewport or (393, 852)
+                    sx = round(vp_w * 0.5)
+                    sy1 = round(vp_h * 0.78)
+                    sy2 = round(vp_h * 0.36)
+                    t_swipe = time.monotonic()
+                    await asyncio.to_thread(client.drag, sx, sy1, sx, sy2, hold=0.05)
+                    perf["swipe_ms"] = _elapsed_ms(t_swipe)
                     await asyncio.sleep(0.5)
 
-                    snap_after = await asyncio.to_thread(client.snapshot, bundle_id=args.target_bundle_id)
-                    texts_after = [str(n.get("name") or n.get("label") or n.get("text") or "") for n in (snap_after.get("nodes") or [])]
-                    after_ok = any("AFTER" in t and "physical-ios-v5" in t for t in texts_after)
+                    # 7. Verify post-interaction accessibility tree ("AFTER · physical-ios-v5" + scroll delta)
+                    t_snap2 = time.monotonic()
+                    snap_after = await asyncio.to_thread(
+                        client.snapshot,
+                        None,
+                        bundle_id=target_bid,
+                        include_remote=False,
+                        timeout=15.0,
+                    )
+                    perf["snapshot_after_ms"] = _elapsed_ms(t_snap2)
+                    nodes_a = snap_after.get("nodes") or []
+                    texts_a = [
+                        str(n.get("name") or n.get("label") or n.get("text") or "")
+                        for n in nodes_a
+                    ]
+                    after_ok = any("AFTER" in t and "physical-ios-v5" in t for t in texts_a)
+                    row1_after = next(
+                        (n for n in nodes_a if "swipe row 1" == str(n.get("name") or n.get("label") or "").strip().lower()),
+                        None,
+                    )
+                    row1_y_after = (row1_after.get("bounds") or {}).get("y") if row1_after else None
+                    swipe_moved = (
+                        row1_y_before is not None
+                        and (row1_y_after is None or row1_y_after < row1_y_before - 20)
+                    )
 
+                    # 8. Capture post-automation XCTest screenshot (green "AFTER · physical-ios-v5" screen!)
+                    t_xshot = time.monotonic()
                     shot_c = await asyncio.to_thread(client.screenshot)
+                    perf["xctest_screenshot_ms"] = _elapsed_ms(t_xshot)
+                    shot_c_dims = _png_dimensions(shot_c) if shot_c else None
                     if shot_c:
                         (out_dir / "ios-stage-c-after.png").write_bytes(shot_c)
 
-                    # Reconnection check: fresh XCTestClient instance re-authenticates & snapshots
-                    client2 = XCTestClient(xctest_url, token=xctest_token, timeout_s=15.0, allow_private_network=True)
-                    reconn_ok = await asyncio.to_thread(client2.health)
+                    # 9. Reconnection check: fresh XCTestClient instance authenticates & checks health
+                    t_reconn = time.monotonic()
+                    client2 = XCTestClient(xctest_url, token=xctest_token, allow_private_network=True)
+                    reconn_resp = await asyncio.to_thread(client2.health, timeout=5.0)
+                    perf["reconnect_ms"] = _elapsed_ms(t_reconn)
+                    reconn_ok = bool(isinstance(reconn_resp, dict) and reconn_resp.get("ok"))
 
                     report["stage_c"]["checks"]["ui_automation_scenario"] = {
-                        "ok": after_ok,
+                        "ok": after_ok and bool(shot_c_dims),
                         "after_label_verified": after_ok,
+                        "swipe_moved": swipe_moved,
+                        "row1_y_before": row1_y_before,
+                        "row1_y_after": row1_y_after,
                         "screenshot_bytes": len(shot_c or b""),
+                        "screenshot_dims": list(shot_c_dims) if shot_c_dims else None,
                     }
-                    report["stage_c"]["checks"]["reconnection"] = {"ok": reconn_ok}
+                    report["stage_c"]["checks"]["reconnection"] = {
+                        "ok": reconn_ok,
+                        "elapsed_ms": perf["reconnect_ms"],
+                    }
                     report["stage_c"]["ok"] = all(bool(c.get("ok")) for c in report["stage_c"]["checks"].values())
                 finally:
+                    if client is not None:
+                        with suppress(Exception):
+                            await asyncio.to_thread(client.shutdown)
                     xcui_task.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await xcui_task
+                    if stage_c_app_pid:
+                        with suppress(Exception):
+                            async with dvt_provider.DvtProvider(rsd) as dvt_clean:
+                                async with process_control.ProcessControl(dvt_clean) as pc_clean:
+                                    await asyncio.wait_for(pc_clean.kill(stage_c_app_pid), timeout=10.0)
+
+            # Optional app cleanup (frees Free Apple account 3-app slots after CI run)
+            if args.cleanup_apps and service_provider is not None:
+                removed: list[str] = []
+                with suppress(Exception):
+                    async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
+                        for bid in (installed_runner_bid, installed_target_bid):
+                            if bid:
+                                with suppress(Exception):
+                                    await installer.uninstall(bid)
+                                    removed.append(bid)
+                report["cleanup_uninstalled"] = removed
 
             # Overall verdict respects requested stage(s)
             if args.stage == "A":
@@ -1185,6 +1453,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 with suppress(OSError):
                     staged_home_rp.write_bytes(b"\x00" * staged_home_rp.stat().st_size)
                     staged_home_rp.unlink(missing_ok=True)
+            perf["total_qualification_ms"] = _elapsed_ms(run_t0)
             report["finished_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             (out_dir / "ios-qualification-report.json").write_text(
                 json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -1199,13 +1468,15 @@ def main() -> int:
     parser.add_argument("--vpn-host-v6", default="", help="Optional iPhone Tailscale IPv6 address (fd7a:...)")
     parser.add_argument("--udid", default="", help="Optional iPhone UDID override (defaults to bundle UDID)")
     parser.add_argument("--bundle-env", default="UITA_IOS_PAIRING_BUNDLE")
-    parser.add_argument("--remote-pairing-port", type=int, default=0, help="Optional dynamic RemotePairing port if Test 3B fails")
-    parser.add_argument("--app-ipa", default="", help="Signed LiveUIFixture.ipa path")
-    parser.add_argument("--target-bundle-id", default="", help="Provisioned target app bundle ID")
-    parser.add_argument("--host-ipa", default="", help="Signed UitaRunnerHost.ipa path (Stage C)")
+    parser.add_argument("--remote-pairing-port", type=int, default=DEFAULT_REMOTE_PAIRING_PORT, help="RemotePairing TCP port (default 49152)")
+    parser.add_argument("--app-ipa", default="", help="Signed LiveUIFixture.ipa (v1) path")
+    parser.add_argument("--app-update-ipa", default="", help="Optional signed LiveUIFixture-v2.ipa path to verify in-place app updates")
+    parser.add_argument("--target-bundle-id", default="", help="Optional target app bundle ID (defaults to bundle ID inside --app-ipa)")
+    parser.add_argument("--host-ipa", default="", help="Optional signed UitaRunnerHost.ipa path (not required at runtime)")
     parser.add_argument("--runner-ipa", default="", help="Signed UitaRunnerUITests-Runner.ipa path (Stage C)")
-    parser.add_argument("--runner-bundle-id", default="", help="Provisioned UitaRunnerUITests.xctrunner bundle ID (Stage C)")
-    parser.add_argument("--xctest-port", type=int, default=DEFAULT_XCTEST_PORT)
+    parser.add_argument("--runner-bundle-id", default="", help="Optional runner bundle ID (defaults to bundle ID inside --runner-ipa)")
+    parser.add_argument("--xctest-port", type=int, default=DEFAULT_REMOTE_XCTEST_PORT, help="UitaXCTestRunner HTTP port (default 58199, inside 49152-65535)")
+    parser.add_argument("--cleanup-apps", action="store_true", help="Uninstall fixture & runner apps after verification (frees Free account 3-app slots)")
     parser.add_argument("--output-dir", required=True)
     args = parser.parse_args()
     report = asyncio.run(_run_stages(args))

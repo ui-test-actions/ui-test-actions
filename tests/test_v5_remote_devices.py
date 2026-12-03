@@ -409,6 +409,104 @@ class TestIosRemoteDirectPairing(unittest.TestCase):
         self.assertTrue(sanitized["has_session_id"])
         self.assertTrue(sanitized["EnableSessionSSL"])
         self.assertEqual(mod.DEFAULT_REMOTE_PAIRING_PORT, 49152)
+        self.assertEqual(mod.DEFAULT_REMOTE_XCTEST_PORT, 58199)
+
+        # PNG IHDR dimension parsing
+        import struct
+        fake_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 1179, 2556) + b"\x08\x06\x00\x00\x00"
+        self.assertEqual(mod._png_dimensions(fake_png), (1179, 2556))
+        self.assertIsNone(mod._png_dimensions(b"not-a-png"))
+
+    def test_ios_signing_creds_supports_free_and_paid_profiles_and_enforces_security(self):
+        import importlib.util
+        from datetime import datetime, timedelta, timezone
+        import hashlib
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "setup_ios_signing_creds.py"
+        spec = importlib.util.spec_from_file_location("setup_ios_signing_creds", script_path)
+        assert spec and spec.loader
+        signing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(signing)
+
+        udid = "00008140-001234567890001C"
+        fake_cert_der = b"fake-apple-dev-cert-der-bytes"
+        cert_sha1 = hashlib.sha1(fake_cert_der).hexdigest().upper()
+        now = datetime.now(timezone.utc)
+
+        def _make_profile(*, app_id: str, team_id: str = "TEAM123456", days: int = 7,
+                          devices: list[str] | None = None, get_task_allow: bool = True,
+                          expired: bool = False) -> bytes:
+            created = now - timedelta(days=10 if expired else 0, minutes=5)
+            expires = created + timedelta(days=days)
+            doc = {
+                "UUID": "11111111-2222-3333-4444-555555555555",
+                "Name": f"Profile {app_id}",
+                "TeamIdentifier": [team_id],
+                "TeamName": "Personal Team",
+                "CreationDate": created,
+                "ExpirationDate": expires,
+                "ProvisionedDevices": [udid] if devices is None else devices,
+                "DeveloperCertificates": [fake_cert_der],
+                "Entitlements": {
+                    "application-identifier": f"{team_id}.{app_id}",
+                    "com.apple.developer.team-identifier": team_id,
+                    "get-task-allow": get_task_allow,
+                },
+            }
+            # Simulate CMS wrapper bytes around XML plist
+            return b"\x30\x82\x01\x00CMSHEADER" + plistlib.dumps(doc, fmt=plistlib.FMT_XML) + b"CMSTRAILER"
+
+        # 1. Free Personal Team (7-day explicit profiles, 2 apps)
+        fix_free = signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.fixture", days=7))
+        run_free = signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.runner.xctrunner", days=7))
+        self.assertEqual(fix_free["account_tier"], "free_personal_team")
+        res_free = signing.validate_signing_pair(fix_free, run_free, udid=udid, cert_sha1=cert_sha1)
+        self.assertTrue(res_free["ok"])
+        self.assertEqual(res_free["account_tier"], "free_personal_team")
+        self.assertEqual(res_free["fixture_bundle_id"], "dev.uita.fixture")
+        self.assertEqual(res_free["runner_bundle_id"], "dev.uita.runner.xctrunner")
+
+        # 2. Paid Apple Developer Account (365-day wildcard profile)
+        paid_wild = signing.parse_mobileprovision_bytes(_make_profile(app_id="*", days=365))
+        self.assertEqual(paid_wild["account_tier"], "paid_developer_account")
+        self.assertTrue(paid_wild["is_wildcard"])
+        res_paid = signing.validate_signing_pair(paid_wild, paid_wild, udid=udid, cert_sha1=cert_sha1)
+        self.assertTrue(res_paid["ok"])
+        self.assertEqual(res_paid["account_tier"], "paid_developer_account")
+
+        # 3. Rejects expired, missing get-task-allow, missing UDID, wrong cert, non-.xctrunner
+        with self.assertRaisesRegex(ValueError, "expired"):
+            signing.validate_signing_pair(
+                signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.fixture", days=7, expired=True)),
+                run_free, udid=udid, cert_sha1=cert_sha1,
+            )
+        with self.assertRaisesRegex(ValueError, "get-task-allow"):
+            signing.validate_signing_pair(
+                signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.fixture", get_task_allow=False)),
+                run_free, udid=udid, cert_sha1=cert_sha1,
+            )
+        with self.assertRaisesRegex(ValueError, "ProvisionedDevices"):
+            signing.validate_signing_pair(
+                signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.fixture", devices=[])),
+                run_free, udid=udid, cert_sha1=cert_sha1,
+            )
+        with self.assertRaisesRegex(ValueError, "selected signing certificate"):
+            signing.validate_signing_pair(fix_free, run_free, udid=udid, cert_sha1="0" * 40)
+        with self.assertRaisesRegex(ValueError, ".xctrunner"):
+            signing.validate_signing_pair(
+                fix_free,
+                signing.parse_mobileprovision_bytes(_make_profile(app_id="dev.uita.runner")),
+                udid=udid, cert_sha1=cert_sha1,
+            )
+
+        # 4. Refuses uploading signing secrets to public repos by default
+        with mock.patch.object(
+            signing,
+            "inspect_github_target",
+            return_value={"repo": "org/pub", "private": False, "environment": {"exists": True, "name": "physical-devices"}},
+        ):
+            rc = signing.main(["--upload", "--udid", udid, "--repo", "org/pub", "--env", "physical-devices"])
+            self.assertEqual(rc, 1)
 
 
 class TestArchitectureELocalConnector(unittest.TestCase):
