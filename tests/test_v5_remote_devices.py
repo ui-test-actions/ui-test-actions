@@ -36,9 +36,10 @@ def _sample_lockdown_plist() -> bytes:
 def _sample_remote_pairing_plist() -> bytes:
     return plistlib.dumps(
         {
-            "peer_alt_irk": b"\x01" * 16,
+            "public_key": b"\x03" * 32,
+            "private_key": b"\x04" * 32,
             "remote_unlock_host_key": b"\x02" * 32,
-            "udid": "00008120-001234567890001E",
+            "peer_alt_irk": b"\x01" * 16,
         }
     )
 
@@ -277,6 +278,42 @@ class TestIosRemoteDirectPairing(unittest.TestCase):
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(store.lockdown_plist_path.stat().st_mode), 0o600)
             self.assertFalse(staged_dir.exists())
+
+    def test_pairing_schemas_reject_lockdown_and_remotepairing_cross_contamination(self):
+        # Lockdown plist must NEVER pass RemotePairing schema validation.
+        with self.assertRaisesRegex(ValueError, "refusing Lockdown plist as RemotePairing"):
+            ios_remote.IosPairingRecordStore.validate_remote_pairing_plist(_sample_lockdown_plist())
+        # RemotePairing plist must NEVER pass Lockdown schema validation.
+        with self.assertRaisesRegex(ValueError, "contains RemotePairing keys"):
+            ios_remote.IosPairingRecordStore.validate_lockdown_plist(_sample_remote_pairing_plist())
+        # Bare UDID/HostID plist must NOT pass RemotePairing schema.
+        with self.assertRaisesRegex(ValueError, "failed strict schema validation"):
+            ios_remote.IosPairingRecordStore.validate_remote_pairing_plist(plistlib.dumps({"HostID": "abc", "UDID": "123"}))
+
+    def test_setup_ios_creds_rejects_ambiguous_usb_devices_and_public_repo_upload(self):
+        import types
+        import scripts.setup_ios_physical_creds as setup_ios
+
+        fake_devs = [
+            types.SimpleNamespace(serial="00008120-001111111111001E", devid=1, is_usb=True, matches_udid=lambda u: u == "00008120-001111111111001E"),
+            types.SimpleNamespace(serial="00008120-002222222222001E", devid=2, is_usb=True, matches_udid=lambda u: u == "00008120-002222222222001E"),
+        ]
+        fake_usbmux = types.SimpleNamespace(list_devices=mock.AsyncMock(return_value=fake_devs))
+        fake_pmd3 = types.SimpleNamespace(usbmux=fake_usbmux)
+        with mock.patch.dict("sys.modules", {"pymobiledevice3": fake_pmd3, "pymobiledevice3.usbmux": fake_usbmux}):
+            with self.assertRaisesRegex(RuntimeError, "Multiple USB iOS devices detected"):
+                asyncio.run(setup_ios.select_usb_device(None))
+            selected = asyncio.run(setup_ios.select_usb_device("00008120-002222222222001E"))
+            self.assertEqual(selected, "00008120-002222222222001E")
+
+        # Uploading to a public repo must be refused unless --allow-public-repo is explicitly passed.
+        with mock.patch.object(
+            setup_ios,
+            "inspect_github_target",
+            return_value={"repo": "org/pub", "private": False, "environment": {"exists": True, "name": "physical-devices"}},
+        ):
+            rc = setup_ios.main(["--upload", "--repo", "org/pub", "--env", "physical-devices"])
+            self.assertEqual(rc, 1)
 
     def test_ios_remote_client_vpn_guard_probe_ipa_validation_and_install(self):
         udid = "00008120-001234567890001E"

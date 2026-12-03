@@ -157,6 +157,8 @@ class IosPairingRecordStore:
     """
 
     LOCKDOWN_REQUIRED_KEYS = frozenset({"HostID", "SystemBUID", "HostCertificate", "HostPrivateKey", "DeviceCertificate"})
+    LOCKDOWN_FORBIDDEN_KEYS = frozenset({"remote_unlock_host_key", "private_key", "public_key", "peer_alt_irk"})
+    REMOTE_PAIRING_FORBIDDEN_KEYS = frozenset({"HostPrivateKey", "DeviceCertificate", "HostCertificate", "SystemBUID", "RootPrivateKey"})
 
     def __init__(self, work_dir: Path | None = None):
         self._owns_dir = work_dir is None
@@ -183,9 +185,22 @@ class IosPairingRecordStore:
             raise ValueError("Lockdown pairing record is not a valid plist.") from None
         if not isinstance(doc, dict):
             raise ValueError("Lockdown pairing record must be a plist dictionary.")
+        forbidden = sorted(cls.LOCKDOWN_FORBIDDEN_KEYS & set(doc.keys()))
+        if forbidden:
+            raise ValueError(f"Lockdown pairing record contains RemotePairing keys ({', '.join(forbidden)}); wrong file supplied.")
         missing = sorted(cls.LOCKDOWN_REQUIRED_KEYS - set(doc.keys()))
         if missing:
             raise ValueError(f"Lockdown pairing record missing required keys: {', '.join(missing)}")
+        for str_key in ("HostID", "SystemBUID"):
+            if not isinstance(doc.get(str_key), str) or not doc[str_key].strip():
+                raise ValueError(f"Lockdown pairing record key `{str_key}` must be a non-empty string.")
+        for cert_key in ("HostCertificate", "DeviceCertificate"):
+            val = doc.get(cert_key)
+            if not isinstance(val, (bytes, bytearray)) or b"BEGIN CERTIFICATE" not in val:
+                raise ValueError(f"Lockdown pairing record key `{cert_key}` must be PEM certificate bytes.")
+        pk = doc.get("HostPrivateKey")
+        if not isinstance(pk, (bytes, bytearray)) or b"PRIVATE KEY" not in pk:
+            raise ValueError("Lockdown pairing record key `HostPrivateKey` must be PEM private key bytes.")
         return doc
 
     @classmethod
@@ -196,10 +211,25 @@ class IosPairingRecordStore:
             raise ValueError("RemotePairing record is not a valid plist.") from None
         if not isinstance(doc, dict) or not doc:
             raise ValueError("RemotePairing record must be a non-empty plist dictionary.")
-        # Accept pymobiledevice3 / jkcoxson idevice / CoreDevice RemotePairing schemas.
-        known_markers = {"remote_unlock_host_key", "client_parameters", "peer_alt_irk", "local_private_key", "udid", "UDID", "HostID"}
-        if not (set(doc.keys()) & known_markers):
-            raise ValueError("RemotePairing plist does not contain recognized RemotePairing fields.")
+        forbidden = sorted(cls.REMOTE_PAIRING_FORBIDDEN_KEYS & set(doc.keys()))
+        if forbidden:
+            raise ValueError(f"RemotePairing record contains Lockdown keys ({', '.join(forbidden)}); refusing Lockdown plist as RemotePairing.")
+        # Schema 1: pymobiledevice3 11.x RemotePairing format (Ed25519 public/private + remote_unlock_host_key)
+        is_pmd3_schema = (
+            isinstance(doc.get("public_key"), (bytes, bytearray)) and len(doc["public_key"]) == 32
+            and isinstance(doc.get("private_key"), (bytes, bytearray)) and len(doc["private_key"]) == 32
+            and isinstance(doc.get("remote_unlock_host_key"), (bytes, bytearray)) and len(doc["remote_unlock_host_key"]) >= 16
+        )
+        # Schema 2: CoreDevice / idevice format (client_parameters dict or local_private_key bytes)
+        is_coredevice_schema = (
+            (isinstance(doc.get("client_parameters"), dict) and bool(doc["client_parameters"]))
+            or (isinstance(doc.get("local_private_key"), (bytes, bytearray)) and len(doc["local_private_key"]) >= 16)
+        )
+        if not (is_pmd3_schema or is_coredevice_schema):
+            raise ValueError(
+                "RemotePairing plist failed strict schema validation "
+                "(expected 32-byte Ed25519 public_key/private_key + remote_unlock_host_key, or CoreDevice client_parameters)."
+            )
         return doc
 
     @classmethod

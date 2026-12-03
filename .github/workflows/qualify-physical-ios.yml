@@ -43,10 +43,19 @@ permissions:
 
 jobs:
   qualify-ios:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-15
     environment: physical-devices
     timeout-minutes: 25
     steps:
+      - name: Mask device IP and UDID in workflow logs
+        env:
+          IOS_IP: ${{ inputs.ios_tailscale_ip }}
+          IOS_UDID: ${{ inputs.ios_udid }}
+        run: |
+          echo "::add-mask::$IOS_IP"
+          if [[ -n "$IOS_UDID" ]]; then echo "::add-mask::$IOS_UDID"; fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -55,11 +64,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install pymobiledevice3
-        run: python3 -m pip install --upgrade "pymobiledevice3>=11.0.0"
+      - name: Install pinned pymobiledevice3
+        run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.0"
 
       - name: Join Tailscale tailnet
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
@@ -166,11 +175,12 @@ jobs:
           fi
           python3 scripts/qualify_physical_ios.py "${ARGS[@]}"
 
-      - name: Clean up ephemeral keychain & upload sanitized evidence
+      - name: Clean up ephemeral keychain & disconnect Tailscale immediately
         if: always()
         run: |
           security delete-keychain "$RUNNER_TEMP/ios-signing/uita-ci.keychain-db" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/ios-signing"
+          sudo tailscale logout || true
 
       - name: Upload sanitized iOS qualification evidence
         if: always()

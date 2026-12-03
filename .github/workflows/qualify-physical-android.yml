@@ -25,10 +25,17 @@ permissions:
 
 jobs:
   qualify-android:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: physical-devices
     timeout-minutes: 20
     steps:
+      - name: Mask device endpoint in workflow logs
+        if: inputs.android_endpoint != ''
+        env:
+          EP: ${{ inputs.android_endpoint }}
+        run: echo "::add-mask::$EP"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -39,7 +46,7 @@ jobs:
 
       - name: Join Tailscale tailnet (vpn-direct mode)
         if: inputs.mode == 'vpn-direct'
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
@@ -81,6 +88,10 @@ jobs:
             --apk-v2 "$RUNNER_TEMP/android-apks/v2/fixture-v2.apk" \
             --output-dir "$RUNNER_TEMP/android-evidence" \
             --relay-wait-seconds "$RELAY_WAIT"
+
+      - name: Disconnect ephemeral CI node from Tailscale immediately
+        if: always() && inputs.mode == 'vpn-direct'
+        run: sudo tailscale logout || true
 
       - name: Upload sanitized qualification evidence
         if: always()
