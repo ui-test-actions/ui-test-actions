@@ -26,6 +26,12 @@ from scripts import endurance_physical_ios as endur
 from scripts import ios_ephemeral_ikev2_gateway as gw
 from scripts import ios_setup_wizard as wizard
 
+try:
+    import cryptography  # noqa: F401
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    _HAS_CRYPTOGRAPHY = False
+
 
 def _make_tiny_png(width: int = 393, height: int = 852) -> bytes:
     from PIL import Image
@@ -426,6 +432,33 @@ class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
         self.assertEqual(vpn["IKEv2"]["OnDemandEnabled"], 1)
         self.assertTrue(isinstance(vpn["IKEv2"]["OnDemandRules"], list) and len(vpn["IKEv2"]["OnDemandRules"]) >= 1)
 
+    def test_ephemeral_gateway_cloud_init_and_wireguard_rendering_stdlib(self) -> None:
+        ci_yaml = gw.render_cloud_init_user_data(
+            server_host="gw.uita-lab.example",
+            iphone_vip="10.241.0.10",
+            wg_gw_ip="10.240.0.1",
+            wg_ci_ip="10.240.0.2",
+            wg_port=51820,
+            wg_gw_private_key="AAAA_GW_PRIV",
+            wg_ci_public_key="BBBB_CI_PUB",
+            ikev2_eap_user="uita-user",
+            ikev2_eap_password="eap-secret-value",
+            ttl_minutes=60,
+        )
+        self.assertIn("strongswan-swanctl", ci_yaml)
+        self.assertIn("wireguard-tools", ci_yaml)
+        self.assertIn("uita-ephemeral-ttl --on-active=60m /sbin/poweroff", ci_yaml)
+        wg_conf = gw.render_ci_wireguard_conf(
+            ci_private_key="CCCC_CI_PRIV",
+            ci_ip="10.240.0.2",
+            gw_public_key="DDDD_GW_PUB",
+            gw_endpoint_host="gw.uita-lab.example",
+            gw_port=51820,
+            iphone_vip="10.241.0.10",
+        )
+        self.assertIn("AllowedIPs = 10.241.0.10/32", wg_conf)
+
+    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography package not installed")
     def test_ephemeral_ikev2_gateway_bundle_generation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "gw"

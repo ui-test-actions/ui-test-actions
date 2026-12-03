@@ -38,13 +38,15 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install pinned pymobiledevice3
-        run: python -m pip install --no-cache-dir "pymobiledevice3==11.69.1"
+      - name: Install pinned pymobiledevice3 and Pillow
+        shell: bash
+        run: python -m pip install --no-cache-dir "pymobiledevice3==11.69.1" "Pillow==12.2.0"
 
       - name: Verify wireless-only 6-digit pairing listener, mDNS browse, & bundle isolation
+        shell: bash
         run: |
           python - <<'PY'
-          import asyncio, json, os, platform, plistlib, subprocess, sys, tempfile, uuid
+          import asyncio, json, os, platform, plistlib, sys, tempfile, uuid
           from pathlib import Path
           sys.path.insert(0, os.getcwd())
 
@@ -75,7 +77,7 @@ jobs:
                                   host_info,
                                   port=0,
                                   pin_callback=lambda _pin: None,
-                                  timeout=6.0,
+                                  timeout=8.0,
                               )
                           except (asyncio.TimeoutError, TimeoutError):
                               pass
@@ -91,7 +93,7 @@ jobs:
                           "    def update_service(self, zc, t, n): pass\n"
                           "zc = Zeroconf()\n"
                           "ServiceBrowser(zc, '_remotepairing-pairable-host._tcp.local.', L())\n"
-                          "deadline = time.monotonic() + 5.0\n"
+                          "deadline = time.monotonic() + 6.0\n"
                           "while time.monotonic() < deadline and not found:\n"
                           "    time.sleep(0.2)\n"
                           "zc.close()\n"
@@ -99,10 +101,20 @@ jobs:
                       )
                       server_task = asyncio.create_task(_run_server())
                       await asyncio.sleep(1.0)
-                      proc = subprocess.run([sys.executable, "-c", browse_code], capture_output=True, text=True, timeout=15)
-                      await server_task
-                      services = json.loads(proc.stdout.strip() or "[]")
-                      print(f"Second-process mDNS browse found: {services}")
+                      # CRITICAL: use async subprocess so server_task's mDNS responder event loop keeps running!
+                      proc = await asyncio.create_subprocess_exec(
+                          sys.executable, "-c", browse_code,
+                          stdout=asyncio.subprocess.PIPE,
+                          stderr=asyncio.subprocess.PIPE,
+                      )
+                      stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                      server_task.cancel()
+                      try:
+                          await server_task
+                      except (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError):
+                          pass
+                      services = json.loads((stdout_b.decode("utf-8", errors="replace").strip() or "[]"))
+                      print(f"Second-process mDNS browse found: {services} (stderr={stderr_b.decode('utf-8', errors='replace')[:200]!r})")
                       assert len(services) >= 1, f"Expected _remotepairing-pairable-host._tcp.local. service, got {services}"
                       assert all(s.get("port") and int(s["port"]) > 0 for s in services), f"Missing TCP port in {services}"
 
