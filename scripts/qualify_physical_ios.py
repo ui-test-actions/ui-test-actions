@@ -34,14 +34,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import suppress
+import ipaddress
 import json
 import os
 from pathlib import Path
 import plistlib
 import secrets
 import shutil
+import socket
+import ssl
+import struct
 import sys
+import tempfile
 import time
+import uuid
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +75,403 @@ def _mask_ip(host: str) -> str:
     if len(parts) == 4:
         return f"{parts[0]}.x.x.{parts[3]}"
     return host[:6] + "..." if len(host) > 6 else "***"
+
+
+def _ip_family_label(host: str) -> str:
+    try:
+        ip = ipaddress.ip_address(host.strip().strip("[]"))
+        return f"ipv{ip.version}"
+    except ValueError:
+        return "hostname"
+
+
+def _summarize_pair_record_metadata(pair_record: dict[str, Any]) -> dict[str, Any]:
+    """Return strictly non-secret structural metadata about a Lockdown pair record."""
+    host_id = str(pair_record.get("HostID") or "")
+    sys_buid = str(pair_record.get("SystemBUID") or "")
+
+    def _is_uuid(val: str) -> bool:
+        try:
+            uuid.UUID(val)
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    summary: dict[str, Any] = {
+        "keys": sorted(str(k) for k in pair_record.keys()),
+        "host_id_valid_uuid": _is_uuid(host_id),
+        "system_buid_valid_uuid": _is_uuid(sys_buid),
+        "has_escrow_bag": isinstance(pair_record.get("EscrowBag"), (bytes, bytearray)) and len(pair_record["EscrowBag"]) > 0,
+        "has_wifi_mac": bool(pair_record.get("WiFiMACAddress")),
+        "cert_validity": {},
+    }
+    try:
+        from cryptography import x509
+
+        for key in ("HostCertificate", "RootCertificate", "DeviceCertificate"):
+            raw = pair_record.get(key)
+            if isinstance(raw, (bytes, bytearray)) and raw:
+                cert = x509.load_pem_x509_certificate(bytes(raw))
+                not_before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
+                not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+                summary["cert_validity"][key] = {
+                    "not_before": not_before.isoformat(),
+                    "not_after": not_after.isoformat(),
+                    "pem_bytes": len(raw),
+                }
+    except Exception as exc:
+        summary["cert_parse_error"] = f"{type(exc).__name__}: {exc}"
+    return summary
+
+
+def _sanitize_plist_response(resp: Any) -> dict[str, Any]:
+    """Summarize a Lockdown plist response without leaking SessionID, DeviceName, or certs."""
+    if not isinstance(resp, dict):
+        return {"type": type(resp).__name__}
+    out: dict[str, Any] = {"keys": sorted(str(k) for k in resp.keys())}
+    for safe_key in ("Request", "Error", "Result", "Type", "EnableSessionSSL"):
+        if safe_key in resp:
+            out[safe_key] = resp[safe_key]
+    if "SessionID" in resp:
+        out["has_session_id"] = bool(resp["SessionID"])
+    if "Value" in resp and not isinstance(resp["Value"], (bytes, bytearray, dict)):
+        out["Value"] = str(resp["Value"])[:64]
+    return out
+
+
+async def _raw_lockdown_roundtrip(host: str, port: int, payload: dict[str, Any], timeout_s: float = 8.0) -> dict[str, Any]:
+    """Open a fresh raw TCP socket, send one length-prefixed XML plist, and classify the exact wire response."""
+    t0 = time.monotonic()
+    writer: asyncio.StreamWriter | None = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout_s)
+        connect_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        body = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
+        writer.write(struct.pack(">I", len(body)) + body)
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+        header = await asyncio.wait_for(reader.readexactly(4), timeout=timeout_s)
+        resp_len = struct.unpack(">I", header)[0]
+        if resp_len > 1024 * 1024:
+            return {
+                "ok": False,
+                "connect_ms": connect_ms,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "error": f"implausible_length:{resp_len}",
+            }
+        resp_bytes = await asyncio.wait_for(reader.readexactly(resp_len), timeout=timeout_s)
+        parsed = plistlib.loads(resp_bytes)
+        return {
+            "ok": True,
+            "connect_ms": connect_ms,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "response": _sanitize_plist_response(parsed),
+        }
+    except asyncio.IncompleteReadError as exc:
+        return {
+            "ok": False,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "error_type": "IncompleteReadError",
+            "partial_bytes": len(exc.partial),
+            "expected_bytes": exc.expected,
+        }
+    except OSError as exc:
+        return {
+            "ok": False,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "error_type": type(exc).__name__,
+            "errno": exc.errno,
+            "error": redact_remote_secrets(str(exc)),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "error_type": type(exc).__name__,
+            "error": redact_remote_secrets(str(exc)),
+        }
+    finally:
+        if writer is not None:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+
+async def _probe_raw_tcp_lockdown(host: str, port: int, pair_record: dict[str, Any]) -> dict[str, Any]:
+    """Run non-destructive wire probes against TCP port 62078 to isolate why Lockdown closed/reset."""
+    result: dict[str, Any] = {
+        "family": _ip_family_label(host),
+        "port": port,
+    }
+
+    # Probe 1: Connect and wait 600ms WITHOUT sending any bytes.
+    # Distinguishes "daemon closes/resets immediately on accept (interface/policy check)"
+    # from "daemon stays open and rejects a specific Lockdown request".
+    t0 = time.monotonic()
+    writer: asyncio.StreamWriter | None = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=10.0)
+        connect_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        t_idle = time.monotonic()
+        try:
+            data = await asyncio.wait_for(reader.read(64), timeout=0.6)
+            idle_ms = round((time.monotonic() - t_idle) * 1000.0, 1)
+            if data == b"":
+                result["tcp_connect_and_idle"] = {
+                    "connect_ok": True,
+                    "connect_ms": connect_ms,
+                    "idle_state": "eof_before_any_write",
+                    "idle_ms": idle_ms,
+                }
+            else:
+                result["tcp_connect_and_idle"] = {
+                    "connect_ok": True,
+                    "connect_ms": connect_ms,
+                    "idle_state": "unexpected_server_banner",
+                    "idle_ms": idle_ms,
+                    "bytes_len": len(data),
+                }
+        except asyncio.TimeoutError:
+            result["tcp_connect_and_idle"] = {
+                "connect_ok": True,
+                "connect_ms": connect_ms,
+                "idle_state": "open_after_600ms",
+            }
+        except OSError as exc:
+            result["tcp_connect_and_idle"] = {
+                "connect_ok": True,
+                "connect_ms": connect_ms,
+                "idle_state": "os_error_before_write",
+                "idle_ms": round((time.monotonic() - t_idle) * 1000.0, 1),
+                "error_type": type(exc).__name__,
+                "errno": exc.errno,
+                "error": redact_remote_secrets(str(exc)),
+            }
+    except Exception as exc:
+        result["tcp_connect_and_idle"] = {
+            "connect_ok": False,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "error_type": type(exc).__name__,
+            "errno": getattr(exc, "errno", None),
+            "error": redact_remote_secrets(str(exc)),
+        }
+        return result
+    finally:
+        if writer is not None:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    host_id = str(pair_record.get("HostID") or "")
+    sys_buid = str(pair_record.get("SystemBUID") or "")
+
+    # Probe 2: Direct StartSession with ProtocolVersion=2
+    result["raw_start_session_v2"] = await _raw_lockdown_roundtrip(
+        host,
+        port,
+        {
+            "Label": "uita-ci-dedicated",
+            "ProtocolVersion": "2",
+            "Request": "StartSession",
+            "HostID": host_id,
+            "SystemBUID": sys_buid,
+        },
+    )
+
+    # Probe 3: Direct StartSession without ProtocolVersion
+    result["raw_start_session_minimal"] = await _raw_lockdown_roundtrip(
+        host,
+        port,
+        {
+            "Label": "pyMobileDevice",
+            "Request": "StartSession",
+            "HostID": host_id,
+            "SystemBUID": sys_buid,
+        },
+    )
+
+    # Probe 4: QueryType with ProtocolVersion=2
+    result["raw_query_type_v2"] = await _raw_lockdown_roundtrip(
+        host,
+        port,
+        {"Label": "uita-ci-dedicated", "ProtocolVersion": "2", "Request": "QueryType"},
+    )
+
+    # Probe 5: Unauthenticated GetValue(ProductVersion)
+    result["raw_get_value_product_version"] = await _raw_lockdown_roundtrip(
+        host,
+        port,
+        {"Label": "uita-ci-dedicated", "ProtocolVersion": "2", "Request": "GetValue", "Key": "ProductVersion"},
+    )
+
+    # Probe 6: Immediate TLS ClientHello (tests if port 62078 expects TLS-first without plaintext StartSession)
+    t_tls = time.monotonic()
+    tls_writer: asyncio.StreamWriter | None = None
+    pem_path: str | None = None
+    try:
+        cert_pem = pair_record.get("HostCertificate")
+        key_pem = pair_record.get("HostPrivateKey")
+        if isinstance(cert_pem, (bytes, bytearray)) and isinstance(key_pem, (bytes, bytearray)):
+            with tempfile.NamedTemporaryFile("w+b", delete=False) as tf:
+                tf.write(bytes(cert_pem) + b"\n" + bytes(key_pem))
+                pem_path = tf.name
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(certfile=pem_path)
+            _, tls_writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ctx), timeout=6.0)
+            result["raw_tls_first"] = {
+                "ok": True,
+                "elapsed_ms": round((time.monotonic() - t_tls) * 1000.0, 1),
+            }
+    except Exception as exc:
+        result["raw_tls_first"] = {
+            "ok": False,
+            "elapsed_ms": round((time.monotonic() - t_tls) * 1000.0, 1),
+            "error_type": type(exc).__name__,
+            "errno": getattr(exc, "errno", None),
+            "error": redact_remote_secrets(str(exc)),
+        }
+    finally:
+        if tls_writer is not None:
+            tls_writer.close()
+            with suppress(Exception):
+                await tls_writer.wait_closed()
+        if pem_path:
+            with suppress(OSError):
+                os.unlink(pem_path)
+
+    return result
+
+
+async def _connect_tcp_lockdown_start_session_first(
+    *,
+    hostname: str,
+    identifier: str,
+    pair_record: dict[str, Any],
+    cache_dir: Path,
+    port: int,
+    label: str = "uita-ci-dedicated",
+) -> Any:
+    """Connect TcpLockdownClient by sending StartSession directly BEFORE QueryType/ValidatePair.
+
+    Works around pymobiledevice3 11.69.0's _initialize() -> QueryType -> areestablish_connection() ->
+    validate_pairing() bug where empty product_version ('0.0' < '7.0') sends legacy iOS 6 ValidatePair.
+    """
+    from pymobiledevice3.lockdown import TcpLockdownClient
+    from pymobiledevice3.service_connection import ServiceConnection, create_ssl_context
+
+    host_id = str(pair_record["HostID"])
+    system_buid = str(pair_record["SystemBUID"])
+    service = await ServiceConnection.create_using_tcp(hostname, port, keep_alive=True)
+    client = TcpLockdownClient(
+        service,
+        host_id=host_id,
+        hostname=hostname,
+        identifier=identifier,
+        label=label,
+        system_buid=system_buid,
+        pair_record=pair_record,
+        pairing_records_cache_folder=cache_dir,
+        port=port,
+        keep_alive=True,
+    )
+    try:
+        start_req = {
+            "Label": label,
+            "ProtocolVersion": "2",
+            "Request": "StartSession",
+            "HostID": host_id,
+            "SystemBUID": system_buid,
+        }
+        start_session = await service.send_recv_plist(start_req)
+        if not isinstance(start_session, dict) or start_session.get("Error"):
+            raise RuntimeError(
+                f"Direct StartSession rejected by lockdownd: {_sanitize_plist_response(start_session)}"
+            )
+        client.session_id = start_session.get("SessionID")
+        if start_session.get("EnableSessionSSL"):
+            with client.ssl_file() as pem_file:
+                await client.service.start_tls(
+                    create_ssl_context(
+                        pem_file,
+                        minimum_version=ssl.TLSVersion.TLSv1_2,
+                        maximum_version=ssl.TLSVersion.TLSv1_3,
+                    )
+                )
+        client.paired = True
+        client.all_values = await client.get_value()
+        client.udid = client.all_values.get("UniqueDeviceID") or identifier
+        client.unique_chip_id = client.all_values.get("UniqueChipID")
+        client.device_public_key = client.all_values.get("DevicePublicKey")
+        client.product_type = client.all_values.get("ProductType")
+        return client
+    except Exception:
+        with suppress(Exception):
+            await client.close()
+        raise
+
+
+async def _connect_tcp_lockdown_resilient(
+    *,
+    hostname: str,
+    identifier: str,
+    pair_record: dict[str, Any],
+    cache_dir: Path,
+    port: int,
+    diag_out: dict[str, Any] | None = None,
+) -> Any:
+    """Try pymobiledevice3 create_using_tcp(), falling back to direct StartSession-first handshake."""
+    from pymobiledevice3.lockdown import create_using_tcp
+
+    primary_err: Exception | None = None
+    try:
+        client = await asyncio.wait_for(
+            create_using_tcp(
+                hostname=hostname,
+                identifier=identifier,
+                pair_record=pair_record,
+                pairing_records_cache_folder=cache_dir,
+                port=port,
+                autopair=False,
+                keep_alive=True,
+            ),
+            timeout=25.0,
+        )
+        if getattr(client, "paired", False):
+            if diag_out is not None:
+                diag_out["connect_method"] = "create_using_tcp"
+            return client
+        # Unpaired despite pair_record — close and try StartSession-first
+        with suppress(Exception):
+            await client.close()
+        primary_err = RuntimeError("create_using_tcp returned paired=False")
+    except Exception as exc:
+        primary_err = exc
+        if diag_out is not None:
+            diag_out["create_using_tcp_error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
+
+    # Fallback: StartSession-first directly over TCP (skips QueryType & legacy ValidatePair)
+    try:
+        client = await asyncio.wait_for(
+            _connect_tcp_lockdown_start_session_first(
+                hostname=hostname,
+                identifier=identifier,
+                pair_record=pair_record,
+                cache_dir=cache_dir,
+                port=port,
+            ),
+            timeout=25.0,
+        )
+        if diag_out is not None:
+            diag_out["connect_method"] = "direct_start_session_first"
+        return client
+    except Exception as fallback_exc:
+        if diag_out is not None:
+            diag_out["direct_start_session_error"] = redact_remote_secrets(
+                f"{type(fallback_exc).__name__}: {fallback_exc}"
+            )
+        raise primary_err from fallback_exc
 
 
 def _stage_remote_pairing_for_pmd3(store: IosPairingRecordStore) -> Path | None:
@@ -101,6 +504,10 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
     vpn_host = (args.vpn_host or "").strip().strip("[]")
     if not is_private_or_vpn_host(vpn_host):
         raise ValueError(f"Refusing direct iOS qualification to non-private host {vpn_host!r}. Use Tailscale/WireGuard IP.")
+
+    vpn_host_v6 = (getattr(args, "vpn_host_v6", "") or "").strip().strip("[]")
+    if vpn_host_v6 and not is_private_or_vpn_host(vpn_host_v6):
+        raise ValueError(f"Refusing direct iOS qualification to non-private IPv6 host {vpn_host_v6!r}.")
 
     bundle = os.environ.get(args.bundle_env, "").strip()
     if not bundle:
@@ -152,40 +559,85 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
             # STAGE A — Basic direct iPhone connectivity (Lockdown :62078 + IPA)
             # =====================================================================
             report["stage_a"]["ran"] = True
-            tcp_lockdown = await asyncio.wait_for(
-                create_using_tcp(
+            active_host = vpn_host
+            tcp_diag: dict[str, Any] = {
+                "pair_record_meta": _summarize_pair_record_metadata(pair_record_dict),
+            }
+            report["stage_a"]["tcp_diagnostics"] = tcp_diag
+
+            try:
+                tcp_lockdown = await _connect_tcp_lockdown_resilient(
                     hostname=vpn_host,
                     identifier=udid,
                     pair_record=pair_record_dict,
-                    pairing_records_cache_folder=store.dir,
+                    cache_dir=store.dir,
                     port=IOS_LOCKDOWN_PORT,
-                    autopair=False,
-                    keep_alive=True,
-                ),
-                timeout=25.0,
-            )
+                    diag_out=tcp_diag,
+                )
+            except Exception as primary_exc:
+                # Run wire-level diagnostics on primary host
+                tcp_diag["ipv4_wire_probes"] = await _probe_raw_tcp_lockdown(
+                    vpn_host, IOS_LOCKDOWN_PORT, pair_record_dict
+                )
+                # If an IPv6 Tailscale address was also discovered, try it as well!
+                if vpn_host_v6:
+                    v6_diag: dict[str, Any] = {}
+                    tcp_diag["ipv6_attempt"] = v6_diag
+                    try:
+                        tcp_lockdown = await _connect_tcp_lockdown_resilient(
+                            hostname=vpn_host_v6,
+                            identifier=udid,
+                            pair_record=pair_record_dict,
+                            cache_dir=store.dir,
+                            port=IOS_LOCKDOWN_PORT,
+                            diag_out=v6_diag,
+                        )
+                        active_host = vpn_host_v6
+                        tcp_diag["active_family"] = "ipv6"
+                    except Exception:
+                        v6_diag["wire_probes"] = await _probe_raw_tcp_lockdown(
+                            vpn_host_v6, IOS_LOCKDOWN_PORT, pair_record_dict
+                        )
+                        raise primary_exc
+                else:
+                    raise
 
-            # Start background heartbeat to keep iPhone Wi-Fi Lockdown awake during CI run
-            hb_ready = asyncio.Event()
+            # Use TcpLockdownClient's built-in single heartbeat manager when available
+            # (starting a second concurrent HeartbeatService on the same host can cause iOS to drop services).
             hb_error: list[str] = []
-
-            async def _heartbeat_loop():
+            if hasattr(tcp_lockdown, "_ensure_heartbeat"):
                 try:
-                    hb = heartbeat.HeartbeatService(lockdown=tcp_lockdown)
-                    hb_ready.set()
-                    await hb.start()
-                except asyncio.CancelledError:
-                    pass
+                    await asyncio.wait_for(tcp_lockdown._ensure_heartbeat(), timeout=10.0)
+                    await asyncio.sleep(0.5)
+                    hb_internal = getattr(tcp_lockdown, "_heartbeat", None)
+                    hb_ok = hb_internal is not None and not hb_internal.done()
+                    if not hb_ok:
+                        hb_error.append("TcpLockdownClient built-in heartbeat did not stay active")
                 except Exception as exc:
                     hb_error.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
-                    hb_ready.set()
+            else:
+                hb_ready = asyncio.Event()
 
-            hb_task = asyncio.create_task(_heartbeat_loop())
-            await asyncio.wait_for(hb_ready.wait(), timeout=10.0)
-            await asyncio.sleep(0.5)
+                async def _heartbeat_loop():
+                    try:
+                        hb = heartbeat.HeartbeatService(lockdown=tcp_lockdown)
+                        hb_ready.set()
+                        await hb.start()
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:
+                        hb_error.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
+                        hb_ready.set()
+
+                hb_task = asyncio.create_task(_heartbeat_loop())
+                await asyncio.wait_for(hb_ready.wait(), timeout=10.0)
+                await asyncio.sleep(0.5)
+
             report["stage_a"]["checks"]["lockdown_and_heartbeat"] = {
                 "ok": len(hb_error) == 0,
                 "port": IOS_LOCKDOWN_PORT,
+                "connect_method": tcp_diag.get("connect_method"),
+                "active_family": _ip_family_label(active_host),
                 "heartbeat_error": hb_error[0] if hb_error else None,
             }
 
@@ -239,14 +691,12 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 try:
                     async def _coredevice_provider_factory():
                         # Open dedicated TCP Lockdown socket for CoreDeviceTunnelProxy
-                        cd_ld = await create_using_tcp(
-                            hostname=vpn_host,
+                        cd_ld = await _connect_tcp_lockdown_resilient(
+                            hostname=active_host,
                             identifier=udid,
                             pair_record=pair_record_dict,
-                            pairing_records_cache_folder=store.dir,
+                            cache_dir=store.dir,
                             port=IOS_LOCKDOWN_PORT,
-                            autopair=False,
-                            keep_alive=True,
                         )
                         proxy = await tunnel_service.CoreDeviceTunnelProxy.create(cd_ld)
                         return userspace_tunnel.TunnelProvider(service=proxy, lockdown=cd_ld)
@@ -520,6 +970,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
         except Exception as exc:
             report["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
             report["ok"] = False
+            print(json.dumps(report, indent=2), file=sys.stderr, flush=True)
             raise
         finally:
             if hb_task is not None:
@@ -547,6 +998,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Physical iPhone 3-Stage PC-Free Qualification Runner (v5)")
     parser.add_argument("--stage", choices=("connectivity", "A", "B", "C", "all"), default="connectivity")
     parser.add_argument("--vpn-host", required=True, help="iPhone Tailscale/WireGuard IP (e.g. 100.x.x.x)")
+    parser.add_argument("--vpn-host-v6", default="", help="Optional iPhone Tailscale IPv6 address (fd7a:...)")
     parser.add_argument("--udid", default="", help="Optional iPhone UDID override (defaults to bundle UDID)")
     parser.add_argument("--bundle-env", default="UITA_IOS_PAIRING_BUNDLE")
     parser.add_argument("--remote-pairing-port", type=int, default=0, help="Optional dynamic RemotePairing port if Test 3B fails")
