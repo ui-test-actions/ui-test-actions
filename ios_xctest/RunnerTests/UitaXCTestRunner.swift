@@ -12,12 +12,26 @@ import XCTest
 ///    via `XCUIApplication.snapshot()` WITHOUT calling `.activate()` on system hosts.
 /// 2. Drive physical iOS devices (iOS 17+) and Simulators via native `XCUICoordinate` & `XCUIScreen`.
 final class UitaXCTestRunner: XCTestCase {
-    private var shouldStop = false
+    private let stopLock = NSLock()
+    private var _shouldStop = false
     private let startTime = Date()
     private var listener: NWListener?
     private let serverQueue = DispatchQueue(label: "dev.uitest.xctest.server")
     private var authToken: String = ""
     private var defaultBundleId: String = ""
+
+    private var shouldStop: Bool {
+        get {
+            stopLock.lock()
+            defer { stopLock.unlock() }
+            return _shouldStop
+        }
+        set {
+            stopLock.lock()
+            _shouldStop = newValue
+            stopLock.unlock()
+        }
+    }
 
     private static let remoteSystemBundles: [String] = [
         "com.apple.DocumentManagerUICore.Service",
@@ -96,6 +110,7 @@ final class UitaXCTestRunner: XCTestCase {
 
     private static let protocolVersion = 2
     private static let maxKeepAliveRequests = 256
+    private static let firstRequestTimeoutSeconds: TimeInterval = 15.0
     private static let keepAliveIdleSeconds: TimeInterval = 60.0
 
     private var runnerHash: String {
@@ -118,22 +133,29 @@ final class UitaXCTestRunner: XCTestCase {
 
     private func handleConnection(_ conn: NWConnection) {
         conn.start(queue: serverQueue)
-        readRequest(conn: conn, buffer: Data(), handledCount: 0)
+        readRequest(conn: conn, buffer: Data(), handledCount: 0, deadline: nil)
     }
 
-    private func readRequest(conn: NWConnection, buffer: Data, handledCount: Int) {
-        var idleTimer: DispatchWorkItem?
-        if handledCount > 0 {
+    private func readRequest(conn: NWConnection, buffer: Data, handledCount: Int, deadline: DispatchWorkItem?) {
+        let activeTimer: DispatchWorkItem
+        if let existing = deadline {
+            activeTimer = existing
+        } else {
+            let timeout = handledCount == 0 ? Self.firstRequestTimeoutSeconds : Self.keepAliveIdleSeconds
             let timer = DispatchWorkItem { [weak conn] in
                 conn?.cancel()
             }
-            idleTimer = timer
-            serverQueue.asyncAfter(deadline: .now() + Self.keepAliveIdleSeconds, execute: timer)
+            serverQueue.asyncAfter(deadline: .now() + timeout, execute: timer)
+            activeTimer = timer
         }
 
         // Check if a complete pipelined/buffered request is already in `buffer`.
         if let parsed = Self.tryParseHTTPRequest(from: buffer) {
-            idleTimer?.cancel()
+            activeTimer.cancel()
+            if parsed.unsupportedTransferEncoding {
+                self.sendJSON(conn, status: 501, object: ["ok": false, "error": "transfer_encoding_unsupported"], keepAlive: false)
+                return
+            }
             if parsed.invalid {
                 conn.cancel()
                 return
@@ -142,6 +164,7 @@ final class UitaXCTestRunner: XCTestCase {
                 conn: conn,
                 method: parsed.method,
                 target: parsed.target,
+                httpVersion: parsed.httpVersion,
                 headers: parsed.headers,
                 body: parsed.body,
                 remainder: parsed.remainder,
@@ -151,8 +174,8 @@ final class UitaXCTestRunner: XCTestCase {
         }
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] chunk, _, isComplete, error in
-            idleTimer?.cancel()
             guard let self = self else {
+                activeTimer.cancel()
                 conn.cancel()
                 return
             }
@@ -161,10 +184,16 @@ final class UitaXCTestRunner: XCTestCase {
                 data.append(chunk)
             }
             guard data.count <= 1_048_576 else {
+                activeTimer.cancel()
                 conn.cancel()
                 return
             }
             if let parsed = Self.tryParseHTTPRequest(from: data) {
+                activeTimer.cancel()
+                if parsed.unsupportedTransferEncoding {
+                    self.sendJSON(conn, status: 501, object: ["ok": false, "error": "transfer_encoding_unsupported"], keepAlive: false)
+                    return
+                }
                 if parsed.invalid {
                     conn.cancel()
                     return
@@ -173,6 +202,7 @@ final class UitaXCTestRunner: XCTestCase {
                     conn: conn,
                     method: parsed.method,
                     target: parsed.target,
+                    httpVersion: parsed.httpVersion,
                     headers: parsed.headers,
                     body: parsed.body,
                     remainder: parsed.remainder,
@@ -181,17 +211,20 @@ final class UitaXCTestRunner: XCTestCase {
                 return
             }
             if isComplete || error != nil {
+                activeTimer.cancel()
                 conn.cancel()
                 return
             }
-            self.readRequest(conn: conn, buffer: data, handledCount: handledCount)
+            self.readRequest(conn: conn, buffer: data, handledCount: handledCount, deadline: activeTimer)
         }
     }
 
     private struct ParsedHTTPRequest {
         let invalid: Bool
+        let unsupportedTransferEncoding: Bool
         let method: String
         let target: String
+        let httpVersion: String
         let headers: [String: String]
         let body: Data
         let remainder: Data
@@ -211,9 +244,20 @@ final class UitaXCTestRunner: XCTestCase {
             if let idx = line.firstIndex(of: ":") {
                 let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                if k == "transfer-encoding" {
+                    return ParsedHTTPRequest(
+                        invalid: true, unsupportedTransferEncoding: true,
+                        method: "", target: "", httpVersion: "HTTP/1.1",
+                        headers: [:], body: Data(), remainder: Data()
+                    )
+                }
                 if k == "content-length" {
                     guard headers[k] == nil, let n = Int(v), n >= 0, n <= 1_048_576 - bodyStart else {
-                        return ParsedHTTPRequest(invalid: true, method: "", target: "", headers: [:], body: Data(), remainder: Data())
+                        return ParsedHTTPRequest(
+                            invalid: true, unsupportedTransferEncoding: false,
+                            method: "", target: "", httpVersion: "HTTP/1.1",
+                            headers: [:], body: Data(), remainder: Data()
+                        )
                     }
                     contentLength = n
                 }
@@ -230,7 +274,12 @@ final class UitaXCTestRunner: XCTestCase {
         let parts = reqLine.split(separator: " ")
         let method = parts.count > 0 ? String(parts[0]) : "GET"
         let target = parts.count > 1 ? String(parts[1]) : "/"
-        return ParsedHTTPRequest(invalid: false, method: method, target: target, headers: headers, body: body, remainder: remainder)
+        let httpVersion = parts.count > 2 ? String(parts[2]).uppercased() : "HTTP/1.1"
+        return ParsedHTTPRequest(
+            invalid: false, unsupportedTransferEncoding: false,
+            method: method, target: target, httpVersion: httpVersion,
+            headers: headers, body: body, remainder: remainder
+        )
     }
 
     private func verifyToken(_ headers: [String: String]) -> Bool {
@@ -251,7 +300,8 @@ final class UitaXCTestRunner: XCTestCase {
         object: [String: Any],
         keepAlive: Bool = false,
         remainder: Data = Data(),
-        handledCount: Int = 0
+        handledCount: Int = 0,
+        stopAfterSend: Bool = false
     ) {
         let body = (try? JSONSerialization.data(withJSONObject: object, options: [])) ?? Data("{}".utf8)
         sendRaw(
@@ -261,7 +311,8 @@ final class UitaXCTestRunner: XCTestCase {
             body: body,
             keepAlive: keepAlive,
             remainder: remainder,
-            handledCount: handledCount
+            handledCount: handledCount,
+            stopAfterSend: stopAfterSend
         )
     }
 
@@ -272,10 +323,19 @@ final class UitaXCTestRunner: XCTestCase {
         body: Data,
         keepAlive: Bool = false,
         remainder: Data = Data(),
-        handledCount: Int = 0
+        handledCount: Int = 0,
+        stopAfterSend: Bool = false
     ) {
-        let reason = status == 200 ? "OK" : (status == 401 ? "Unauthorized" : (status == 404 ? "Not Found" : "Error"))
-        let canKeepAlive = keepAlive && status == 200 && !shouldStop && (handledCount + 1) < Self.maxKeepAliveRequests
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 400: reason = "Bad Request"
+        case 401: reason = "Unauthorized"
+        case 404: reason = "Not Found"
+        case 501: reason = "Not Implemented"
+        default: reason = "Internal Server Error"
+        }
+        let canKeepAlive = keepAlive && !stopAfterSend && status == 200 && !shouldStop && (handledCount + 1) < Self.maxKeepAliveRequests
         let connHeader = canKeepAlive
             ? "Connection: keep-alive\r\nKeep-Alive: timeout=\(Int(Self.keepAliveIdleSeconds)), max=\(Self.maxKeepAliveRequests)"
             : "Connection: close"
@@ -283,12 +343,21 @@ final class UitaXCTestRunner: XCTestCase {
         var packet = Data(head.utf8)
         packet.append(body)
         conn.send(content: packet, completion: .contentProcessed { [weak self] sendErr in
-            guard let self = self, canKeepAlive, sendErr == nil else {
+            guard let self = self else {
+                conn.cancel()
+                return
+            }
+            if stopAfterSend {
+                conn.cancel()
+                self.shouldStop = true
+                return
+            }
+            guard canKeepAlive, sendErr == nil else {
                 conn.cancel()
                 return
             }
             self.serverQueue.async {
-                self.readRequest(conn: conn, buffer: remainder, handledCount: handledCount + 1)
+                self.readRequest(conn: conn, buffer: remainder, handledCount: handledCount + 1, deadline: nil)
             }
         })
     }
@@ -308,13 +377,19 @@ final class UitaXCTestRunner: XCTestCase {
         conn: NWConnection,
         method: String,
         target: String,
+        httpVersion: String,
         headers: [String: String],
         body: Data,
         remainder: Data,
         handledCount: Int
     ) {
-        let clientWantsClose = (headers["connection"] ?? "").lowercased().contains("close")
-        let keepAlive = !clientWantsClose
+        let connTokens = (headers["connection"] ?? "").lowercased()
+        let keepAlive: Bool
+        if httpVersion == "HTTP/1.0" {
+            keepAlive = connTokens.contains("keep-alive") && !connTokens.contains("close")
+        } else {
+            keepAlive = !connTokens.contains("close")
+        }
 
         if !verifyToken(headers) {
             sendJSON(conn, status: 401, object: ["ok": false, "error": "unauthorized"], keepAlive: false)
@@ -345,8 +420,7 @@ final class UitaXCTestRunner: XCTestCase {
             return
         }
         if path == "/shutdown" {
-            shouldStop = true
-            sendJSON(conn, status: 200, object: ["ok": true, "closing": true], keepAlive: false)
+            sendJSON(conn, status: 200, object: ["ok": true, "closing": true], keepAlive: false, stopAfterSend: true)
             return
         }
 
@@ -374,38 +448,37 @@ final class UitaXCTestRunner: XCTestCase {
                 let rawQuality = Double(query["quality"] ?? "80") ?? 80.0
                 let quality = CGFloat(max(20.0, min(98.0, rawQuality)) / 100.0)
                 let shot = XCUIScreen.main.screenshot()
-                if fmt == "jpeg" || fmt == "jpg" {
-                    var img = shot.image
-                    if scale < 0.99 {
-                        let targetSize = CGSize(
-                            width: max(1, round(img.size.width * CGFloat(scale))),
-                            height: max(1, round(img.size.height * CGFloat(scale)))
-                        )
-                        let rendererFormat = UIGraphicsImageRendererFormat()
-                        rendererFormat.scale = 1.0
-                        let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
-                        img = renderer.image { _ in
-                            img.draw(in: CGRect(origin: .zero, size: targetSize))
-                        }
-                    }
-                    if let jpg = img.jpegData(compressionQuality: quality) {
-                        self.sendRaw(conn, status: 200, contentType: "image/jpeg", body: jpg, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
-                    } else {
-                        self.sendRaw(conn, status: 200, contentType: "image/png", body: shot.pngRepresentation, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
-                    }
-                } else if scale < 0.99 {
-                    let img = shot.image
+                let img = shot.image
+                let pixelWidth = img.cgImage.map { CGFloat($0.width) } ?? (img.size.width * img.scale)
+                let pixelHeight = img.cgImage.map { CGFloat($0.height) } ?? (img.size.height * img.scale)
+
+                func renderScaledPixelImage(_ factor: Double) -> UIImage {
                     let targetSize = CGSize(
-                        width: max(1, round(img.size.width * CGFloat(scale))),
-                        height: max(1, round(img.size.height * CGFloat(scale)))
+                        width: max(1, round(pixelWidth * CGFloat(factor))),
+                        height: max(1, round(pixelHeight * CGFloat(factor)))
                     )
                     let rendererFormat = UIGraphicsImageRendererFormat()
                     rendererFormat.scale = 1.0
+                    rendererFormat.opaque = true
                     let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
-                    let resized = renderer.image { _ in
+                    return renderer.image { _ in
                         img.draw(in: CGRect(origin: .zero, size: targetSize))
                     }
-                    let png = resized.pngData() ?? shot.pngRepresentation
+                }
+
+                if fmt == "jpeg" || fmt == "jpg" {
+                    let targetImg = scale < 0.99 ? renderScaledPixelImage(scale) : img
+                    guard let jpg = targetImg.jpegData(compressionQuality: quality) else {
+                        self.sendJSON(conn, status: 500, object: ["ok": false, "error": "jpeg_encode_failed"], keepAlive: false)
+                        return
+                    }
+                    self.sendRaw(conn, status: 200, contentType: "image/jpeg", body: jpg, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                } else if scale < 0.99 {
+                    let resized = renderScaledPixelImage(scale)
+                    guard let png = resized.pngData() else {
+                        self.sendJSON(conn, status: 500, object: ["ok": false, "error": "png_encode_failed"], keepAlive: false)
+                        return
+                    }
                     self.sendRaw(conn, status: 200, contentType: "image/png", body: png, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
                 } else {
                     let png = shot.pngRepresentation

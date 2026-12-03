@@ -153,16 +153,31 @@ class TestV51IosImprovements(unittest.TestCase):
             self.assertFalse(d_mismatch["can_reuse"])
             self.assertEqual(d_mismatch["reason"], "hash_mismatch")
 
-            # Custom key omitted by LaunchServices -> version candidate filter
+            # Custom key omitted by LaunchServices -> version candidate filter (still requires /health hash!)
             d_ver = ios_remote.decide_runner_reuse({"CFBundleVersion": "2.100.200"}, meta)
             self.assertTrue(d_ver["can_reuse"])
-            self.assertEqual(d_ver["reason"], "bundle_version_candidate")
+            self.assertEqual(d_ver["reason"], "bundle_version_candidate_requires_health_hash")
+
+            # Unstamped local IPA MUST NOT be reused even if CFBundleVersion matches
+            unstamped_meta = {**meta, "runner_hash": None}
+            d_unstamped = ios_remote.decide_runner_reuse({"CFBundleVersion": "2.100.200"}, unstamped_meta)
+            self.assertFalse(d_unstamped["can_reuse"])
+            self.assertEqual(d_unstamped["reason"], "local_ipa_unstamped_no_runner_hash")
 
             # Force reinstall overrides match
             d_force = ios_remote.decide_runner_reuse(
                 {"UitaRunnerHash": "deadbeef1234567890abcdef"}, meta, force_reinstall=True
             )
             self.assertFalse(d_force["can_reuse"])
+
+            # /health identity verification helper enforces runner_hash match
+            qualify_physical_ios._verify_runner_health_identity(
+                {"ok": True, "runner_hash": "deadbeef1234567890abcdef"}, meta
+            )
+            with self.assertRaises(RuntimeError):
+                qualify_physical_ios._verify_runner_health_identity(
+                    {"ok": True, "runner_hash": "wrong-hash"}, meta
+                )
 
     def test_idevice_pair_remote_pairing_plist_normalization(self):
         idevice_plist = plistlib.dumps({
@@ -198,21 +213,33 @@ class TestV51IosImprovements(unittest.TestCase):
         self.assertFalse(staged_dir.exists())
 
     def test_generate_app_free_ikev2_mobileconfig(self):
+        with self.assertRaises(ValueError):
+            ios_remote.generate_ios_ikev2_mobileconfig(
+                remote_address="vpn.example.internal",
+                remote_identifier="vpn.example.internal",
+                local_identifier="iphone-ci@example.internal",
+                auth_method="Certificate",
+            )
         xml_bytes = ios_remote.generate_ios_ikev2_mobileconfig(
             remote_address="vpn.example.internal",
             remote_identifier="vpn.example.internal",
             local_identifier="iphone-ci@example.internal",
             auth_method="Certificate",
+            client_cert_p12_bytes=b"FAKE-P12",
+            client_cert_password="do-not-embed-by-default",
             enable_on_demand=True,
         )
         doc = plistlib.loads(xml_bytes)
         self.assertEqual(doc["PayloadType"], "Configuration")
         self.assertFalse(doc["PayloadRemovalDisallowed"])
-        vpn_payload = doc["PayloadContent"][0]
+        cert_payload = doc["PayloadContent"][0]
+        self.assertNotIn("Password", cert_payload)
+        vpn_payload = doc["PayloadContent"][1]
         self.assertEqual(vpn_payload["VPNType"], "IKEv2")
         self.assertEqual(vpn_payload["OnDemandEnabled"], 1)
         self.assertEqual(vpn_payload["IKEv2"]["RemoteAddress"], "vpn.example.internal")
         self.assertEqual(vpn_payload["IKEv2"]["EnablePFS"], 1)
+        self.assertEqual(vpn_payload["IKEv2"]["PayloadCertificateUUID"], cert_payload["PayloadUUID"])
 
     def test_ios_remote_client_pluggable_transports_and_valid_cli_flags(self):
         with tempfile.TemporaryDirectory() as td:
@@ -346,6 +373,138 @@ class TestV51IosImprovements(unittest.TestCase):
         self.assertEqual(qualify_physical_ios._percentile([10.0, 20.0, 30.0, 40.0, 50.0], 50), 30.0)
         self.assertEqual(qualify_physical_ios._percentile([10.0, 20.0, 30.0, 40.0, 50.0], 95), 48.0)
         self.assertIsNone(qualify_physical_ios._percentile([], 50))
+        self.assertEqual(qualify_physical_ios._format_http_host("fd7a:115c::1"), "[fd7a:115c::1]")
+        self.assertEqual(qualify_physical_ios._format_http_host("100.64.0.9"), "100.64.0.9")
+
+    def test_xctest_client_rejects_truncated_and_oversized_responses_and_recovers_cleanly(self):
+        class _TruncatedHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            post_hits = 0
+
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"12345")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
+                if self.path == "/oversized":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(ios_xctest.MAX_XCTEST_RESPONSE + 50))
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                type(self).post_hits += 1
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with ios_xctest.XCTestClient(f"http://127.0.0.1:{port}", token="t") as client:
+                with self.assertRaises(RuntimeError):
+                    client._request("GET", "/truncated")
+                with self.assertRaises(RuntimeError):
+                    client._request("GET", "/oversized")
+                # Next POST must open a fresh clean connection and execute exactly once!
+                res = client.tap(10, 20, target={"in_modal": False})
+                self.assertTrue(res["ok"])
+                self.assertEqual(_TruncatedHandler.post_hits, 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_rsd_forwarder_close_never_hangs_during_stuck_dial(self):
+        async def _run():
+            dial_started = asyncio.Event()
+
+            class _StuckDialRsd:
+                async def create_service_connection(self, _port: int):
+                    dial_started.set()
+                    await asyncio.sleep(60.0)
+
+            fwd = ios_native_driver.RsdLoopbackForwarder(_StuckDialRsd(), 58199, connect_timeout_s=30.0)
+            await fwd.start()
+            r, w = await asyncio.open_connection("127.0.0.1", fwd.local_port)
+            await asyncio.wait_for(dial_started.wait(), timeout=2.0)
+            # Closing forwarder while client is blocked inside dial MUST finish promptly (<2s)!
+            await asyncio.wait_for(fwd.close(), timeout=2.0)
+            self.assertEqual(len(fwd._client_tasks), 0)
+            w.close()
+            try:
+                await w.wait_closed()
+            except OSError:
+                pass
+
+        asyncio.run(_run())
+
+    def test_hid_rejects_non_finite_coordinates_and_native_requires_fixture(self):
+        for bad_args in (
+            (float("nan"), 10, 400, 800),
+            (10, float("inf"), 400, 800),
+            (10, 10, 0, 800),
+            (10, 10, 400, float("nan")),
+        ):
+            with self.assertRaises(ValueError):
+                ios_native_driver.point_to_hid_u16(*bad_args)
+
+        class _NoTouchRsd:
+            product_version = "27.0.1"
+            peer_info = {"Services": {ios_native_driver.RSD_SVC_SCREEN_CAPTURE: {}}}
+
+        with tempfile.TemporaryDirectory() as td:
+            rep = asyncio.run(
+                qualify_physical_ios._run_native_ios27_benchmark(
+                    _NoTouchRsd(), Path(td), target_bid="", allow_arbitrary_foreground=False
+                )
+            )
+            self.assertFalse(rep["ok"])
+            self.assertIn("fixture_foreground", rep["checks"])
+            self.assertFalse(rep["checks"]["fixture_foreground"]["ok"])
+            self.assertNotIn("coredevice_screenshot", rep["checks"])
+            self.assertNotIn("universal_hid_session", rep["checks"])
+
+    def test_signing_store_resets_runner_profile_on_fixture_only_restore(self):
+        p12 = b"P12-BYTES" * 4
+        fix = b"FIX-PROF" * 4
+        run = b"RUN-PROF" * 4
+        both = ios_remote.IosSigningBundleStore.export_bundle(
+            cert_p12_bytes=p12, cert_password="pw", fixture_profile_bytes=fix, runner_profile_bytes=run
+        )
+        fix_only = ios_remote.IosSigningBundleStore.export_bundle(
+            cert_p12_bytes=p12, cert_password="pw", fixture_profile_bytes=fix, runner_profile_bytes=None
+        )
+        with ios_remote.IosSigningBundleStore() as store:
+            i1 = store.restore_bundle(both["bundle_b64"])
+            self.assertIsNotNone(i1["runner_profile_path"])
+            i2 = store.restore_bundle(fix_only["bundle_b64"])
+            self.assertIsNone(i2["runner_profile_path"])
+            self.assertIsNone(store.runner_profile_path)
 
 
 if __name__ == "__main__":

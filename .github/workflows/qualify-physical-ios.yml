@@ -94,13 +94,25 @@ jobs:
     environment: physical-devices
     timeout-minutes: 25
     steps:
-      - name: Mask provided device IP and UDID in workflow logs
+      - name: Mask provided device IP and UDID in workflow logs (validated single-line)
         env:
           IOS_IP: ${{ inputs.ios_device_ip }}
           IOS_UDID: ${{ inputs.ios_udid }}
         run: |
-          if [[ -n "$IOS_IP" ]]; then echo "::add-mask::$IOS_IP"; fi
-          if [[ -n "$IOS_UDID" ]]; then echo "::add-mask::$IOS_UDID"; fi
+          python3 - <<'EOF'
+          import ipaddress, os, re
+          raw_ip = os.environ.get("IOS_IP", "")
+          if raw_ip:
+              if any(ch in raw_ip for ch in ("\n", "\r", "\x00")):
+                  raise SystemExit("ERROR: ios_device_ip contains forbidden control characters.")
+              addr = ipaddress.ip_address(raw_ip.strip().strip("[]"))
+              print(f"::add-mask::{addr}")
+          raw_udid = os.environ.get("IOS_UDID", "")
+          if raw_udid:
+              if not re.fullmatch(r"[0-9A-Za-z_-]{8,64}", raw_udid.strip()):
+                  raise SystemExit("ERROR: ios_udid has invalid format.")
+              print(f"::add-mask::{raw_udid.strip()}")
+          EOF
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -113,56 +125,79 @@ jobs:
       - name: Install pinned pymobiledevice3
         run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.1"
 
-      - name: Join Tailscale tailnet (optional transport, supports OIDC or OAuth)
+      - name: Join Tailscale tailnet (optional transport — v4.4.0 prebuilt binary, supports OIDC or OAuth)
         if: inputs.transport == 'tailscale'
-        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID || vars.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           audience: ${{ vars.TS_OIDC_AUDIENCE }}
           tags: tag:uita-ci
 
-      - name: Resolve iPhone endpoint & capture connectivity diagnostics (masked)
+      - name: Resolve iPhone endpoint & capture connectivity diagnostics (strictly validated)
         env:
           INPUT_TRANSPORT: ${{ inputs.transport }}
           INPUT_IOS_IP: ${{ inputs.ios_device_ip }}
         run: |
           python3 - <<'EOF'
-          import json, os, re, subprocess
+          import ipaddress, json, os, re, subprocess, sys
+          sys.path.insert(0, os.getcwd())
+          from remote_device import is_private_or_vpn_host
+
           transport = os.environ.get("INPUT_TRANSPORT", "tailscale").strip()
-          input_ip = os.environ.get("INPUT_IOS_IP", "").strip()
+          raw_input_ip = os.environ.get("INPUT_IOS_IP", "")
+          if any(ch in raw_input_ip for ch in ("\n", "\r", "\x00")):
+              raise SystemExit("ERROR: ios_device_ip contains forbidden newline/control characters.")
+          input_ip = ""
+          if raw_input_ip.strip():
+              parsed_addr = ipaddress.ip_address(raw_input_ip.strip().strip("[]"))
+              input_ip = str(parsed_addr)
+              if not is_private_or_vpn_host(input_ip):
+                  raise SystemExit("ERROR: ios_device_ip must be a private/VPN/LAN IP address.")
+
           if transport != "tailscale":
               if not input_ip:
-                  raise SystemExit(f"ios_device_ip is required when transport={transport!r}.")
+                  raise SystemExit(
+                      f"ERROR: ios_device_ip is required for pre-routed transport={transport!r}. "
+                      "Ensure this job runs on a runner with an active route to that private IP."
+                  )
               print(f"::add-mask::{input_ip}")
               with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
                   fh.write(f"RESOLVED_IOS_IP={input_ip}\n")
                   fh.write("RESOLVED_IOS_IPV6=\n")
-              print(json.dumps({"transport": transport, "direct_endpoint_configured": True}, indent=2))
+              print(json.dumps({"transport": transport, "pre_routed_endpoint_configured": True}, indent=2))
               raise SystemExit(0)
 
           raw = subprocess.check_output(["tailscale", "status", "--json"], text=True)
           data = json.loads(raw)
           peers = list((data.get("Peer") or {}).values())
           ios_peers = [p for p in peers if str(p.get("OS") or "").lower() == "ios"]
-          ios_peers.sort(key=lambda p: (not bool(p.get("Online")), not bool(p.get("Active"))))
 
           if input_ip:
-              chosen = next((p for p in peers if input_ip in (p.get("TailscaleIPs") or [])), None)
+              chosen = next((p for p in ios_peers if input_ip in (p.get("TailscaleIPs") or [])), None)
               if chosen is None:
-                  raise SystemExit("Explicit ios_device_ip did not match any peer in the tailnet (refusing silent fallback).")
+                  raise SystemExit("Explicit ios_device_ip did not match any iOS peer in the tailnet (refusing silent fallback).")
           else:
-              if not ios_peers:
-                  raise SystemExit("No iOS peer found in Tailscale tailnet and ios_device_ip was empty.")
-              chosen = ios_peers[0]
+              online_ios = [p for p in ios_peers if bool(p.get("Online"))]
+              if len(online_ios) == 0:
+                  raise SystemExit("No online iOS peer found in Tailscale tailnet and ios_device_ip was empty.")
+              if len(online_ios) > 1:
+                  raise SystemExit(
+                      f"Multiple online iOS peers ({len(online_ios)}) detected in tailnet; specify ios_device_ip explicitly."
+                  )
+              chosen = online_ios[0]
 
           ipv4 = ""
           ipv6 = ""
           for ip in (chosen.get("TailscaleIPs") or []):
-              if "." in ip and not ipv4:
-                  ipv4 = ip
-              elif ":" in ip and not ipv6:
-                  ipv6 = ip
+              try:
+                  addr_obj = ipaddress.ip_address(ip)
+              except ValueError:
+                  continue
+              if addr_obj.version == 4 and not ipv4:
+                  ipv4 = str(addr_obj)
+              elif addr_obj.version == 6 and not ipv6:
+                  ipv6 = str(addr_obj)
           for secret_name in (chosen.get("HostName"), chosen.get("DNSName")):
               if secret_name:
                   print(f"::add-mask::{secret_name}")
@@ -263,12 +298,12 @@ jobs:
           security unlock-keychain -p "$KC_PASS" "$KC_PATH"
 
           export APPLE_CERT_PASSWORD
-          if ! security import "$SIGN_DIR/dev.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH" 2>/dev/null; then
+          if ! security import "$SIGN_DIR/dev.p12" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -t cert -f pkcs12 -k "$KC_PATH" 2>/dev/null; then
             openssl pkcs12 -in "$SIGN_DIR/dev.p12" -nodes -passin "env:APPLE_CERT_PASSWORD" -out "$SIGN_DIR/dev.pem"
             chmod 600 "$SIGN_DIR/dev.pem"
             openssl pkcs12 -export -legacy -in "$SIGN_DIR/dev.pem" -passout "env:APPLE_CERT_PASSWORD" -out "$SIGN_DIR/dev-legacy.p12"
             chmod 600 "$SIGN_DIR/dev-legacy.p12"
-            security import "$SIGN_DIR/dev-legacy.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+            security import "$SIGN_DIR/dev-legacy.p12" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security -t cert -f pkcs12 -k "$KC_PATH"
             rm -f "$SIGN_DIR/dev.pem" "$SIGN_DIR/dev-legacy.p12"
           fi
 
@@ -398,6 +433,19 @@ jobs:
           INPUT_TRANSPORT: ${{ inputs.transport }}
         run: |
           security delete-keychain "$RUNNER_TEMP/ios-signing/uita-ci.keychain-db" 2>/dev/null || true
+          python3 - "$RUNNER_TEMP/ios-signing" <<'PY'
+          import sys
+          from pathlib import Path
+          d = Path(sys.argv[1])
+          if d.is_dir():
+              for p in d.rglob("*"):
+                  if p.is_file():
+                      try:
+                          p.write_bytes(b"\x00" * p.stat().st_size)
+                          p.unlink(missing_ok=True)
+                      except OSError:
+                          pass
+          PY
           rm -rf "$RUNNER_TEMP/ios-signing"
           if [[ "$INPUT_TRANSPORT" == "tailscale" ]]; then
             sudo tailscale logout || true
@@ -408,6 +456,12 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: physical-ios-qualification-stage-${{ inputs.stage }}
-          path: ${{ runner.temp }}/ios-evidence/
+          path: |
+            ${{ runner.temp }}/ios-evidence/ios-qualification-report.json
+            ${{ runner.temp }}/ios-evidence/ios-stage-b-screenshot.png
+            ${{ runner.temp }}/ios-evidence/ios-stage-c-after.png
+            ${{ runner.temp }}/ios-evidence/ios-stage-c-after-half.jpg
+            ${{ runner.temp }}/ios-evidence/ios-native-coredevice-screenshot.png
+            ${{ runner.temp }}/ios-evidence/ios-syslog-sample.txt
           if-no-files-found: warn
           retention-days: 14

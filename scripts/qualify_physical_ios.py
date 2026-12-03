@@ -66,10 +66,28 @@ from ios_remote import (
     IosPairingRecordStore,
     classify_ios_remote_error,
     decide_runner_reuse,
+    isolated_pmd3_home_folder,
     validate_ipa_archive,
 )
 from ios_xctest import XCTestClient
 from remote_device import is_private_or_vpn_host, redact_remote_secrets
+
+
+def _format_http_host(host: str) -> str:
+    clean = (host or "").strip().strip("[]")
+    return f"[{clean}]" if ":" in clean else clean
+
+
+def _verify_runner_health_identity(health_payload: dict[str, Any], runner_meta: dict[str, Any]) -> None:
+    """Verify authenticated `/health` reports the expected stamped `runner_hash` and protocol."""
+    want_hash = str(runner_meta.get("runner_hash") or "").strip()
+    if not want_hash:
+        return
+    got_hash = str(health_payload.get("runner_hash") or "").strip()
+    if got_hash != want_hash:
+        raise RuntimeError(
+            f"Installed runner hash mismatch on /health (expected {want_hash!r}, got {got_hash!r})"
+        )
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -122,7 +140,7 @@ async def _install_ipa_profiled(
             "method": "streaming_zip_conduit",
             "size_bytes": size_bytes,
             "total_ms": total_ms,
-            "effective_kbps": round((size_bytes / 1024.0) / max(0.001, total_ms / 1000.0), 1),
+            "effective_kib_s": round((size_bytes / 1024.0) / max(0.001, total_ms / 1000.0), 1),
         }
 
     ipa_bytes = ipa_path.read_bytes()
@@ -130,6 +148,7 @@ async def _install_ipa_profiled(
     afc_upload_ms = 0.0
     installd_ms = 0.0
     afc_cleanup_ms = 0.0
+    afc_cleanup_ok = False
 
     async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
         async with pmd3_afc.AfcService(service_provider) as afc:
@@ -144,8 +163,11 @@ async def _install_ipa_profiled(
                 installd_ms = _elapsed_ms(t_inst)
             finally:
                 t_clean = time.monotonic()
-                with suppress(Exception):
-                    await afc.rm_single(remote_path, force=True)
+                try:
+                    rm_res = await afc.rm_single(remote_path, force=True)
+                    afc_cleanup_ok = bool(rm_res is not False)
+                except Exception:
+                    afc_cleanup_ok = False
                 afc_cleanup_ms = _elapsed_ms(t_clean)
 
     total_ms = _elapsed_ms(t_total)
@@ -155,9 +177,10 @@ async def _install_ipa_profiled(
         "afc_upload_ms": afc_upload_ms,
         "installd_ms": installd_ms,
         "afc_cleanup_ms": afc_cleanup_ms,
+        "afc_cleanup_ok": afc_cleanup_ok,
         "total_ms": total_ms,
-        "upload_kbps": round((size_bytes / 1024.0) / max(0.001, afc_upload_ms / 1000.0), 1),
-        "effective_kbps": round((size_bytes / 1024.0) / max(0.001, total_ms / 1000.0), 1),
+        "upload_kib_s": round((size_bytes / 1024.0) / max(0.001, afc_upload_ms / 1000.0), 1),
+        "effective_kib_s": round((size_bytes / 1024.0) / max(0.001, total_ms / 1000.0), 1),
     }
 
 
@@ -166,10 +189,15 @@ async def _run_native_ios27_benchmark(
     out_dir: Path,
     *,
     target_bid: str = "",
+    allow_arbitrary_foreground: bool = False,
+    test_pasteboard: bool = False,
 ) -> dict[str, Any]:
-    """Validate and benchmark runner-free native iOS 27+ CoreDevice services (zero signing!)."""
-    from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
+    """Validate and benchmark runner-free native iOS 27+ CoreDevice services (zero signing!).
 
+    Privacy & safety invariant: refuses to capture screenshots or inject HID input unless a known
+    test fixture app (`target_bid`) was launched into the foreground (unless `allow_arbitrary_foreground`
+    is explicitly opted in), and skips device-wide pasteboard mutation unless `test_pasteboard=True`.
+    """
     native = NativeIos27Session(rsd)
     result: dict[str, Any] = {
         "ran": True,
@@ -178,15 +206,34 @@ async def _run_native_ios27_benchmark(
         "checks": {},
     }
 
-    # If a fixture app bundle ID is known, bring it to foreground so screenshots & HID gestures
-    # never touch or capture the user's personal Home Screen.
     fg_pid: int | None = None
     if target_bid:
-        with suppress(Exception):
+        try:
+            from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
+
             async with dvt_provider.DvtProvider(rsd) as dvt_fg:
                 async with process_control.ProcessControl(dvt_fg) as pc_fg:
                     fg_pid = await asyncio.wait_for(pc_fg.launch(target_bid), timeout=20.0)
+            if not fg_pid or int(fg_pid) <= 0:
+                raise RuntimeError(f"Fixture launch returned invalid PID {fg_pid!r}")
             await asyncio.sleep(0.8)
+            result["checks"]["fixture_foreground"] = {"ok": True, "bundle_id": target_bid, "pid": int(fg_pid)}
+        except Exception as exc:
+            result["checks"]["fixture_foreground"] = {
+                "ok": False,
+                "bundle_id": target_bid,
+                "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
+            }
+            return result
+    elif not allow_arbitrary_foreground:
+        result["checks"]["fixture_foreground"] = {
+            "ok": False,
+            "error": (
+                "Refusing runner-free screenshot/HID without a verified foreground test fixture "
+                "(--target-bundle-id or --app-ipa required; pass --allow-arbitrary-foreground to override)."
+            ),
+        }
+        return result
 
     try:
         # 1. Display geometry & lock state
@@ -200,14 +247,14 @@ async def _run_native_ios27_benchmark(
                     "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
                 }
 
-        # 2. CoreDevice ScreenCaptureService screenshot vs DVT screenshot
-        cd_shot = await native.screenshot(prefer="coredevice", timeout_s=20.0)
+        # 2. CoreDevice ScreenCaptureService screenshot (strict: allow_fallback=False so DVT never masks CoreDevice!)
+        cd_shot = await native.screenshot(prefer="coredevice", allow_fallback=False, timeout_s=20.0)
         if cd_shot.get("image_bytes"):
             (out_dir / "ios-native-coredevice-screenshot.png").write_bytes(cd_shot.pop("image_bytes"))
         result["checks"]["coredevice_screenshot"] = cd_shot
 
-        # 3. CoreDevice Pasteboard round-trip (zero signing)
-        if native.capabilities.get("coredevice_pasteboard"):
+        # 3. Optional CoreDevice Pasteboard round-trip (only when explicitly enabled so personal clipboard is untouched)
+        if test_pasteboard and native.capabilities.get("coredevice_pasteboard"):
             try:
                 marker = f"uita-native-pb-{secrets.token_hex(4)}"
                 set_res = await native.set_pasteboard(marker, timeout_s=10.0)
@@ -225,7 +272,13 @@ async def _run_native_ios27_benchmark(
                 }
 
         # 4. Native iOS 27+ UniversalHID touch + drag + virtual keyboard (inside authenticated touch_session!)
-        if native.capabilities.get("native_runner_free_touch_supported"):
+        if not native.capabilities.get("native_runner_free_touch_supported"):
+            result["checks"]["universal_hid_session"] = {
+                "ok": False,
+                "unsupported": True,
+                "error": "Device/DDI does not expose displayservice + universalhidservice.",
+            }
+        else:
             t_hid_boot = time.monotonic()
             try:
                 async with native.hid_session() as hid:
@@ -242,18 +295,27 @@ async def _run_native_ios27_benchmark(
                                 vp = (float(pw) / float(scale), float(ph) / float(scale))
                             else:
                                 vp = (float(pw), float(ph))
+                    # Capture pre-HID screenshot, perform swipe on fixture scroll view, capture post-HID screenshot
+                    # to verify observable UI pixel change on device (not just successful HID packet send!).
+                    before_shot = await native.screenshot(prefer="coredevice", allow_fallback=False, timeout_s=15.0)
+                    before_bytes = before_shot.get("image_bytes") if isinstance(before_shot, dict) else None
                     tap_res = await hid.tap_point(vp[0] * 0.5, vp[1] * 0.5, viewport=vp)
                     drag_res = await hid.drag_points(
-                        vp[0] * 0.5, vp[1] * 0.75, vp[0] * 0.5, vp[1] * 0.35, viewport=vp, steps=16, duration_s=0.3
+                        vp[0] * 0.5, vp[1] * 0.78, vp[0] * 0.5, vp[1] * 0.30, viewport=vp, steps=16, duration_s=0.35
                     )
+                    await asyncio.sleep(0.35)
+                    after_shot = await native.screenshot(prefer="coredevice", allow_fallback=False, timeout_s=15.0)
+                    after_bytes = after_shot.get("image_bytes") if isinstance(after_shot, dict) else None
+                    ui_pixels_changed = bool(before_bytes and after_bytes and before_bytes != after_bytes)
                     kb_res = await hid.type_ascii("uita-hid")
                     result["checks"]["universal_hid_session"] = {
-                        "ok": bool(tap_res.get("ok") and drag_res.get("ok") and kb_res.get("ok")),
+                        "ok": bool(tap_res.get("ok") and drag_res.get("ok") and kb_res.get("ok") and ui_pixels_changed),
                         "session_boot_ms": hid_boot_ms,
                         "viewport_used": [round(vp[0], 1), round(vp[1], 1)],
                         "tap_ms": tap_res.get("elapsed_ms"),
                         "drag_ms": drag_res.get("elapsed_ms"),
                         "keyboard_type_ms": kb_res.get("elapsed_ms"),
+                        "ui_pixels_changed": ui_pixels_changed,
                     }
             except Exception as exc:
                 result["checks"]["universal_hid_session"] = {
@@ -272,10 +334,14 @@ async def _run_native_ios27_benchmark(
                     async with process_control.ProcessControl(dvt_end) as pc_end:
                         await asyncio.wait_for(pc_end.kill(fg_pid), timeout=10.0)
 
-    core_shot_ok = bool(result["checks"].get("coredevice_screenshot", {}).get("ok"))
-    hid_chk = result["checks"].get("universal_hid_session")
-    hid_ok = True if hid_chk is None else bool(hid_chk.get("ok"))
-    result["ok"] = core_shot_ok and hid_ok
+    core_shot_ok = bool(
+        result["checks"].get("coredevice_screenshot", {}).get("ok")
+        and result["checks"].get("coredevice_screenshot", {}).get("backend") == "coredevice_screen_capture"
+    )
+    hid_ok = bool(result["checks"].get("universal_hid_session", {}).get("ok"))
+    pb_chk = result["checks"].get("pasteboard_roundtrip")
+    pb_ok = True if pb_chk is None else bool(pb_chk.get("ok"))
+    result["ok"] = core_shot_ok and hid_ok and pb_ok
     return result
 
 
@@ -894,7 +960,11 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
     tcp_lockdown: Any = None
     hb_task: asyncio.Task | None = None
 
-    with apply_wan_pytcp_tuning(enabled=bool(getattr(args, "wan_pytcp_tuning", False))) as wan_tuning_info, IosPairingRecordStore() as store:
+    with (
+        apply_wan_pytcp_tuning(enabled=bool(getattr(args, "wan_pytcp_tuning", False))) as wan_tuning_info,
+        IosPairingRecordStore() as store,
+        isolated_pmd3_home_folder(store.dir),
+    ):
         report["wan_pytcp_tuning"] = wan_tuning_info
         store_info = store.restore_bundle(bundle)
         udid = args.udid.strip() or store_info["udid"]
@@ -1331,23 +1401,28 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                             pc_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
                         report["stage_b"]["checks"]["launch_and_terminate"] = pc_res
                     else:
-                        # No fixture bundle supplied; capture DVT screenshot directly
-                        try:
-                            t_shot = time.monotonic()
-                            async with dvt_screenshot.Screenshot(dvt) as sc:
-                                png_bytes = await asyncio.wait_for(sc.get_screenshot(), timeout=20.0)
-                            perf["dvt_screenshot_ms"] = _elapsed_ms(t_shot)
-                            dims = _png_dimensions(png_bytes)
-                            (out_dir / "ios-stage-b-screenshot.png").write_bytes(png_bytes)
+                        if getattr(args, "allow_arbitrary_foreground", False):
+                            try:
+                                t_shot = time.monotonic()
+                                async with dvt_screenshot.Screenshot(dvt) as sc:
+                                    png_bytes = await asyncio.wait_for(sc.get_screenshot(), timeout=20.0)
+                                perf["dvt_screenshot_ms"] = _elapsed_ms(t_shot)
+                                dims = _png_dimensions(png_bytes)
+                                (out_dir / "ios-stage-b-screenshot.png").write_bytes(png_bytes)
+                                shot_res = {
+                                    "ok": dims is not None and len(png_bytes) > 1000,
+                                    "bytes": len(png_bytes),
+                                    "width": dims[0] if dims else None,
+                                    "height": dims[1] if dims else None,
+                                    "elapsed_ms": perf["dvt_screenshot_ms"],
+                                }
+                            except Exception as exc:
+                                shot_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
+                        else:
                             shot_res = {
-                                "ok": dims is not None and len(png_bytes) > 1000,
-                                "bytes": len(png_bytes),
-                                "width": dims[0] if dims else None,
-                                "height": dims[1] if dims else None,
-                                "elapsed_ms": perf["dvt_screenshot_ms"],
+                                "ok": True,
+                                "skipped": "no_fixture_target_refusing_personal_home_screen_capture",
                             }
-                        except Exception as exc:
-                            shot_res["error"] = redact_remote_secrets(f"{type(exc).__name__}: {exc}")
                     report["stage_b"]["checks"]["screenshot"] = shot_res
 
                 # Syslog (bounded 5-second collection via OsTraceService; secrets redacted)
@@ -1384,7 +1459,13 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
             # =====================================================================
             if "NATIVE" in stages_requested and rsd is not None:
                 t_nat = time.monotonic()
-                native_rep = await _run_native_ios27_benchmark(rsd, out_dir, target_bid=installed_target_bid)
+                native_rep = await _run_native_ios27_benchmark(
+                    rsd,
+                    out_dir,
+                    target_bid=installed_target_bid,
+                    allow_arbitrary_foreground=bool(getattr(args, "allow_arbitrary_foreground", False)),
+                    test_pasteboard=bool(getattr(args, "test_pasteboard", False)),
+                )
                 perf["native_ios27_total_ms"] = _elapsed_ms(t_nat)
                 report["stage_native"] = native_rep
                 if native_rep["checks"].get("coredevice_screenshot", {}).get("elapsed_ms") is not None:
@@ -1461,9 +1542,17 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                 xctest_port = int(args.xctest_port or DEFAULT_REMOTE_XCTEST_PORT)
-                in_tunnel_mode = getattr(args, "xctest_in_tunnel", "auto")
+                in_tunnel_mode = getattr(args, "xctest_in_tunnel", "always")
+                transport_mode = str(getattr(args, "transport", "auto") or "auto")
+                encrypted_vpn_transport = transport_mode in ("tailscale", "wireguard", "ikev2")
+                allow_direct_fallback = (
+                    in_tunnel_mode == "never"
+                    or (in_tunnel_mode == "auto" and encrypted_vpn_transport)
+                )
+                stress_n = int(getattr(args, "stress_iterations", 0) or 0)
+                xcui_session_timeout_s = max(600.0, 300.0 + stress_n * 25.0)
 
-                async def _boot_and_verify_xctest() -> tuple[Any, Any, XCTestClient, str, dict[str, Any], RsdLoopbackForwarder | None, str]:
+                async def _boot_and_verify_xctest() -> tuple[Any, Any, XCTestClient, str, dict[str, Any], RsdLoopbackForwarder | None, str, list[str]]:
                     token = secrets.token_hex(32)
                     cfg = await TestConfig.create_for(
                         rsd,
@@ -1481,7 +1570,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     async def _run_xcuitest():
                         try:
                             svc = XCUITestService(rsd)
-                            await svc.run(cfg, timeout=600.0)
+                            await svc.run(cfg, timeout=xcui_session_timeout_s)
                         except asyncio.CancelledError:
                             pass
                         except Exception as exc:
@@ -1489,72 +1578,87 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
 
                     task = asyncio.create_task(_run_xcuitest())
                     fwd: RsdLoopbackForwarder | None = None
-                    if in_tunnel_mode in ("auto", "always"):
-                        fwd = RsdLoopbackForwarder(rsd, xctest_port)
-                        await fwd.start()
+                    tunnel_client: XCTestClient | None = None
+                    direct_client: XCTestClient | None = None
+                    try:
+                        if in_tunnel_mode in ("auto", "always"):
+                            fwd = RsdLoopbackForwarder(rsd, xctest_port)
+                            await fwd.start()
+                            tunnel_client = XCTestClient(fwd.local_url, token=token, allow_private_network=False)
 
-                    direct_url = f"http://{active_host}:{xctest_port}"
-                    tunnel_client = XCTestClient(fwd.local_url, token=token, allow_private_network=False) if fwd else None
-                    direct_client = (
-                        XCTestClient(direct_url, token=token, allow_private_network=True)
-                        if in_tunnel_mode != "always"
-                        else None
-                    )
-                    chosen_client: XCTestClient | None = None
-                    chosen_url = ""
-                    chosen_transport = ""
-                    health_payload: dict[str, Any] = {}
-                    for poll_i in range(45):
-                        if task.done():
-                            break
-                        # Prefer encrypted in-tunnel loopback forwarder first!
-                        if tunnel_client is not None:
-                            try:
-                                res = await asyncio.to_thread(tunnel_client.health, timeout=2.5)
-                                if isinstance(res, dict) and res.get("ok"):
-                                    chosen_client = tunnel_client
-                                    chosen_url = fwd.local_url  # type: ignore[union-attr]
-                                    chosen_transport = "rsd_encrypted_in_tunnel_loopback"
-                                    health_payload = res
-                                    break
-                            except Exception:
-                                pass
-                        # Fallback to direct private network endpoint when mode == auto/never
-                        if direct_client is not None and (in_tunnel_mode == "never" or poll_i >= 3):
-                            try:
-                                res = await asyncio.to_thread(direct_client.health, timeout=2.5)
-                                if isinstance(res, dict) and res.get("ok"):
-                                    chosen_client = direct_client
-                                    chosen_url = direct_url
-                                    chosen_transport = "direct_private_http"
-                                    health_payload = res
-                                    break
-                            except Exception:
-                                pass
-                        await asyncio.sleep(0.5)
+                        direct_url = f"http://{_format_http_host(active_host)}:{xctest_port}"
+                        if allow_direct_fallback:
+                            with suppress(ValueError):
+                                direct_client = XCTestClient(direct_url, token=token, allow_private_network=True)
 
-                    if chosen_client is None:
-                        if tunnel_client is not None:
-                            tunnel_client.close()
-                        if direct_client is not None:
+                        chosen_client: XCTestClient | None = None
+                        chosen_url = ""
+                        chosen_transport = ""
+                        health_payload: dict[str, Any] = {}
+                        for poll_i in range(45):
+                            if task.done():
+                                break
+                            # Prefer encrypted in-tunnel loopback forwarder first!
+                            if tunnel_client is not None:
+                                try:
+                                    res = await asyncio.to_thread(tunnel_client.health, timeout=2.5)
+                                    if isinstance(res, dict) and res.get("ok"):
+                                        chosen_client = tunnel_client
+                                        chosen_url = fwd.local_url  # type: ignore[union-attr]
+                                        chosen_transport = "rsd_encrypted_in_tunnel_loopback"
+                                        health_payload = res
+                                        break
+                                except Exception:
+                                    pass
+                            # Fallback to direct encrypted-VPN HTTP leg ONLY when permitted
+                            if direct_client is not None and (in_tunnel_mode == "never" or poll_i >= 3):
+                                try:
+                                    res = await asyncio.to_thread(direct_client.health, timeout=2.5)
+                                    if isinstance(res, dict) and res.get("ok"):
+                                        chosen_client = direct_client
+                                        chosen_url = direct_url
+                                        chosen_transport = "direct_encrypted_vpn_http"
+                                        health_payload = res
+                                        break
+                                except Exception:
+                                    pass
+                            await asyncio.sleep(0.5)
+
+                        if chosen_client is None:
+                            raise RuntimeError(
+                                f"UitaXCTestRunner did not become healthy on port {xctest_port} "
+                                f"(mode={in_tunnel_mode}, direct_fallback={allow_direct_fallback}): {errs}"
+                            )
+
+                        # Validate stamped runner_hash on EVERY boot!
+                        _verify_runner_health_identity(health_payload, runner_meta)
+
+                        # Close unused candidate client/forwarder
+                        if chosen_client is tunnel_client and direct_client is not None:
                             direct_client.close()
+                            direct_client = None
+                        elif chosen_client is direct_client:
+                            if tunnel_client is not None:
+                                tunnel_client.close()
+                                tunnel_client = None
+                            if fwd is not None:
+                                await fwd.close()
+                                fwd = None
+                        return task, token, chosen_client, chosen_url, health_payload, fwd, chosen_transport, errs
+                    except BaseException:
+                        if tunnel_client is not None:
+                            with suppress(Exception):
+                                tunnel_client.close()
+                        if direct_client is not None:
+                            with suppress(Exception):
+                                direct_client.close()
                         if fwd is not None:
-                            await fwd.close()
+                            with suppress(Exception):
+                                await fwd.close()
                         task.cancel()
                         with suppress(asyncio.CancelledError, Exception):
                             await task
-                        raise RuntimeError(f"UitaXCTestRunner did not become healthy on port {xctest_port}: {errs}")
-
-                    # Close unused candidate client/forwarder
-                    if chosen_client is tunnel_client and direct_client is not None:
-                        direct_client.close()
-                    elif chosen_client is direct_client:
-                        if tunnel_client is not None:
-                            tunnel_client.close()
-                        if fwd is not None:
-                            await fwd.close()
-                            fwd = None
-                    return task, token, chosen_client, chosen_url, health_payload, fwd, chosen_transport
+                        raise
 
                 t_boot = time.monotonic()
                 xcui_task: Any = None
@@ -1564,6 +1668,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 health_payload: dict[str, Any] = {}
                 forwarder: RsdLoopbackForwarder | None = None
                 xctest_transport_used = ""
+                xcui_errs: list[str] = []
 
                 try:
                     try:
@@ -1575,28 +1680,11 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                             health_payload,
                             forwarder,
                             xctest_transport_used,
+                            xcui_errs,
                         ) = await _boot_and_verify_xctest()
-                        want_hash = str(runner_meta.get("runner_hash") or "")
-                        got_hash = str(health_payload.get("runner_hash") or "")
-                        if want_reuse and runner_install_outcome == "reused" and want_hash and got_hash != want_hash:
-                            raise RuntimeError(
-                                f"Installed runner hash mismatch on /health (expected {want_hash}, got {got_hash!r})"
-                            )
                     except Exception as boot_exc:
                         if runner_install_outcome == "reused":
-                            # Bounded single recovery: clean up old session, install fresh signed runner, and retry once!
-                            if client is not None:
-                                with suppress(Exception):
-                                    await asyncio.to_thread(client.shutdown)
-                                client = None
-                            if forwarder is not None:
-                                await forwarder.close()
-                                forwarder = None
-                            if xcui_task is not None:
-                                xcui_task.cancel()
-                                with suppress(asyncio.CancelledError, Exception):
-                                    await xcui_task
-                                xcui_task = None
+                            # Bounded single recovery: install fresh signed runner and re-verify (including hash check!)
                             runner_install_outcome = "reinstalled_after_validation_failure"
                             reuse_decision["reinstall_trigger"] = redact_remote_secrets(str(boot_exc))
                             runner_install_profile = await _install_runner_now()
@@ -1613,6 +1701,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                                 health_payload,
                                 forwarder,
                                 xctest_transport_used,
+                                xcui_errs,
                             ) = await _boot_and_verify_xctest()
                         else:
                             raise
@@ -1809,7 +1898,6 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     }
 
                     # 10. Optional Long-Running Physical iPhone Stress & Reliability Suite
-                    stress_n = int(getattr(args, "stress_iterations", 0) or 0)
                     if stress_n > 0:
                         res_before = _process_resource_snapshot()
                         snap_lat: list[float] = []
@@ -1817,8 +1905,13 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                         shot_lat: list[float] = []
                         reconn_lat: list[float] = []
                         failures: list[dict[str, Any]] = []
+                        aborted_reason: str | None = None
                         t_stress = time.monotonic()
                         for i in range(stress_n):
+                            if xcui_task is not None and xcui_task.done():
+                                aborted_reason = f"xctest_session_exited_early:{xcui_errs[-1] if xcui_errs else 'unknown'}"
+                                failures.append({"iteration": i + 1, "error": aborted_reason})
+                                break
                             try:
                                 ts = time.monotonic()
                                 s = await asyncio.to_thread(
@@ -1979,8 +2072,10 @@ def main() -> int:
     parser.add_argument("--force-reinstall-runner", action="store_true", help="Force cold reinstall of UitaXCTestRunner even when --reuse-runner is set")
     parser.add_argument("--wan-pytcp-tuning", action="store_true", help="Apply WAN/DERP-tuned PyTCP sysctls (higher RTO floor & nudge delay) on UserspaceRsdTunnel")
     parser.add_argument("--streaming-install", action="store_true", help="Use StreamingZipConduitService instead of AFC+InstallationProxy for runner install")
-    parser.add_argument("--xctest-in-tunnel", choices=("auto", "always", "never"), default="auto", help="Route XCTestClient HTTP inside encrypted UserspaceRsdTunnel loopback forwarder")
-    parser.add_argument("--benchmark-native", action="store_true", help="Run iOS 27+ runner-free CoreDevice ScreenCapture + UniversalHID + Pasteboard + AXAudit benchmark")
+    parser.add_argument("--xctest-in-tunnel", choices=("auto", "always", "never"), default="always", help="Route XCTestClient HTTP inside encrypted UserspaceRsdTunnel loopback forwarder (default: always)")
+    parser.add_argument("--benchmark-native", action="store_true", help="Run iOS 27+ runner-free CoreDevice ScreenCapture + UniversalHID + AXAudit benchmark")
+    parser.add_argument("--test-pasteboard", action="store_true", help="Include CoreDevice pasteboard write/read test during native benchmark (off by default to protect clipboard)")
+    parser.add_argument("--allow-arbitrary-foreground", action="store_true", help="Allow native screenshot/HID without launching a known test fixture app (NOT recommended on personal phones)")
     parser.add_argument("--stress-iterations", type=int, default=0, help="Run N sustained UI automation + keep-alive + reconnect stress cycles")
     parser.add_argument("--cleanup-apps", action="store_true", help="Uninstall fixture & runner apps after verification (frees Free account 3-app slots)")
     parser.add_argument("--output-dir", required=True)

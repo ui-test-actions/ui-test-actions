@@ -261,7 +261,35 @@ class XCTestClient:
                     conn, was_reused = self._ensure_conn_locked(timeout)
                     conn.request(method, path, body=body, headers=headers)
                     resp = conn.getresponse()
+                    declared_len_hdr = resp.getheader("Content-Length")
+                    declared_len: int | None = None
+                    if declared_len_hdr is not None:
+                        try:
+                            declared_len = int(declared_len_hdr.strip())
+                        except ValueError:
+                            self._close_locked()
+                            raise RuntimeError("XCTest runner returned invalid Content-Length header.")
+                        if declared_len < 0 or declared_len > MAX_XCTEST_RESPONSE:
+                            if conn is self._conn:
+                                self._close_locked()
+                            else:
+                                conn.close()
+                            raise RuntimeError("XCTest runner response exceeded the size limit.")
                     raw = resp.read(MAX_XCTEST_RESPONSE + 1)
+                    if len(raw) > MAX_XCTEST_RESPONSE:
+                        if conn is self._conn:
+                            self._close_locked()
+                        else:
+                            conn.close()
+                        raise RuntimeError("XCTest runner response exceeded the size limit.")
+                    if declared_len is not None and len(raw) != declared_len:
+                        if conn is self._conn:
+                            self._close_locked()
+                        else:
+                            conn.close()
+                        raise RuntimeError(
+                            f"XCTest runner returned truncated response ({len(raw)} of {declared_len} bytes)."
+                        )
                     resp_conn_hdr = (resp.getheader("Connection") or "").lower()
                     if not self.keep_alive or "close" in resp_conn_hdr or resp.will_close or resp.status >= 300:
                         if conn is self._conn:
@@ -270,8 +298,6 @@ class XCTestClient:
                             conn.close()
                     elif conn is self._conn:
                         self._conn_last_used = time.monotonic()
-                    if len(raw) > MAX_XCTEST_RESPONSE:
-                        raise RuntimeError("XCTest runner response exceeded the size limit.")
                     if resp.status >= 300:
                         raise RuntimeError(f"XCTest runner returned HTTP {resp.status}")
                     return resp.getheader("Content-Type", ""), raw

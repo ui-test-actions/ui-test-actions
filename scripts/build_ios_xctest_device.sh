@@ -94,14 +94,17 @@ if [[ ! -d "$runner_app" ]]; then
   exit 1
 fi
 
-# Compute canonical deterministic runner identity hash (sources + project + build recipe + bundle ID + signing profile UUID)
-runner_hash="$(python3 - "$root_dir" "$runner_bid" "$sign_id" "$runner_plist" <<'PY'
+# Compute canonical deterministic runner identity hash (sources + project + schemes + Xcode/SDK + flags + signing)
+xcode_ver="$(xcodebuild -version 2>/dev/null | tr '\n' ' ' || true)"
+sdk_ver="$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)"
+strip_swift_testing="${UITA_STRIP_SWIFT_TESTING:-1}"
+runner_hash="$(python3 - "$root_dir" "$runner_bid" "$sign_id" "$runner_plist" "$xcode_ver" "$sdk_ver" "$strip_swift_testing" <<'PY'
 import hashlib, json, plistlib, sys
 from pathlib import Path
 root = Path(sys.argv[1]).resolve()
-runner_bid = sys.argv[2]
-sign_id = sys.argv[3]
+runner_bid, sign_id = sys.argv[2], sys.argv[3]
 prof = plistlib.loads(Path(sys.argv[4]).read_bytes())
+xcode_ver, sdk_ver, strip_testing = sys.argv[5], sys.argv[6], sys.argv[7]
 h = hashlib.sha256()
 meta = {
     "schema": "uita_runner_identity_v2",
@@ -110,16 +113,25 @@ meta = {
     "sign_id": sign_id,
     "profile_uuid": str(prof.get("UUID") or ""),
     "team_ids": list(prof.get("TeamIdentifier") or []),
+    "xcode_version": xcode_ver.strip(),
+    "sdk_version": sdk_ver.strip(),
+    "strip_swift_testing": strip_testing,
 }
 h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
-for rel in (
+files_to_hash = [
     "ios_xctest/RunnerTests/UitaXCTestRunner.swift",
     "ios_xctest/RunnerTests/Info.plist",
     "ios_xctest/HostApp/AppDelegate.swift",
     "ios_xctest/HostApp/Info.plist",
     "ios_xctest/UitaXCTestRunner.xcodeproj/project.pbxproj",
     "scripts/build_ios_xctest_device.sh",
-):
+    "scripts/setup_ios_signing_creds.py",
+]
+schemes_dir = root / "ios_xctest/UitaXCTestRunner.xcodeproj/xcshareddata/xcschemes"
+if schemes_dir.is_dir():
+    for sp in sorted(schemes_dir.glob("*.xcscheme")):
+        files_to_hash.append(str(sp.relative_to(root)))
+for rel in files_to_hash:
     p = root / rel
     if p.is_file():
         h.update(rel.encode("utf-8"))
@@ -129,13 +141,8 @@ for rel in (
 print(h.hexdigest()[:24])
 PY
 )"
-# Numeric monotonic-compatible CFBundleVersion derived from hash (max 3 dot-separated ints, Apple format)
-runner_build_ver="$(python3 - "$runner_hash" <<'PY'
-import sys
-hv = int(sys.argv[1][:12], 16)
-print(f"2.{(hv >> 16) & 0xFFFF}.{hv & 0xFFFF}")
-PY
-)"
+# Apple-compliant CFBundleVersion (major.minor.patch with 2-digit minor/patch; exact identity is in UitaRunnerHash)
+runner_build_ver="${UITA_RUNNER_BUILD_VERSION:-2.1.0}"
 
 package_ipa() {
   local app_path="$1"
@@ -152,23 +159,44 @@ package_ipa() {
   cp -R "$app_path" "$stage/Payload/"
   local staged_app="$stage/Payload/$(basename "$app_path")"
 
-  # Remove unused Swift Testing.framework ONLY if NO Mach-O binary in the runner bundle links against it.
+  # Remove unused Swift Testing.framework ONLY if full Mach-O inspection succeeds with zero errors AND zero references.
   if [[ "${UITA_STRIP_SWIFT_TESTING:-1}" == "1" && -d "$staged_app/Frameworks/Testing.framework" ]]; then
     local testing_referenced=0
-    while IFS= read -r -d '' bin_file; do
-      if [[ "$bin_file" == *"/Testing.framework/"* ]]; then
-        continue
-      fi
-      if otool -L "$bin_file" 2>/dev/null | grep -q "Testing.framework"; then
-        testing_referenced=1
-        break
-      fi
-    done < <(find "$staged_app" -type f -perm +111 -print0 2>/dev/null)
-    if [[ "$testing_referenced" -eq 0 ]]; then
-      echo "Stripping unlinked Testing.framework from runner bundle" >&2
+    local scan_incomplete=0
+    local inspected_count=0
+    local bin_list="$stage/macho_files.txt"
+    if ! find "$staged_app" -type f -print0 > "$bin_list"; then
+      scan_incomplete=1
+    else
+      while IFS= read -r -d '' cand_file; do
+        if [[ "$cand_file" == *"/Testing.framework/"* ]]; then
+          continue
+        fi
+        local fdesc
+        if ! fdesc="$(file -b "$cand_file" 2>/dev/null)"; then
+          scan_incomplete=1
+          break
+        fi
+        if [[ "$fdesc" == *"Mach-O"* ]]; then
+          inspected_count=$((inspected_count + 1))
+          local deps
+          if ! deps="$(otool -L "$cand_file" 2>/dev/null)"; then
+            scan_incomplete=1
+            break
+          fi
+          if grep -q "Testing.framework" <<<"$deps"; then
+            testing_referenced=1
+            break
+          fi
+        fi
+      done < "$bin_list"
+    fi
+    rm -f "$bin_list"
+    if [[ "$scan_incomplete" -eq 0 && "$inspected_count" -gt 0 && "$testing_referenced" -eq 0 ]]; then
+      echo "Stripping unlinked Testing.framework from runner bundle (inspected $inspected_count Mach-O binaries)" >&2
       rm -rf "$staged_app/Frameworks/Testing.framework"
     else
-      echo "Keeping Testing.framework (referenced by a runner binary)" >&2
+      echo "Keeping Testing.framework (referenced=$testing_referenced, scan_incomplete=$scan_incomplete, inspected=$inspected_count)" >&2
     fi
   fi
 

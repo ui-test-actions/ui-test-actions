@@ -19,7 +19,7 @@ Implements the approved direct one-time pairing architecture for iOS physical de
 from __future__ import annotations
 
 import base64
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -32,8 +32,9 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 import uuid
 import zipfile
 
@@ -179,6 +180,44 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
     }
 
 
+_PMD3_HOME_LOCK = threading.Lock()
+
+
+@contextmanager
+def isolated_pmd3_home_folder(work_dir: Path) -> Iterator[Path]:
+    """Isolate `pymobiledevice3.common.get_home_folder()` to an ephemeral per-run directory.
+
+    Prevents pairing and CI consumers from overwriting, reading, or wiping the operator's personal
+    `~/.local/share/pymobiledevice3/remote_<UDID>.plist` or racing across concurrent runs.
+    """
+    target = Path(work_dir).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(target, 0o700)
+
+    patched: list[tuple[Any, str, Any]] = []
+    with _PMD3_HOME_LOCK:
+        for mod_name in (
+            "pymobiledevice3.common",
+            "pymobiledevice3.remote.userspace_tunnel",
+            "pymobiledevice3.remote.tunnel_service",
+            "pymobiledevice3.pair_records",
+        ):
+            mod = __import__("sys").modules.get(mod_name)
+            if mod is None:
+                with suppress(Exception):
+                    mod = __import__(mod_name, fromlist=["get_home_folder"])
+            if mod is not None and hasattr(mod, "get_home_folder"):
+                patched.append((mod, "get_home_folder", getattr(mod, "get_home_folder")))
+                setattr(mod, "get_home_folder", lambda _t=target: _t)
+        try:
+            yield target
+        finally:
+            for mod, attr, orig in reversed(patched):
+                with suppress(Exception):
+                    setattr(mod, attr, orig)
+
+
 def decide_runner_reuse(
     installed_app: dict[str, Any] | None,
     runner_meta: dict[str, Any],
@@ -187,20 +226,23 @@ def decide_runner_reuse(
 ) -> dict[str, Any]:
     """Decide whether an already-installed `UitaRunnerUITests.xctrunner` is eligible for safe reuse.
 
-    `InstallationProxy` `Lookup` is a fast pre-filter only; runtime proof still requires fresh
-    `XCUITestService` launch authorization + authenticated `/health` identity match.
+    Requires a stamped `UitaRunnerHash` on the local runner IPA so unstamped legacy IPAs never
+    bypass identity verification. `InstallationProxy` `Lookup` is a fast pre-filter only; runtime
+    proof ALWAYS requires fresh `XCUITestService` launch + authenticated `/health` `runner_hash` match.
     """
     if force_reinstall:
         return {"can_reuse": False, "reason": "force_reinstall_requested"}
+    want_hash = str(runner_meta.get("runner_hash") or "").strip()
+    if not want_hash:
+        return {"can_reuse": False, "reason": "local_ipa_unstamped_no_runner_hash"}
     if not isinstance(installed_app, dict) or not installed_app:
         return {"can_reuse": False, "reason": "not_installed"}
 
-    want_hash = str(runner_meta.get("runner_hash") or "").strip()
     want_ver = str(runner_meta.get("bundle_version") or "").strip()
     have_hash = str(installed_app.get("UitaRunnerHash") or "").strip()
     have_ver = str(installed_app.get("CFBundleVersion") or "").strip()
 
-    if want_hash and have_hash:
+    if have_hash:
         if have_hash == want_hash:
             return {"can_reuse": True, "reason": "hash_matched_lookup", "expected_hash": want_hash}
         return {
@@ -213,8 +255,8 @@ def decide_runner_reuse(
         if have_ver == want_ver:
             return {
                 "can_reuse": True,
-                "reason": "bundle_version_candidate",
-                "expected_hash": want_hash or None,
+                "reason": "bundle_version_candidate_requires_health_hash",
+                "expected_hash": want_hash,
                 "expected_version": want_ver,
             }
         return {
@@ -223,7 +265,7 @@ def decide_runner_reuse(
             "expected_version": want_ver,
             "installed_version": have_ver,
         }
-    return {"can_reuse": False, "reason": "missing_version_metadata"}
+    return {"can_reuse": False, "reason": "missing_installed_version_metadata"}
 
 
 # ---------------------------------------------------------------------------
@@ -518,7 +560,11 @@ class IosSigningBundleStore:
         }
 
     def _write_secret_file(self, path: Path, content: bytes) -> None:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if path not in self.files:
+            self.files.append(path)
+        with suppress(FileNotFoundError):
+            path.unlink()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
         fd = os.open(str(path), flags, 0o600)
@@ -529,8 +575,6 @@ class IosSigningBundleStore:
         finally:
             with suppress(OSError):
                 os.chmod(path, 0o600)
-        if path not in self.files:
-            self.files.append(path)
 
     def restore_bundle(self, bundle_b64: str) -> dict[str, Any]:
         if self._closed:
@@ -556,6 +600,12 @@ class IosSigningBundleStore:
         self.cert_password = str(data.get("cert_password") or "")
         if not self.cert_password:
             raise ValueError("Signing bundle missing cert_password.")
+
+        # Reset any previous runner profile state before restoring
+        prev_runner = self.runner_profile_path
+        self.runner_profile_path = None
+        if prev_runner is not None and prev_runner.is_file():
+            _secure_wipe_file(prev_runner)
 
         self.cert_p12_path = self.dir / "dev.p12"
         self._write_secret_file(self.cert_p12_path, p12_raw)
@@ -613,15 +663,19 @@ def generate_ios_ikev2_mobileconfig(
     auth_method: str = "Certificate",
     client_cert_p12_bytes: bytes | None = None,
     client_cert_password: str = "",
+    use_installed_identity: bool = False,
     ca_cert_der_bytes: bytes | None = None,
     eap_username: str = "",
     eap_password: str = "",
+    embed_password: bool = False,
     enable_on_demand: bool = True,
 ) -> bytes:
     """Generate a native Apple `.mobileconfig` XML plist for app-free iOS IKEv2 On-Demand VPN.
 
     Requires NO App Store app on the iPhone — the user installs the profile explicitly in
     Settings -> General -> VPN & Device Management and can revoke/remove it in one tap.
+    Note: When `enable_on_demand=True`, iOS connects the VPN on both Wi-Fi and Cellular networks.
+    Passwords are NOT embedded in profile XML unless `embed_password=True` is explicitly opted in.
     """
     host = (remote_address or "").strip()
     if not host or any(ch in host for ch in (" ", "\n", "\r", "/", "\\")):
@@ -632,6 +686,11 @@ def generate_ios_ikev2_mobileconfig(
         raise ValueError("remote_identifier and local_identifier are required.")
     if auth_method not in ("Certificate", "EAP"):
         raise ValueError(f"Unsupported IKEv2 auth_method: {auth_method!r} (expected 'Certificate' or 'EAP').")
+    if auth_method == "Certificate" and not client_cert_p12_bytes and not use_installed_identity:
+        raise ValueError(
+            "IKEv2 Certificate auth requires client_cert_p12_bytes (or use_installed_identity=True when "
+            "referencing an already-installed client identity)."
+        )
 
     base_id = f"dev.uitest.ikev2.{uuid.uuid4().hex[:12]}"
     payloads: list[dict[str, Any]] = []
@@ -657,7 +716,7 @@ def generate_ios_ikev2_mobileconfig(
             "PayloadDisplayName": f"{display_name} Client Identity",
             "PayloadContent": bytes(client_cert_p12_bytes),
         }
-        if client_cert_password:
+        if client_cert_password and embed_password:
             cert_payload["Password"] = client_cert_password
         payloads.append(cert_payload)
 
@@ -692,7 +751,7 @@ def generate_ios_ikev2_mobileconfig(
         ikev2_cfg["ExtendedAuthEnabled"] = 1
         if eap_username:
             ikev2_cfg["AuthName"] = eap_username
-        if eap_password:
+        if eap_password and embed_password:
             ikev2_cfg["AuthPassword"] = eap_password
 
     vpn_payload: dict[str, Any] = {
@@ -961,9 +1020,7 @@ class IosRemoteClient:
 
     def _start_pymobiledevice3_userspace_tunnel(self, *, timeout_s: float = 15.0) -> IosTunnelInfo | None:
         assert self.pairing_store is not None and self.pairing_store.remote_pairing_plist_path is not None
-        # Stage remote_<UDID>.plist into pymobiledevice3's home folder so CLI & UserspaceRsdTunnel locate it cleanly.
-        self.stage_remote_pairing_for_pmd3()
-        # Probe RemotePairing control port first (works on iOS 17–27+ over any routed transport via --remotepairing-host)
+        # Probe RemotePairing control port first (TCP reachability only — authenticated RSD happens on connect)
         if self.probe_tcp(self.remote_pairing_port, timeout_s=min(4.0, timeout_s)):
             return IosTunnelInfo(
                 mode="remotepairing_userspace_rsd",
@@ -973,54 +1030,8 @@ class IosRemoteClient:
                 remote_pairing_port=self.remote_pairing_port,
                 transport=self.transport,
                 backend="pymobiledevice3",
-                hardware_verified=True,
+                hardware_verified=False,
             )
-        bin_path = shutil.which("pymobiledevice3")
-        if not bin_path:
-            return None
-        # Fallback: `pymobiledevice3 remote start-tunnel` (valid upstream CLI flags)
-        argv = [
-            bin_path,
-            "remote",
-            "start-tunnel",
-            "--protocol",
-            "tcp",
-            "--udid",
-            self.udid,
-        ]
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except OSError:
-            return None
-        self._tunnel_proc = proc
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            line = proc.stdout.readline() if proc.stdout else ""
-            if not line:
-                time.sleep(0.05)
-                continue
-            m = re.search(r"--rsd\s+([^\s]+)\s+(\d+)", line)
-            if m:
-                return IosTunnelInfo(
-                    mode="userspace_rsd_tcp",
-                    host=self.vpn_host,
-                    rsd_host=m.group(1),
-                    rsd_port=int(m.group(2)),
-                    remote_pairing_port=self.remote_pairing_port,
-                    transport=self.transport,
-                    backend="pymobiledevice3",
-                    hardware_verified=True,
-                )
-        self.close()
         return None
 
     def _backend_target_args(self, backend_name: str) -> list[str]:

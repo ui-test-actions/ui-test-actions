@@ -3,35 +3,27 @@
 Provides three complementary building blocks on top of `pymobiledevice3` (`>= 11.69.0`) over
 `UserspaceRsdTunnel` (no root, no TUN, works on Linux/macOS/Windows):
 
-1. `apply_wan_pytcp_tuning(...)` — Tunes `UserspaceRsdTunnel`'s `pmd_pytcp` sysctls for WAN /
-   relayed links (where RTT is 80–500 ms instead of USB's 1–5 ms) so bulk IPA uploads do not
-   suffer spurious 200 ms RTO retransmissions or 20 ms ICMPv6 nudge storms.
-2. `RsdLoopbackForwarder` — Exposes a local `127.0.0.1:<ephemeral_port>` TCP server that relays
-   connections to `await rsd.create_service_connection(remote_port)` *inside* Apple's encrypted
-   RemotePairing `UserspaceRsdTunnel`. When supported by the target iOS build, `UitaXCTestRunner`
-   HTTP traffic stays 100% loopback-only on the host and end-to-end encrypted inside Apple's
-   TLS-PSK tunnel with zero separate HTTP port exposed on the network.
+1. `apply_wan_pytcp_tuning(...)` — Coordinated, thread-safe WAN/DERP sysctl tuning for
+   `UserspaceRsdTunnel`'s `pmd_pytcp` stack (raising `MIN_RTO_MS` and `NUDGE_DELAY` so bulk IPA
+   uploads over 150–450 ms WAN/DERP links do not suffer spurious 200 ms RTO storms).
+2. `RsdLoopbackForwarder` — Exposes a bounded local `127.0.0.1:<ephemeral_port>` TCP server that
+   relays connections to `await rsd.create_service_connection(remote_port)` *inside* Apple's
+   encrypted RemotePairing `UserspaceRsdTunnel`, with strict shutdown ordering, concurrency caps,
+   idle timeouts, clean EOF half-close, and immediate abort on transport errors.
 3. `NativeIos27Session` — Runner-free, zero-signing iOS 27+ automation backend using Apple's
-   native CoreDevice & DVT RSD services:
-   - `ScreenCaptureService` (`com.apple.coredevice.screencaptureservice`) + DVT `Screenshot`
-   - `DeviceInfoService` (`com.apple.coredevice.deviceinfo`)
-   - `UniversalHIDServiceService` (`com.apple.coredevice.hid.universalhidservice`) inside an
-     authenticated `touch_session()` media stream for multi-touch taps, drags/swipes, and virtual
-     HID keyboard typing
-   - `IndigoHIDService` (`com.apple.coredevice.hid.indigo`) for hardware buttons
-   - `PasteboardService` (`com.apple.coredevice.pasteboardservice`)
-   - `AppServiceService` (`com.apple.coredevice.appservice`) + DVT `ProcessControl`
-   - `AccessibilityAudit` (`com.apple.accessibility.axAuditDaemon.remoteserver.shim.remote`) for
-     diagnostic focus-walk inspection (honestly reporting `atomic_semantic_tree_supported=False`
-     so callers demanding full semantic selectors, remote sheets, secure-field redaction, or text
-     read-back retain `UitaXCTestRunner` in hybrid mode).
+   native CoreDevice & DVT RSD services (`ScreenCaptureService`, `DeviceInfoService`,
+   `UniversalHIDServiceService` inside `touch_session()`, `PasteboardService`, and diagnostic
+   `AccessibilityAudit`), while honestly reporting `atomic_semantic_tree_supported=False` so
+   full semantic automation retains `UitaXCTestRunner` in hybrid mode.
 """
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, contextmanager, suppress
+import math
 import struct
+import threading
 import time
 from typing import Any, AsyncIterator
 
@@ -52,6 +44,11 @@ RSD_SVC_AX_AUDIT = "com.apple.accessibility.axAuditDaemon.remoteserver.shim.remo
 RSD_SVC_STREAMING_ZIP = "com.apple.streaming_zip_conduit.shim.remote"
 RSD_SVC_TESTMANAGERD = "com.apple.dt.testmanagerd.remote"
 
+_WAN_TUNING_LOCK = threading.Lock()
+_WAN_TUNING_REFCOUNT = 0
+_WAN_TUNING_ACTIVE_CFG: dict[str, Any] | None = None
+_WAN_TUNING_ORIGINALS: dict[str, Any] | None = None
+
 
 def png_dimensions(raw: bytes) -> tuple[int, int] | None:
     """Parse (width, height) from a PNG IHDR header without external dependencies."""
@@ -69,11 +66,15 @@ def point_to_hid_u16(
     viewport_width: float,
     viewport_height: float,
 ) -> tuple[int, int]:
-    """Convert viewport point coordinates to UniversalHID 0..65535 normalized uint16 coordinates."""
-    if viewport_width <= 0 or viewport_height <= 0:
-        raise ValueError(f"Invalid viewport dimensions: {viewport_width}x{viewport_height}")
-    nx = max(0.0, min(1.0, float(x) / float(viewport_width)))
-    ny = max(0.0, min(1.0, float(y) / float(viewport_height)))
+    """Convert finite viewport point coordinates to UniversalHID 0..65535 normalized uint16 coordinates."""
+    fx, fy = float(x), float(y)
+    vw, vh = float(viewport_width), float(viewport_height)
+    if not (math.isfinite(fx) and math.isfinite(fy)):
+        raise ValueError(f"HID coordinates must be finite numbers, got ({x!r}, {y!r})")
+    if not (math.isfinite(vw) and math.isfinite(vh)) or vw <= 0.0 or vh <= 0.0:
+        raise ValueError(f"Invalid viewport dimensions: {viewport_width!r}x{viewport_height!r}")
+    nx = max(0.0, min(1.0, fx / vw))
+    ny = max(0.0, min(1.0, fy / vh))
     return (round(nx * 65535.0), round(ny * 65535.0))
 
 
@@ -115,7 +116,7 @@ def probe_rsd_capabilities(rsd: Any) -> dict[str, Any]:
         "testmanagerd": has_testmanagerd,
         "native_runner_free_touch_supported": bool(has_display and has_universal_hid),
         "native_runner_free_screenshot_supported": bool(has_screen_capture or has_dvt),
-        "atomic_semantic_tree_supported": False,  # Requires UitaXCTestRunner for full semantic parity
+        "atomic_semantic_tree_supported": False,
         "xctest_hybrid_supported": bool(has_testmanagerd),
     }
 
@@ -130,13 +131,13 @@ def apply_wan_pytcp_tuning(
     base_mss_seed: int = 1200,
     mtu_probing: int = 0,
 ):
-    """Temporarily tune `pymobiledevice3.remote.userspace_tunnel` PyTCP sysctls for WAN/DERP links.
+    """Reference-counted, thread-safe WAN/DERP sysctl tuning for `UserspaceRsdTunnel`.
 
-    Upstream defaults are calibrated for ~5 ms USB links (`MIN_RTO_MS = 200`, `NUDGE_DELAY = 0.02`,
-    `BASE_MSS_SEED = 1400`, `mtu_probing = 2`). Over 150–450 ms WAN/Tailscale DERP links, a 200 ms
-    RTO floor triggers spurious retransmissions that collapse cwnd, and 20 ms nudges flood ICMPv6
-    echoes before ACKs can return. Restores original values cleanly on exit.
+    Coordinated across overlapping contexts: identical active parameters share the single patched
+    configuration safely, incompatible simultaneous parameters raise `RuntimeError`, and the
+    original module attributes are restored cleanly only when the last active context exits.
     """
+    global _WAN_TUNING_REFCOUNT, _WAN_TUNING_ACTIVE_CFG, _WAN_TUNING_ORIGINALS
     if not enabled:
         yield {"applied": False}
         return
@@ -146,69 +147,94 @@ def apply_wan_pytcp_tuning(
         yield {"applied": False, "reason": "pymobiledevice3_not_installed"}
         return
 
-    orig_min_rto = getattr(ut, "MIN_RTO_MS", 200)
-    orig_nudge = getattr(ut, "NUDGE_DELAY", 0.02)
-    orig_probe = getattr(ut, "PROBE_TIMER_MS", 1500)
-    orig_mss = getattr(ut, "BASE_MSS_SEED", 1400)
-    orig_sysctls_fn = getattr(ut, "throughput_sysctls", None)
-
-    clamped_rto = max(200, min(5000, int(min_rto_ms)))
-    clamped_nudge = max(0.02, min(2.0, float(nudge_delay_s)))
-    clamped_probe = max(1500, min(30000, int(probe_timer_ms)))
-    clamped_mss = max(1100, min(1400, int(base_mss_seed)))
-    clamped_mtup = 0 if int(mtu_probing) <= 0 else min(2, int(mtu_probing))
-
-    ut.MIN_RTO_MS = clamped_rto
-    ut.NUDGE_DELAY = clamped_nudge
-    ut.PROBE_TIMER_MS = clamped_probe
-    ut.BASE_MSS_SEED = clamped_mss
-
-    def _wan_throughput_sysctls() -> dict[str, Any]:
-        base = orig_sysctls_fn() if callable(orig_sysctls_fn) else {}
-        base["tcp.rto.min_ms"] = clamped_rto
-        base["tcp.default.base_mss"] = clamped_mss
-        base["tcp.default.mtu_probing"] = clamped_mtup
-        base["tcp.plpmtud.default.probe_timer_ms"] = clamped_probe
-        return base
-
-    if callable(orig_sysctls_fn):
-        ut.throughput_sysctls = _wan_throughput_sysctls
-
-    applied = {
-        "applied": True,
-        "min_rto_ms": clamped_rto,
-        "nudge_delay_s": clamped_nudge,
-        "probe_timer_ms": clamped_probe,
-        "base_mss_seed": clamped_mss,
-        "mtu_probing": clamped_mtup,
+    cfg = {
+        "min_rto_ms": max(200, min(5000, int(min_rto_ms))),
+        "nudge_delay_s": max(0.02, min(2.0, float(nudge_delay_s))),
+        "probe_timer_ms": max(1500, min(30000, int(probe_timer_ms))),
+        "base_mss_seed": max(1100, min(1400, int(base_mss_seed))),
+        "mtu_probing": 0 if int(mtu_probing) <= 0 else min(2, int(mtu_probing)),
     }
+
+    with _WAN_TUNING_LOCK:
+        if _WAN_TUNING_REFCOUNT > 0:
+            if _WAN_TUNING_ACTIVE_CFG != cfg:
+                raise RuntimeError(
+                    "Conflicting simultaneous WAN PyTCP tuning configurations requested "
+                    f"(active={_WAN_TUNING_ACTIVE_CFG}, requested={cfg})."
+                )
+            _WAN_TUNING_REFCOUNT += 1
+        else:
+            orig_sysctls_fn = getattr(ut, "throughput_sysctls", None)
+            _WAN_TUNING_ORIGINALS = {
+                "MIN_RTO_MS": getattr(ut, "MIN_RTO_MS", 200),
+                "NUDGE_DELAY": getattr(ut, "NUDGE_DELAY", 0.02),
+                "PROBE_TIMER_MS": getattr(ut, "PROBE_TIMER_MS", 1500),
+                "BASE_MSS_SEED": getattr(ut, "BASE_MSS_SEED", 1400),
+                "throughput_sysctls": orig_sysctls_fn,
+            }
+            ut.MIN_RTO_MS = cfg["min_rto_ms"]
+            ut.NUDGE_DELAY = cfg["nudge_delay_s"]
+            ut.PROBE_TIMER_MS = cfg["probe_timer_ms"]
+            ut.BASE_MSS_SEED = cfg["base_mss_seed"]
+
+            def _wan_throughput_sysctls() -> dict[str, Any]:
+                base = orig_sysctls_fn() if callable(orig_sysctls_fn) else {}
+                base["tcp.rto.min_ms"] = cfg["min_rto_ms"]
+                base["tcp.default.base_mss"] = cfg["base_mss_seed"]
+                base["tcp.default.mtu_probing"] = cfg["mtu_probing"]
+                base["tcp.plpmtud.default.probe_timer_ms"] = cfg["probe_timer_ms"]
+                return base
+
+            if callable(orig_sysctls_fn):
+                ut.throughput_sysctls = _wan_throughput_sysctls
+            _WAN_TUNING_ACTIVE_CFG = dict(cfg)
+            _WAN_TUNING_REFCOUNT = 1
+
     try:
-        yield applied
+        yield {"applied": True, **cfg}
     finally:
-        ut.MIN_RTO_MS = orig_min_rto
-        ut.NUDGE_DELAY = orig_nudge
-        ut.PROBE_TIMER_MS = orig_probe
-        ut.BASE_MSS_SEED = orig_mss
-        if callable(orig_sysctls_fn):
-            ut.throughput_sysctls = orig_sysctls_fn
+        with _WAN_TUNING_LOCK:
+            _WAN_TUNING_REFCOUNT = max(0, _WAN_TUNING_REFCOUNT - 1)
+            if _WAN_TUNING_REFCOUNT == 0 and _WAN_TUNING_ORIGINALS is not None:
+                orig = _WAN_TUNING_ORIGINALS
+                ut.MIN_RTO_MS = orig["MIN_RTO_MS"]
+                ut.NUDGE_DELAY = orig["NUDGE_DELAY"]
+                ut.PROBE_TIMER_MS = orig["PROBE_TIMER_MS"]
+                ut.BASE_MSS_SEED = orig["BASE_MSS_SEED"]
+                if callable(orig["throughput_sysctls"]):
+                    ut.throughput_sysctls = orig["throughput_sysctls"]
+                _WAN_TUNING_ORIGINALS = None
+                _WAN_TUNING_ACTIVE_CFG = None
 
 
 class RsdLoopbackForwarder:
-    """Forwards a local `127.0.0.1:<ephemeral_port>` listener into an encrypted RSD tunnel port.
+    """Forwards a bounded local `127.0.0.1:<ephemeral_port>` listener into an encrypted RSD tunnel port.
 
-    Uses `await rsd.create_service_connection(remote_port)` so client connections (such as
-    `XCTestClient` talking to `UitaXCTestRunner`) ride inside Apple's encrypted `UserspaceRsdTunnel`
-    rather than requiring a separate plaintext TCP port over Wi-Fi/Tailscale/LAN.
+    Tracks the complete client lifecycle (including the RSD dial), enforces concurrency and idle
+    deadlines, preserves clean EOF half-close while aborting both pumps on transport errors, and
+    cancels all client tasks *before* awaiting server closure so `close()` never hangs.
     """
 
-    def __init__(self, rsd: Any, remote_port: int, *, connect_timeout_s: float = 10.0):
+    def __init__(
+        self,
+        rsd: Any,
+        remote_port: int,
+        *,
+        connect_timeout_s: float = 10.0,
+        idle_timeout_s: float = 120.0,
+        max_concurrent_connections: int = 16,
+    ):
         self.rsd = rsd
         self.remote_port = int(remote_port)
-        self.connect_timeout_s = max(2.0, float(connect_timeout_s))
+        self.connect_timeout_s = max(1.0, float(connect_timeout_s))
+        self.idle_timeout_s = max(5.0, float(idle_timeout_s))
+        self.max_concurrent_connections = max(1, int(max_concurrent_connections))
         self._server: asyncio.AbstractServer | None = None
-        self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
         self.local_port: int = 0
         self.connections_accepted: int = 0
+        self.connections_rejected: int = 0
         self.connections_failed: int = 0
         self.bytes_tx: int = 0
         self.bytes_rx: int = 0
@@ -222,8 +248,9 @@ class RsdLoopbackForwarder:
     async def start(self) -> int:
         if self._server is not None:
             return self.local_port
+        self._closing = False
         self._server = await asyncio.start_server(
-            self._handle_client,
+            self._on_accept,
             host="127.0.0.1",
             port=0,
         )
@@ -231,9 +258,21 @@ class RsdLoopbackForwarder:
         self.local_port = int(sock.getsockname()[1])
         return self.local_port
 
+    def _on_accept(self, local_reader: asyncio.StreamReader, local_writer: asyncio.StreamWriter) -> None:
+        if self._closing or len(self._client_tasks) >= self.max_concurrent_connections:
+            self.connections_rejected += 1
+            with suppress(Exception):
+                local_writer.close()
+            return
+        task = asyncio.create_task(self._handle_client(local_reader, local_writer))
+        self._client_tasks.add(task)
+        task.add_done_callback(self._client_tasks.discard)
+
     async def _handle_client(self, local_reader: asyncio.StreamReader, local_writer: asyncio.StreamWriter) -> None:
         self.connections_accepted += 1
         remote_conn: Any = None
+        remote_writer: Any = None
+        pumps: list[asyncio.Task[Any]] = []
         try:
             remote_conn = await asyncio.wait_for(
                 self.rsd.create_service_connection(self.remote_port),
@@ -244,67 +283,79 @@ class RsdLoopbackForwarder:
             if remote_reader is None or remote_writer is None:
                 raise RuntimeError("RSD service connection did not expose async reader/writer streams.")
 
-            async def _pump_tx() -> None:
-                try:
-                    while True:
-                        chunk = await local_reader.read(65536)
-                        if not chunk:
-                            break
+            async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, is_tx: bool) -> None:
+                while True:
+                    chunk = await asyncio.wait_for(src.read(65536), timeout=self.idle_timeout_s)
+                    if not chunk:
+                        # Legitimate EOF: half-close destination so peer can still finish its reply.
+                        with suppress(Exception):
+                            if dst.can_write_eof():
+                                dst.write_eof()
+                        return
+                    if is_tx:
                         self.bytes_tx += len(chunk)
-                        remote_writer.write(chunk)
-                        await remote_writer.drain()
-                except (OSError, asyncio.CancelledError):
-                    pass
-                finally:
-                    with suppress(Exception):
-                        if remote_writer.can_write_eof():
-                            remote_writer.write_eof()
-
-            async def _pump_rx() -> None:
-                try:
-                    while True:
-                        chunk = await remote_reader.read(65536)
-                        if not chunk:
-                            break
+                    else:
                         self.bytes_rx += len(chunk)
-                        local_writer.write(chunk)
-                        await local_writer.drain()
-                except (OSError, asyncio.CancelledError):
-                    pass
-                finally:
-                    with suppress(Exception):
-                        if local_writer.can_write_eof():
-                            local_writer.write_eof()
+                    dst.write(chunk)
+                    await asyncio.wait_for(dst.drain(), timeout=self.idle_timeout_s)
 
-            t1 = asyncio.create_task(_pump_tx())
-            t2 = asyncio.create_task(_pump_rx())
-            self._active_tasks.update({t1, t2})
-            try:
-                await asyncio.gather(t1, t2, return_exceptions=True)
-            finally:
-                self._active_tasks.difference_update({t1, t2})
+            t_tx = asyncio.create_task(_pump(local_reader, remote_writer, True))
+            t_rx = asyncio.create_task(_pump(remote_reader, local_writer, False))
+            pumps = [t_tx, t_rx]
+            pending: set[asyncio.Task[Any]] = {t_tx, t_rx}
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for finished in done:
+                    if finished.cancelled():
+                        continue
+                    exc = finished.exception()
+                    if exc is not None:
+                        # Transport error or idle timeout in one direction -> abort peer pump immediately!
+                        self.connections_failed += 1
+                        for other in pending:
+                            other.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        pending.clear()
+                        break
+        except asyncio.CancelledError:
+            for p in pumps:
+                p.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
+            raise
         except Exception:
             self.connections_failed += 1
+            for p in pumps:
+                p.cancel()
+            if pumps:
+                await asyncio.gather(*pumps, return_exceptions=True)
         finally:
             if remote_conn is not None:
                 with suppress(Exception):
                     await remote_conn.close()
+            elif remote_writer is not None:
+                with suppress(Exception):
+                    remote_writer.close()
             with suppress(Exception):
                 local_writer.close()
-                await local_writer.wait_closed()
+                await asyncio.wait_for(local_writer.wait_closed(), timeout=1.0)
 
     async def close(self) -> None:
+        self._closing = True
         srv, self._server = self._server, None
         if srv is not None:
             srv.close()
-            with suppress(Exception):
-                await srv.wait_closed()
-        tasks = list(self._active_tasks)
-        self._active_tasks.clear()
+        # Cancel & await ALL active client tasks BEFORE srv.wait_closed() so shutdown never deadlocks!
+        tasks = list(self._client_tasks)
         for t in tasks:
             t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        self._client_tasks.clear()
+        if srv is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
         self.local_port = 0
 
     async def __aenter__(self) -> "RsdLoopbackForwarder":
@@ -340,10 +391,19 @@ class NativeIos27Session:
             "lock_state": lock_state,
         }
 
-    async def screenshot(self, *, prefer: str = "coredevice", timeout_s: float = 20.0) -> dict[str, Any]:
-        """Capture a runner-free PNG screenshot via CoreDevice ScreenCaptureService (DVT fallback)."""
+    async def screenshot(
+        self,
+        *,
+        prefer: str = "coredevice",
+        allow_fallback: bool = True,
+        timeout_s: float = 20.0,
+    ) -> dict[str, Any]:
+        """Capture a runner-free PNG screenshot via CoreDevice ScreenCaptureService (optional DVT fallback)."""
         errors: list[str] = []
-        order = ("coredevice", "dvt") if prefer == "coredevice" else ("dvt", "coredevice")
+        if allow_fallback:
+            order: tuple[str, ...] = ("coredevice", "dvt") if prefer == "coredevice" else ("dvt", "coredevice")
+        else:
+            order = (prefer,)
 
         for backend in order:
             if backend == "coredevice" and self.capabilities.get("coredevice_screen_capture"):
@@ -360,6 +420,7 @@ class NativeIos27Session:
                         return {
                             "ok": dims is not None,
                             "backend": "coredevice_screen_capture",
+                            "fallback_used": prefer != "coredevice",
                             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                             "bytes": len(raw),
                             "width": dims[0] if dims else None,
@@ -383,6 +444,7 @@ class NativeIos27Session:
                     return {
                         "ok": dims is not None and len(raw) > 1000,
                         "backend": "dvt_screenshot",
+                        "fallback_used": prefer != "dvt",
                         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
                         "bytes": len(raw),
                         "width": dims[0] if dims else None,
@@ -393,7 +455,7 @@ class NativeIos27Session:
                 except Exception as exc:
                     errors.append(f"dvt_screenshot: {redact_remote_secrets(f'{type(exc).__name__}: {exc}')}")
 
-        return {"ok": False, "backend": None, "errors": errors}
+        return {"ok": False, "backend": None, "fallback_used": False, "errors": errors}
 
     @asynccontextmanager
     async def hid_session(self, *, display_id: int = 1) -> AsyncIterator["NativeHidController"]:
@@ -532,27 +594,35 @@ class NativeHidController:
         return self._keyboard_service_id
 
     async def type_ascii(self, text: str, *, key_delay_s: float = 0.015) -> dict[str, Any]:
-        """Type printable ASCII text using the virtual HID keyboard (no XCTestRunner needed)."""
+        """Type printable ASCII text using the virtual HID keyboard (always releases keys on cancel/error)."""
         from pymobiledevice3.remote.core_device.hid_service import ASCII_TO_HID, KEY_LEFT_SHIFT
 
         t0 = time.monotonic()
         kb_sid = await self.ensure_keyboard()
         unsupported: list[str] = []
         typed = 0
-        for ch in text:
-            mapping = ASCII_TO_HID.get(ch)
-            if mapping is None:
-                unsupported.append(ch)
-                continue
-            usage, need_shift = mapping
-            codes = (KEY_LEFT_SHIFT, usage) if need_shift else (usage,)
-            await self.uhid.send_keyboard(kb_sid, codes)
-            if key_delay_s > 0:
-                await asyncio.sleep(key_delay_s)
-            await self.uhid.send_keyboard(kb_sid, ())
-            if key_delay_s > 0:
-                await asyncio.sleep(key_delay_s)
-            typed += 1
+        key_down = False
+        try:
+            for ch in text:
+                mapping = ASCII_TO_HID.get(ch)
+                if mapping is None:
+                    unsupported.append(ch)
+                    continue
+                usage, need_shift = mapping
+                codes = (KEY_LEFT_SHIFT, usage) if need_shift else (usage,)
+                await self.uhid.send_keyboard(kb_sid, codes)
+                key_down = True
+                if key_delay_s > 0:
+                    await asyncio.sleep(key_delay_s)
+                await self.uhid.send_keyboard(kb_sid, ())
+                key_down = False
+                if key_delay_s > 0:
+                    await asyncio.sleep(key_delay_s)
+                typed += 1
+        finally:
+            if key_down:
+                with suppress(Exception):
+                    await self.uhid.send_keyboard(kb_sid, ())
         return {
             "ok": len(unsupported) == 0,
             "backend": "coredevice_universal_hid_keyboard",
