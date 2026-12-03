@@ -95,6 +95,15 @@ def _window_kind(role, subrole="", traits=(), owner_app="", *, is_remote_host=Fa
     return "application"
 
 
+def _field_classification(item):
+    keys = ("role", "type", "subrole", "role_description", "traits")
+    return " ".join(str(item.get(key) or "") for key in keys).lower()
+
+
+def _secure_field(classification):
+    return "secure" in classification or "password" in classification
+
+
 def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=True, window_filter=None):
     width, height = viewport or (0, 0)
     pid_map = pid_map or {}
@@ -115,7 +124,7 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
         is_modal_root = wtype in ("alert", "popover", "sheet") or (is_remote_root and wtype == "system_ui")
         win_entry = {
             "id": f"ios:win:{index}",
-            "title": str(root.get("AXLabel") or root.get("title") or owner or f"Window {index}")[:256],
+            "title": "" if _secure_field(_field_classification(root)) else str(root.get("AXLabel") or root.get("title") or owner or f"Window {index}")[:256],
             "owner_app": owner,
             "pid": root_pid if isinstance(root_pid, int) else None,
             "type": wtype,
@@ -140,8 +149,8 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
         role_description = str(item.get("role_description") or "")
         traits = item.get("traits") if isinstance(item.get("traits"), list) else []
         trait_set = {str(t).lower() for t in traits}
-        classification = " ".join(map(str, (raw_role, item.get("type"), subrole, role_description, traits))).lower()
-        secure = "secure" in classification or "password" in classification
+        classification = _field_classification(item)
+        secure = _secure_field(classification)
 
         raw_name = item.get("AXLabel") or item.get("title")
         raw_value = item.get("AXValue")
@@ -1671,7 +1680,7 @@ class AxeSimulator:
             replace = True if command == "text.replace" else bool(params.get("replace"))
             method = params.get("method", "auto")
             if method == "native" or (method == "auto" and not replace and _is_plain_ascii_single_line(text)):
-                verify = params.get("verify_text", True) is not False
+                verify = not params.get("_sensitive") and params.get("verify_text", True) is not False
                 target = params.get("_target_resource_id")
                 if target is not None:
                     self._await_keyboard()

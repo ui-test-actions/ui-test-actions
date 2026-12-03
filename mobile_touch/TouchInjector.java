@@ -26,7 +26,9 @@ public final class TouchInjector {
 
     private static void inject(MotionEvent event) throws Exception {
         try {
-            injectMethod.invoke(inputManager, event, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH);
+            if (!Boolean.TRUE.equals(injectMethod.invoke(inputManager, event, INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH))) {
+                throw new IllegalStateException("Android rejected the touch event");
+            }
         } finally {
             event.recycle();
         }

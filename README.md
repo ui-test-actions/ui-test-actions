@@ -6,7 +6,7 @@
 
 Run real Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners and drive their live native UI over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v4.2.1](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v4.2.1)
+[![Release v5.0.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.0.0)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#platform-and-capability-support)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -28,7 +28,8 @@ Instead of writing fragile coordinate scripts or maintaining custom device farms
 - **AI-native observation loop:** Normalized accessibility snapshots (`full`, `compact`, `summary`, and text modes), structural `tree.diff` deltas (**148–149 `cl100k_base` tokens**), stable `@eN` element refs, and automatic `ui.settle` with volatile-widget quarantine.
 - **Persistent native drivers across 5 OSes:** In-process/persistent accessibility workers on Android (`AndroidAccessibilityDaemon`), Windows (`windows_uia_worker`), Linux (`linux_atspi_worker`), macOS (`macos_ax`), and iOS (`axe_serve` + `UitaXCTestRunner` for cross-process sheets).
 - **Sub-200 ms remote control over HTTPS:** Persistent HTTP/1.1 keep-alive connection pooling, `TCP_NODELAY`, and `gzip` compression cut Cloudflare Quick Tunnel round-trips from **601 ms → 162 ms** while supporting Cloudflare Named Tunnels + Access, private overlays (WireGuard/Tailscale), and same-runner loopback (`transport: local`).
-- **Production reliability guarantees:** 256-bit SHA-256 bearer authentication, fail-closed device selection, decentralized per-device file-lock isolation (`device-isolation: '1'`), Human Takeover (`HTTP 423`), a session-scoped action ledger with `request_id` idempotency, dropped-response recovery (`/v2/action/{request_id}`), and resumable server-side `/v2/batch` execution.
+- **Direct PC-free remote physical devices (`v5.0.0`):** Connect your personal physical Android or iOS device directly to a remote GitHub Actions runner after a one-time pairing — via Tailscale/WireGuard VPN (`remote_device.py` / `ios_remote.py`), the minimal PC-free Android E2EE WSS companion relay (`android_phone_relay/`), or the optional local-workstation fallback (`local_connector.py`). See [`docs/remote-physical-devices.md`](docs/remote-physical-devices.md).
+- **Production reliability guarantees:** 256-bit SHA-256 bearer authentication, fail-closed device selection, decentralized per-device file-lock isolation (`device-isolation: '1'`) with full v1 & v2 monotonic fencing, Human Takeover (`HTTP 423`), a session-scoped action ledger with `request_id` idempotency, dropped-response recovery (`/v2/action/{request_id}`), and resumable server-side `/v2/batch` execution.
 
 ---
 
@@ -55,6 +56,18 @@ All benchmarks were executed on **GitHub-hosted runners** against real applicati
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-latency-light.svg">
   <img alt="ui-test-actions v4.1.1 vs v4.2.0 p50 latency improvements across Windows, Linux, Android, iOS, and remote Cloudflare Tunnel" src="docs/assets/benchmark-latency-light.svg" width="100%">
 </picture>
+
+### Core Engine & Memory Improvements (`v4.5.4` → `v5.0.0`)
+
+Measured with [`benchmarks/bench_v5_core.py`](benchmarks/bench_v5_core.py) (`N=100` serial, `4×100` concurrent loopback sessions, archived in [`benchmarks/results/v5.0.0/bench_v5_core.json`](benchmarks/results/v5.0.0/bench_v5_core.json)) with bit-identical semantic snapshot SHA-256 (`7836a091...`) and zero net file-descriptor growth (`active_fd_delta: 0`):
+
+| Workload | `v4.5.4` (`9a01365`) | `v5.0.0` | Improvement |
+|---|---:|---:|---:|
+| **Snapshot build (3,000 nodes, `p50` / `p95`)** | 53.37 ms / 57.62 ms (`18.64 ops/s`) | **33.70 ms / 38.67 ms (`29.23 ops/s`)** | **−36.9% `p50` (+56.8% ops/s)** |
+| **Snapshot diff (3,000 nodes, `p50` / `p95`)** | 112.44 ms / 154.83 ms (`8.48 ops/s`) | **90.87 ms / 96.74 ms (`10.84 ops/s`)** | **−19.2% `p50` / −37.5% `p95`** |
+| **HTTP `/v2/capabilities` peak gzip memory** | 41,035.4 KiB | **329.4 KiB** | **−99.2% peak memory** |
+| **HTTP 1 MiB response (`p50` / `p95`)** | 0.560 ms / 0.692 ms (`1,733 ops/s`) | **0.411 ms / 0.511 ms (`2,335 ops/s`)** | **−26.5% `p50` (+34.7% ops/s)** |
+| **4 concurrent sessions (400 reqs, `p50` / `p95`)** | 3.54 ms / 5.51 ms (`1,095 ops/s`) | **3.27 ms / 5.24 ms (`1,159 ops/s`)** | **−7.7% `p50` / −4.9% `p95`** |
 
 ### Release-over-Release Improvements (`v4.1.1` → `v4.2.0`)
 
@@ -305,7 +318,7 @@ with LiveUI.open("live-ui/connection.json", token_file) as ui:
     shot = ui.screenshot(wait_stable_ms=150, bind_snapshot=True)
     Path("after.png").write_bytes(shot["png"])
 
-    # Server-side atomic/resumable batch (up to 64 steps)
+    # Server-side resumable batch (up to 64 steps; completed steps remain applied on later step failure)
     ui.batch([
         {"step_id": "s1", "command": "element.click", "params": {"selector": {"label": "Settings"}}},
         {"step_id": "s2", "command": "ui.settle", "params": {"mode": "fast"}},
@@ -335,7 +348,7 @@ try {
 
 ### MCP Server for AI Agents (`mcp_server.py`, MCP `2025-11-25`)
 
-Configure your MCP host (Claude Desktop, Cursor, T3 Code, Codex, custom agent harness) over stdio — zero open local ports, and bearer secrets never enter tool results:
+Configure your MCP host (Claude Desktop, Cursor, T3 Code, Codex, custom agent harness) over stdio — zero open local ports, and registry bearer credentials stay out of MCP tool metadata (note: screenshots, clipboard contents, and visible UI results can still expose on-screen secrets):
 
 ```json
 {
@@ -390,7 +403,13 @@ curl --compressed -fsS -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
 | **Sensitive-Data Redaction** | Password inputs are strictly redacted in `tree.snapshot` (children omitted); `trace.start` replaces typed text with named input parameters by default. | Screenshots capture visible screen pixels — always run dedicated test jobs with synthetic test data. |
 | **Lifecycle & Fail-Closed Cleanup** | `HoldLease` grants a `360s` bootstrap window for artifact upload, then enforces a `14s` active heartbeat timeout; `action.yml` stops the session immediately on cancel or publish failure and tears down drivers, tunnels, locks, and network profiles cleanly. | Multi-device hosts fail closed when `device` is omitted and >1 eligible device is online. |
 
-### `v4.2.0` Qualification Results
+### `v5.0.0` Qualification & Upgrade Notes
+
+- **Why `v5.0.0` (Major Release):** Consolidates the new direct PC-free remote physical-device connectivity stack (`remote_device.py`, `ios_remote.py`, `local_connector.py`, `android_phone_relay/`), strict v1+v2 post-release/post-transfer device fencing, stricter header-cardinality & error-redaction boundaries, and full cross-platform audit hardening.
+- **Backward Compatibility:** All `v4` workflow inputs and `/v1`/`/v2` API endpoints remain supported (new `action.yml` inputs are strictly optional). Floating tag **`v4` remains untouched** so existing `@v4` consumers are never disrupted; pin **`@v5`** or **`@v5.0.0`** to adopt v5.
+- **Automated Verification:** **414/414** Python unit/regression/security/reliability/performance/remote-device tests + mobile-LAN checks + Java/Swift/Obj-C/TypeScript checks. Physical Android & iOS over-the-WAN hardware validation remains documented in [`docs/remote-physical-devices.md`](docs/remote-physical-devices.md#5-physical-hardware-validation-playbook) for real user hardware.
+
+### Historical `v4.2.0` Live Qualification Results
 
 - **Unit & Regression CI:** **176/176** Python unit/regression tests + TypeScript syntax checks + mobile-LAN C/Python checks passing across `ubuntu-24.04`, `windows-2025`, and `macos-15`.
 - **7/7 Live Hosted Targets Qualified:** Linux (`46184025764`), Windows (`46184025586`), macOS (`46184025259`), Android Phone (`46184025389`), Android Tablet (`46184025794`), iOS Phone (`46189716209`), and iOS Tablet (`46189716183`).

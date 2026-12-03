@@ -32,7 +32,11 @@ class Recording:
         return {"duration_seconds": duration, "frames_per_second": 2, "format": "gif"}
 
     def capture(self, deadline):
-        from PIL import Image
+        try:
+            from PIL import Image
+        except ImportError:
+            self.failed = True
+            return
         while not self.stop.is_set() and time.monotonic() < deadline:
             if self.session.lock.acquire(blocking=False):
                 try:
@@ -53,6 +57,9 @@ class Recording:
         if self.thread is None:
             raise CommandError("recording_missing", "Start a recording first.", 404)
         self.stop.set()
+        self.thread.join(timeout=2)
+        if self.thread.is_alive():
+            raise CommandError("recording_busy", "Capture is still stopping.", 503, retryable=True)
         if self.result is not None:
             return self.result
         if not self.frames:

@@ -2,13 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest `v4.x` minor release and the floating `v4` major tag.
-
-| Version | Supported |
-|---|---|
-| `v4.2.x` (`@v4`) | Yes |
-| `v4.1.x` | Security fixes via upgrade to `v4.2.x` |
-| `< v4.1.0` | No |
+Security fixes for v4 ship on the latest v4.x minor release and the floating v4 tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
 
 ---
 
@@ -31,7 +25,7 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 `ui-test-actions` is designed for **ephemeral, dedicated test environments** with synthetic test data:
 
-- **One-time bearer authentication:** The client generates a fresh 256-bit hex token locally and passes only its lowercase `SHA-256` digest (`token-sha256`) to GitHub Actions. The runner verifies bearer headers in constant time against that digest; the raw token never appears in workflow inputs, environment variables, or job logs.
+- **Per-session bearer authentication:** The client generates a fresh 256-bit hex token locally and passes only its lowercase `SHA-256` digest (`token-sha256`) to GitHub Actions. The runner verifies bearer headers in constant time against that digest. The same token authorizes multiple requests until the session ends. Keep the raw token on the client.
 - **Session ID pinning & redirect refusal:** Clients validate `session_id` against `connection.json` and refuse HTTP redirects so a compromised DNS or tunnel endpoint cannot silently redirect bearer tokens elsewhere.
 - **Transport isolation:**
   - `cloudflare-quick`: TLS terminated by Cloudflare with ephemeral hostname verified end-to-end before publishing.
@@ -45,3 +39,18 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
   - Use dedicated test jobs, synthetic test accounts/fixtures, and short `duration-minutes` values.
   - Keep downloaded `connection.json` artifacts and private token files (`chmod 600`) out of public logs, chat transcripts, and committed files.
   - Review captured screenshots and replay evidence before publishing them as build artifacts.
+
+
+## Self-hosted labs and physical devices
+
+Use a dedicated runner account and test devices that can be reset between jobs. Restrict ADB, wireless pairing, iOS developer services, and WebDriver endpoints to the runner or a private lab network. Limit the job to the devices it needs. A device lease coordinates clients that use the isolation mechanism. Host processes with USB, ADB, or pairing access can still control the device directly.
+
+Keep ADB private keys, wireless pairing codes, iOS pairing records, signing identities, tunnel credentials, and the local dashboard access link out of session registries shared with others, workflow outputs, command transcripts, and uploaded evidence. Revoke device trust and rotate exposed credentials after a runner compromise. End a session whose bearer token was exposed.
+
+## Trusted inputs and captured data
+
+Use connection artifacts from a trusted job. A party that controls the initial endpoint can receive credentials on the first request, before the client checks the session identity. The workflow author controls launch and readiness scripts. Keep untrusted pull-request text out of those inputs and use a dedicated runner for untrusted code.
+
+The dashboard binds to loopback, verifies the Host and browser Origin, and requires its bearer token for API access. Keep the history directory private. The MCP subprocess runs with its launching user's filesystem permissions. Restrict access to its registry, planner executable, and output directory.
+
+Screenshots, recordings, clipboard results, accessibility labels, exploration plans, and action results can contain visible or supplied secrets. Review these files before uploading them or forwarding tool results to a model. Diagnostic log sources export configured event names and selected numeric or enumerated metadata. Use synthetic inputs for test flows and keep credentials out of request IDs, selector labels, and event names.

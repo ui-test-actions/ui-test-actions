@@ -11,6 +11,7 @@ import time
 
 from agent import Client, ClientError
 from contract import APP_ID, COMMANDS, ELEMENT_FLAGS, validate
+from semantics import CANONICAL_ROLES
 
 
 ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -44,13 +45,19 @@ def failure_summary(report):
 def shape_tree(tree):
     nodes = []
     for node in tree["nodes"]:
-        shape = {key: node[key] for key in ("role", "bounds", "visible", "enabled") if key in node}
+        shape = {key: node[key] for key in ("visible", "enabled") if type(node.get(key)) is bool}
+        if isinstance(node.get("role"), str):
+            shape["role"] = node["role"] if node["role"] in CANONICAL_ROLES else "unknown"
+        bounds = node.get("bounds")
+        dimensions = ("x", "y", "width", "height")
+        if isinstance(bounds, dict) and all(type(bounds.get(key)) is int for key in dimensions):
+            shape["bounds"] = {key: bounds[key] for key in dimensions}
         flags = {key: value for key, value in node.get("properties", {}).items()
                  if key in ELEMENT_FLAGS["properties"] and type(value) is bool}
         if flags:
             shape["properties"] = flags
         nodes.append(shape)
-    return {"truncated": tree.get("truncated", False), "nodes": nodes}
+    return {"truncated": tree.get("truncated") is True, "nodes": nodes}
 
 
 def collect(client, destination, *, report=None, app_id=None, include_content=False, recording_seconds=0):

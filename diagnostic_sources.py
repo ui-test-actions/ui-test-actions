@@ -1,6 +1,7 @@
 """Read bounded, explicitly allowlisted events from workflow-owned test logs."""
 
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -44,7 +45,12 @@ class DiagnosticSources:
             info = path.stat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise OSError("Log is not a single regular file.")
-            with path.open("rb") as log:
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags), "rb") as log:
+                opened = os.fstat(log.fileno())
+                if (not os.path.samestat(info, opened) or opened.st_nlink != 1
+                        or path.resolve(strict=True) != path):
+                    raise OSError("Diagnostic log changed before reading.")
                 start = max(0, info.st_size - TAIL_BYTES)
                 log.seek(start)
                 content = log.read(TAIL_BYTES)

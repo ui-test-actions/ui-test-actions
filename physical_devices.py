@@ -66,6 +66,30 @@ def classify_adb_error(stderr_text: str) -> dict:
     return {"code": "adb_error", "retriable": False, "dispatched": "unknown", "hint": stderr_text.strip()[:300]}
 
 
+def _parse_adb_tcp_endpoint(address: str) -> tuple[str, int] | None:
+    """Parse IPv4:port, [IPv6]:port, or hostname:port ADB TCP serial/address."""
+    raw = (address or "").strip()
+    if not raw or " " in raw:
+        return None
+    if raw.startswith("["):
+        m = re.fullmatch(r"\[([0-9A-Fa-f:]+)\]:(\d{1,5})", raw)
+        if not m:
+            return None
+        host, port_s = m.group(1), m.group(2)
+    else:
+        if raw.count(":") != 1:
+            return None
+        host, port_s = raw.split(":", 1)
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?", host):
+            return None
+    if not port_s.isdigit():
+        return None
+    port = int(port_s)
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
 def parse_adb_devices_long(output: str) -> list[dict]:
     """Parse `adb devices -l` preserving ready, unauthorized, offline, and recovery states."""
     devices = []
@@ -82,9 +106,11 @@ def parse_adb_devices_long(output: str) -> list[dict]:
             if ":" in token:
                 k, v = token.split(":", 1)
                 meta[k] = v.replace("_", " ")
-        is_tcp = bool(re.match(r"^(?:\d{1,3}\.){3}\d{1,3}:\d+$", serial)) or "._adb-tls-" in serial
-        transport = "wireless" if (is_tcp and not serial.startswith("127.0.0.1:")) else (
-            "loopback" if serial.startswith("127.0.0.1:") else ("emulator" if serial.startswith("emulator-") else "usb")
+        tcp = _parse_adb_tcp_endpoint(serial)
+        is_tcp = tcp is not None or "._adb-tls-" in serial
+        is_loopback = tcp is not None and tcp[0].lower() in ("127.0.0.1", "::1", "localhost")
+        transport = "loopback" if is_loopback else (
+            "wireless" if is_tcp else ("emulator" if serial.startswith("emulator-") else "usb")
         )
         entry = {
             "platform": "android",
@@ -163,25 +189,25 @@ def discover_android_devices(adb_bin: str = "adb", *, probe: bool = True) -> lis
 
 
 def android_wireless_connect(address: str, *, adb_bin: str = "adb") -> dict:
-    """Connect to an Android physical device over Wi-Fi (`host:port`)."""
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{3,255}", address or ""):
+    """Connect to an Android physical device over Wi-Fi (`host:port` or `[ipv6]:port`)."""
+    if _parse_adb_tcp_endpoint(address) is None:
         raise ValueError("Invalid Android wireless address.")
-    rc, out, err = _run_cmd(adb_bin, "connect", address, timeout=15)
+    rc, out, err = _run_cmd(adb_bin, "connect", address.strip(), timeout=15)
     text = (out + err).decode("utf-8", errors="replace").strip()
     ok = rc == 0 and ("connected to" in text.lower() or "already connected" in text.lower())
-    return {"ok": ok, "address": address, "message": text}
+    return {"ok": ok, "address": address.strip(), "message": text}
 
 
 def android_wireless_pair(address: str, pairing_code: str, *, adb_bin: str = "adb") -> dict:
     """Pair an Android 11+ physical device via wireless debugging pairing code."""
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{3,255}", address or ""):
+    if _parse_adb_tcp_endpoint(address) is None:
         raise ValueError("Invalid Android pairing address.")
     if not re.fullmatch(r"\d{6}", str(pairing_code or "").strip()):
         raise ValueError("Android wireless pairing code must be a 6-digit PIN.")
-    rc, out, err = _run_cmd(adb_bin, "pair", address, str(pairing_code).strip(), timeout=20)
+    rc, out, err = _run_cmd(adb_bin, "pair", address.strip(), str(pairing_code).strip(), timeout=20)
     text = (out + err).decode("utf-8", errors="replace").strip()
     ok = rc == 0 and "successfully paired" in text.lower()
-    return {"ok": ok, "address": address, "message": text}
+    return {"ok": ok, "address": address.strip(), "message": text}
 
 
 def android_reconnect(serial: str, *, adb_bin: str = "adb") -> dict:
@@ -484,7 +510,17 @@ def ios_physical_terminate(udid: str, bundle_id: str) -> dict:
         pid = matches[0].get("processIdentifier")
         if pid is None:
             return {"id": bundle_id, "terminated": False, "previous_pid": None}
-        _run_cmd("xcrun", "devicectl", "device", "process", "terminate", "--device", udid, "--pid", str(pid), "--kill", timeout=15)
+        rc3, _, err3 = _run_cmd(
+            "xcrun", "devicectl", "device", "process", "terminate",
+            "--device", udid, "--pid", str(pid), "--kill", timeout=15,
+        )
+        if rc3 != 0:
+            return {
+                "id": bundle_id,
+                "terminated": False,
+                "previous_pid": pid,
+                "error": err3.decode("utf-8", errors="replace").strip()[:300],
+            }
         return {"id": bundle_id, "terminated": True, "previous_pid": pid}
 
 

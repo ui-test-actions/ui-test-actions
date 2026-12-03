@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 
-from contract import CommandError
+from contract import COMMANDS, CommandError, validate
 
 
 MAX_FILE = 128 * 1024
@@ -55,6 +55,9 @@ class Exchange:
         return os.listdir(fd if fd is not None else self.directory)
 
     def execute(self, command, params):
+        if command not in ('files.list', 'files.read', 'files.stage'):
+            raise CommandError('unknown_command', 'Unknown file exchange operation.', 404)
+        validate(params, COMMANDS[command], 'params')
         with self.directory_handle() as fd:
             return self.exchange(command, params, fd)
 
@@ -101,7 +104,7 @@ class Exchange:
             before = self.file_info(name, fd)
             if not is_regular(before):
                 raise CommandError("unsafe_file", "Only regular files in the exchange directory are readable.", 422)
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
             handle = self.file_open(name, flags, fd)
             with os.fdopen(handle, "rb") as stream:
                 current = os.fstat(stream.fileno())

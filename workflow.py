@@ -10,7 +10,7 @@ import sys
 import time
 
 from agent import Client, ClientError
-from contract import COORD, SELECTOR, choice, integer, obj, string, validate, validate_operation
+from contract import COORD, REQUEST_ID, SELECTOR, choice, integer, obj, public_error_code, string, validate, validate_operation
 from explore import ASSERTION, UI, validate_assertion, validate_selector
 from interaction_trace import INPUT_LIMIT, RECORDABLE
 
@@ -38,9 +38,11 @@ def source_workflow(source):
                 "steps": source["events"]}
     if source.get("status") != "passed":
         raise ValueError("Export only a passed exploration report.")
-    return {"version": 1, "target": source["target"], "inputs": [], "steps": [
+    completed = [entry for entry in source["steps"] if entry.get("outcome") in {"passed", "finished"}]
+    return {"version": 1, "target": source["target"],
+            "inputs": [entry["input_name"] for entry in completed if "input_name" in entry], "steps": [
         {key: value for key, value in entry["plan"].items() if key != "finish"}
-        for entry in source["steps"] if entry.get("outcome") in {"passed", "finished"}
+        for entry in completed
     ]}
 
 
@@ -199,9 +201,9 @@ def replay(client, workflow, inputs, output, screenshots=False):
         (output / "after.png").write_bytes(ui.screenshot())
         report["status"] = "passed"
     except (ClientError, ValueError, OSError, KeyError) as error:
-        report.update(status="diverged", error=str(error))
-        if isinstance(error, ClientError) and error.payload and isinstance(error.payload.get("error"), dict):
-            report["driver_error"] = error.payload["error"].get("code")
+        report.update(status="diverged", error="Replay failed during the recorded step or setup.")
+        if isinstance(error, ClientError) and isinstance(error.payload, dict):
+            report["driver_error"] = public_error_code(error.code)
             if report["driver_error"] == "action_outcome_unknown" and isinstance(error.payload.get("request_id"), str):
                 ledger = settled_ledger(client, error.payload["request_id"])
                 if ledger is not None:
@@ -220,6 +222,10 @@ def settled_ledger(client, request_id, budget_s=120.0):
     Evidence only: the step has already diverged and nothing is sent again. None when the session has no entry or
     the action is still running when the budget ends.
     """
+    try:
+        validate(request_id, REQUEST_ID, "request_id")
+    except ValueError:
+        return None
     deadline = time.monotonic() + budget_s
     while True:
         try:
@@ -229,14 +235,16 @@ def settled_ledger(client, request_id, budget_s=120.0):
         if not isinstance(entry, dict):
             return None
         state = entry.get("state")
+        if state not in ("running", "succeeded", "failed", "outcome_unknown"):
+            return None
         if state != "running" or time.monotonic() >= deadline:
             error = entry.get("error")
             return {
                 "request_id": request_id,
                 "state": state,
-                "ok": entry.get("ok"),
-                "duration_ms": entry.get("duration_ms"),
-                "error_code": error.get("code") if isinstance(error, dict) else None,
+                "ok": entry.get("ok") if type(entry.get("ok")) is bool else None,
+                "duration_ms": entry.get("duration_ms") if type(entry.get("duration_ms")) in (int, float) else None,
+                "error_code": public_error_code(error.get("code")) if isinstance(error, dict) else None,
             }
         time.sleep(0.5)
 
@@ -256,9 +264,28 @@ def read_mapping(path):
         except ImportError:
             raise ValueError("Install PyYAML to read handwritten YAML. Exported JSON-compatible YAML works directly.") from None
         try:
-            value = yaml.safe_load(data)
+            loader = yaml.SafeLoader(data)
         except yaml.YAMLError:
             raise ValueError("Invalid YAML workflow.") from None
+        try:
+            root = loader.get_single_node()
+            # Bound alias reuse before the safe constructor expands YAML merge keys.
+            pending = [(root, 0)]
+            count = 0
+            while pending:
+                node, depth = pending.pop()
+                count += 1
+                if depth > 40 or count > 40000:
+                    raise ValueError("The workflow document contains too many nested values.")
+                if isinstance(node, yaml.MappingNode):
+                    pending.extend((child, depth + 1) for pair in node.value for child in pair)
+                elif isinstance(node, yaml.SequenceNode):
+                    pending.extend((child, depth + 1) for child in node.value)
+            value = loader.construct_document(root) if root is not None else None
+        except (yaml.YAMLError, RecursionError):
+            raise ValueError("Invalid YAML workflow.") from None
+        finally:
+            loader.dispose()
     if not isinstance(value, dict):
         raise ValueError("Expected an object.")
     stack = [(value, 0)]

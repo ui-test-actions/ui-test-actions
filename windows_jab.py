@@ -147,7 +147,7 @@ def is_jvm_window_class(class_name: str) -> bool:
 def normalize_jab_role(role_en_us: str, role_local: str = "", states: set[str] | None = None) -> tuple[str, bool]:
     """Map a Java Access Bridge role onto the canonical role name and password flag."""
     raw = (role_en_us or role_local or "").strip().lower()
-    is_password = "password" in raw
+    is_password = "password" in raw or bool(states and {"password", "protected"} & states)
     if is_password:
         return "textbox", True
     mapped = _JAB_ROLE_MAP.get(raw)
@@ -188,8 +188,6 @@ def build_jab_node(
     """Convert one JAB `AccessibleContextInfo` reading into a canonical ui-test-actions node."""
     states = parse_jab_states(info.states_en_US, info.states)
     role, is_password = normalize_jab_role(info.role_en_US, info.role, states)
-    if "password" in states:
-        is_password = True
 
     name = "" if is_password else str(info.name or "").strip()[:512]
     desc = "" if is_password else str(info.description or "").strip()[:512]
@@ -388,8 +386,6 @@ def walk_jab_tree(
 
                 states = parse_jab_states(info.states_en_US, info.states)
                 _, is_password = normalize_jab_role(info.role_en_US, info.role, states)
-                if "password" in states:
-                    is_password = True
 
                 text_val = ""
                 actions_list: list[str] = []
@@ -425,6 +421,8 @@ def walk_jab_tree(
                 )
                 nodes.append(node)
 
+                if not is_password and depth >= max_depth and info.childrenCount > 0:
+                    truncated = True
                 if not is_password and depth < max_depth and info.childrenCount > 0:
                     child_count = min(int(info.childrenCount), 512)
                     for idx in range(child_count):
@@ -442,6 +440,7 @@ def walk_jab_tree(
                 except Exception:
                     pass
     finally:
+        truncated = truncated or bool(work)
         # Release any remaining queued Java objects so JVM memory never leaks.
         while work:
             rem_ac = work.popleft()[0]
@@ -452,7 +451,7 @@ def walk_jab_tree(
 
     return {
         "nodes": nodes,
-        "truncated": bool(truncated or work),
+        "truncated": truncated,
         "jab": {"vm_id": int(vm_id.value), "hwnd": window_id},
     }
 
@@ -475,7 +474,10 @@ def perform_jab_action(dll, hwnd: int, child_path: list[int], action_name: str) 
                 return False
         todo = AccessibleActionsToDo()
         todo.actionsCount = 1
-        todo.actions[0].name = str(action_name)[: SHORT_STRING_SIZE - 1]
+        utf16_units = len(action_name.encode("utf-16-le", "surrogatepass")) // 2
+        if not action_name or "\x00" in action_name or utf16_units >= SHORT_STRING_SIZE:
+            return False
+        todo.actions[0].name = action_name
         failure = ctypes.c_int32(-1)
         ok = dll.doAccessibleActions(vm_id.value, cur, ctypes.byref(todo), ctypes.byref(failure))
         return bool(ok) and failure.value < 0

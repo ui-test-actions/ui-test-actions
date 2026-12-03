@@ -14,7 +14,7 @@ import time
 
 from agent import Client, ClientError
 from contract import BOOLEAN, COORD, ELEMENT_FLAGS, SELECTOR, choice, integer, obj, string, validate
-from contract import validate_operation
+from contract import public_error_code, validate_operation
 
 
 MUTATIONS = frozenset({
@@ -245,6 +245,13 @@ class Exploration(UI):
                 plan = self.planner(request)
                 validate_proposal(plan, self.commands)
                 step["plan"] = plan
+                action = plan.get("action", {})
+                field = {"text.insert": "text", "text.replace": "text", "element.set_value": "value"}.get(action.get("command"))
+                params = action.get("params", {})
+                if field and isinstance(params.get(field), str):
+                    input_name = f"step_{number}_{field}"
+                    step["input_name"] = input_name
+                    step["plan"] = {**plan, "action": {**action, "params": {**params, field: {"input": input_name}}}}
                 if plan.get("finish"):
                     if not any(item.get("outcome") == "passed" for item in self.report["steps"]):
                         raise ExplorationError("A run needs a verified state transition before it can finish.")
@@ -278,11 +285,9 @@ class Exploration(UI):
         except (ClientError, OSError, ValueError, KeyError) as error:
             self.report["status"] = "unexpected_state" if stage in {"assertion", "final_assertion"} else "unable_to_execute"
             self.report["failure_stage"] = stage
-            self.report["error"] = str(error)
-            if isinstance(error, ClientError) and error.payload:
-                detail = error.payload.get("error", {})
-                if isinstance(detail, dict) and isinstance(detail.get("code"), str):
-                    self.report["driver_error"] = detail["code"]
+            self.report["error"] = f"Exploration failed during {stage}."
+            if isinstance(error, ClientError):
+                self.report["driver_error"] = public_error_code(error.code)
             try:
                 self.observe("failure")
             except (ClientError, OSError, ValueError):

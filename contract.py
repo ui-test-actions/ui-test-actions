@@ -5,6 +5,12 @@ import re
 from urllib.parse import urlsplit
 
 
+def public_error_code(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value):
+        return value
+    return "runner_error"
+
+
 class CommandError(ValueError):
     def __init__(self, code, message, status=400, *, details=None, retryable=None, retry_after_ms=None):
         super().__init__(message)
@@ -351,10 +357,9 @@ def validate(value, schema, label):
         if missing:
             raise CommandError("invalid_arguments", f"{label} is missing required field '{missing[0]}'.",
                                details={"field": f"{label}.{missing[0]}", "reason": "missing_required"})
-        unknown = sorted(value.keys() - fields.keys())
-        if unknown:
-            raise CommandError("invalid_arguments", f"{label} contains unknown field '{unknown[0]}'.",
-                               details={"field": f"{label}.{unknown[0]}", "reason": "unknown_field"})
+        if value.keys() - fields.keys():
+            raise CommandError("invalid_arguments", f"{label} contains an unknown field.",
+                               details={"field": label, "reason": "unknown_field"})
         for key, item in value.items():
             validate(item, fields[key], f"{label}.{key}")
     elif kind == "array" and type(value) is list:
@@ -370,7 +375,7 @@ def validate(value, schema, label):
                                details={"field": label, "reason": "out_of_range",
                                         "min": schema["minimum"], "max": schema["maximum"]})
     elif kind == "number" and type(value) in (int, float):
-        if not math.isfinite(value) or not schema["minimum"] <= value <= schema["maximum"]:
+        if (type(value) is float and not math.isfinite(value)) or not schema["minimum"] <= value <= schema["maximum"]:
             raise CommandError("invalid_arguments", f"{label} is out of range ({schema['minimum']}..{schema['maximum']}).",
                                details={"field": label, "reason": "out_of_range",
                                         "min": schema["minimum"], "max": schema["maximum"]})

@@ -5,6 +5,7 @@ from pathlib import Path
 import os
 import socket
 import stat
+import time
 
 from contract import CommandError, NETWORK_PROFILE, validate
 
@@ -35,8 +36,19 @@ class NetworkControl:
                 connection.settimeout(2)
                 connection.connect(os.fspath(self.path))
                 connection.sendall(json.dumps({"command": name, "params": params}).encode() + b"\n")
-                with connection.makefile("rb") as stream:
-                    line = stream.readline(MAX_MESSAGE + 1)
+                deadline = time.monotonic() + 2
+                line = bytearray()
+                while len(line) <= MAX_MESSAGE:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Link controller reply timed out.")
+                    connection.settimeout(remaining)
+                    chunk = connection.recv(MAX_MESSAGE + 1 - len(line))
+                    if not chunk:
+                        break
+                    line.extend(chunk)
+                    if b"\n" in chunk:
+                        break
             if len(line) > MAX_MESSAGE or not line.endswith(b"\n"):
                 raise ValueError("Invalid link controller reply.")
             reply = json.loads(line)

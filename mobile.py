@@ -35,7 +35,9 @@ class Android:
         if not online and parsed:
             states = ", ".join(f"{d['id']}={d['state']}" for d in parsed)
             raise RuntimeError(f"No ready Android ADB devices ({states}); authorize USB debugging or reconnect.")
-        self.adb = ("adb", "-s", select_device(device, online, "online ADB device"))
+        serial = select_device(device, online, "online ADB device")
+        self.adb = ("adb", "-s", serial)
+        self.transport = next(entry["transport"] for entry in parsed if entry["id"] == serial)
 
     def capture(self):
         return output(*self.adb, "exec-out", "screencap", "-p")

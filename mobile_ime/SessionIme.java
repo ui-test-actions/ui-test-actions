@@ -93,8 +93,9 @@ public final class SessionIme extends InputMethodService {
             if (connection == null) {
                 return NO_FOCUS;
             }
-            if (!connection.performContextMenuAction(android.R.id.selectAll)) {
-                connection.deleteSurroundingText(100000, 100000);
+            if (!connection.performContextMenuAction(android.R.id.selectAll)
+                    && !connection.deleteSurroundingText(100000, 100000)) {
+                return REJECTED;
             }
             return connection.commitText("", 1) ? OK : REJECTED;
         }
@@ -116,8 +117,9 @@ public final class SessionIme extends InputMethodService {
             if (connection == null) {
                 return NO_FOCUS;
             }
-            if ("text.replace".equals(operation) && !connection.performContextMenuAction(android.R.id.selectAll)) {
-                connection.deleteSurroundingText(100000, 100000);
+            if ("text.replace".equals(operation) && !connection.performContextMenuAction(android.R.id.selectAll)
+                    && !connection.deleteSurroundingText(100000, 100000)) {
+                return REJECTED;
             }
             return connection.commitText(text, 1) ? OK : REJECTED;
         }

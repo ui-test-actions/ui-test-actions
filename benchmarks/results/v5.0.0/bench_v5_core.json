@@ -1,0 +1,196 @@
+{
+  "9a01365": {
+    "nodes": 3000,
+    "bytes": 312809,
+    "tokens_est_bytes_div_4": 78203,
+    "semantic_sha256": "7836a091c4d504081d947defcfad34990fce41f18fb9e6cd2e0bb69e9eb82c9a",
+    "active_fd_delta": 0,
+    "results": {
+      "build": {
+        "n": 100,
+        "p50_ms": 53.37343,
+        "p95_ms": 57.62124,
+        "p99_ms": 59.60212,
+        "ops_s": 18.64,
+        "retained_kib": 0.0,
+        "peak_kib": 3506.19
+      },
+      "diff": {
+        "n": 100,
+        "p50_ms": 112.43605,
+        "p95_ms": 154.83313,
+        "p99_ms": 161.56477,
+        "ops_s": 8.48,
+        "retained_kib": 0.0,
+        "peak_kib": 9473.54
+      },
+      "resolve": {
+        "n": 100,
+        "p50_ms": 0.07959,
+        "p95_ms": 0.08606,
+        "p99_ms": 0.08923,
+        "ops_s": 12401.58,
+        "retained_kib": 0.0,
+        "peak_kib": 1.43
+      },
+      "serialize": {
+        "n": 100,
+        "p50_ms": 2.43483,
+        "p95_ms": 2.49098,
+        "p99_ms": 2.55937,
+        "ops_s": 415.19,
+        "retained_kib": 0.0,
+        "peak_kib": 1410.86
+      },
+      "trace": {
+        "n": 100,
+        "p50_ms": 0.00691,
+        "p95_ms": 0.00856,
+        "p99_ms": 0.02414,
+        "ops_s": 127737.83,
+        "retained_kib": 4.62,
+        "peak_kib": 8.97
+      },
+      "measure": {
+        "n": 100,
+        "p50_ms": 0.07306,
+        "p95_ms": 0.09246,
+        "p99_ms": 0.10962,
+        "ops_s": 13129.39,
+        "retained_kib": 0.0,
+        "peak_kib": 9.35
+      },
+      "tunnel_tail": {
+        "n": 100,
+        "p50_ms": 0.01409,
+        "p95_ms": 0.01937,
+        "p99_ms": 0.02521,
+        "ops_s": 67441.58,
+        "retained_kib": 0.0,
+        "peak_kib": 132.94
+      },
+      "http": {
+        "n": 100,
+        "p50_ms": 0.83452,
+        "p95_ms": 1.1817,
+        "p99_ms": 1.63842,
+        "ops_s": 1133.52,
+        "retained_kib": 5.48,
+        "peak_kib": 41035.42
+      },
+      "http_1mib": {
+        "n": 100,
+        "p50_ms": 0.5597,
+        "p95_ms": 0.69219,
+        "p99_ms": 0.9786,
+        "ops_s": 1733.31,
+        "retained_kib": 5.29,
+        "peak_kib": 1044.41
+      },
+      "http_4_sessions": {
+        "n": 400,
+        "p50_ms": 3.53839,
+        "p95_ms": 5.51184,
+        "p99_ms": 6.39743,
+        "ops_s": 1094.71
+      }
+    }
+  },
+  "current": {
+    "nodes": 3000,
+    "bytes": 312809,
+    "tokens_est_bytes_div_4": 78203,
+    "semantic_sha256": "7836a091c4d504081d947defcfad34990fce41f18fb9e6cd2e0bb69e9eb82c9a",
+    "active_fd_delta": 0,
+    "results": {
+      "build": {
+        "n": 100,
+        "p50_ms": 33.70073,
+        "p95_ms": 38.67254,
+        "p99_ms": 39.73947,
+        "ops_s": 29.23,
+        "retained_kib": 0.0,
+        "peak_kib": 3379.85
+      },
+      "diff": {
+        "n": 100,
+        "p50_ms": 90.87008,
+        "p95_ms": 96.74173,
+        "p99_ms": 97.82975,
+        "ops_s": 10.84,
+        "retained_kib": 0.0,
+        "peak_kib": 9347.24
+      },
+      "resolve": {
+        "n": 100,
+        "p50_ms": 0.07871,
+        "p95_ms": 0.08613,
+        "p99_ms": 0.0969,
+        "ops_s": 12515.77,
+        "retained_kib": 0.0,
+        "peak_kib": 1.43
+      },
+      "serialize": {
+        "n": 100,
+        "p50_ms": 2.43078,
+        "p95_ms": 2.46752,
+        "p99_ms": 2.5797,
+        "ops_s": 411.09,
+        "retained_kib": 0.0,
+        "peak_kib": 1410.86
+      },
+      "trace": {
+        "n": 100,
+        "p50_ms": 0.00708,
+        "p95_ms": 0.01109,
+        "p99_ms": 0.02383,
+        "ops_s": 125512.2,
+        "retained_kib": 4.62,
+        "peak_kib": 8.97
+      },
+      "measure": {
+        "n": 100,
+        "p50_ms": 0.07318,
+        "p95_ms": 0.08169,
+        "p99_ms": 0.08627,
+        "ops_s": 13434.39,
+        "retained_kib": 0.0,
+        "peak_kib": 9.35
+      },
+      "tunnel_tail": {
+        "n": 100,
+        "p50_ms": 0.01413,
+        "p95_ms": 0.016,
+        "p99_ms": 0.02448,
+        "ops_s": 68113.43,
+        "retained_kib": 0.0,
+        "peak_kib": 132.94
+      },
+      "http": {
+        "n": 100,
+        "p50_ms": 0.80486,
+        "p95_ms": 1.35285,
+        "p99_ms": 1.52999,
+        "ops_s": 1193.45,
+        "retained_kib": 5.49,
+        "peak_kib": 329.44
+      },
+      "http_1mib": {
+        "n": 100,
+        "p50_ms": 0.41138,
+        "p95_ms": 0.51081,
+        "p99_ms": 0.65254,
+        "ops_s": 2334.72,
+        "retained_kib": 5.38,
+        "peak_kib": 1044.5
+      },
+      "http_4_sessions": {
+        "n": 400,
+        "p50_ms": 3.26644,
+        "p95_ms": 5.23997,
+        "p99_ms": 6.99805,
+        "ops_s": 1158.93
+      }
+    }
+  }
+}

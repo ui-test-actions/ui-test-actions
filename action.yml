@@ -11,10 +11,10 @@ inputs:
     description: Minutes to keep the session open after readiness (1–180)
     default: '15'
   launch:
-    description: Bash script that starts the app and returns, or an empty string to attach
+    description: Trusted workflow-author Bash script that starts the app and returns, or empty to attach
     default: ''
   ready:
-    description: Bash command that succeeds once the application is ready
+    description: Trusted workflow-author Bash command that succeeds once the application is ready
     default: ''
   startup-timeout-seconds:
     description: Maximum time to launch the app and pass its readiness check
@@ -60,6 +60,15 @@ inputs:
     default: ''
   ios-xctest-run:
     description: Optional path to a prebuilt UitaRunnerUITests .xctestrun file to start inside the session lifecycle
+    default: ''
+  ios-xctest-allow-private-network:
+    description: Opt in to private/VPN (RFC1918/Tailscale CGNAT/ULA) XCTest endpoints for direct remote physical iOS (1 or 0)
+    default: '0'
+  remote-android-endpoint:
+    description: Optional direct private/VPN remote Android ADB endpoint (host:port) for PC-free physical Android testing
+    default: ''
+  remote-ios-host:
+    description: Optional direct private/VPN remote physical iOS host IP for PC-free portable-pairing testing
     default: ''
   dismiss-host-network-prompt:
     description: Automatically deny the macOS runner's 'Allow Python to find devices on local networks?' host prompt on startup (1 or 0)
@@ -131,6 +140,9 @@ runs:
         UI_TEST_IOS_AXE: ${{ inputs.ios-axe-path }}
         UI_TEST_IOS_XCTEST_URL: ${{ inputs.ios-xctest-url }}
         UI_TEST_IOS_XCTEST_RUN: ${{ inputs.ios-xctest-run }}
+        UI_TEST_IOS_XCTEST_ALLOW_PRIVATE_NETWORK: ${{ inputs.ios-xctest-allow-private-network }}
+        UI_TEST_REMOTE_ANDROID_ENDPOINT: ${{ inputs.remote-android-endpoint }}
+        UI_TEST_REMOTE_IOS_HOST: ${{ inputs.remote-ios-host }}
         UI_TEST_DISMISS_HOST_NETWORK_PROMPT: ${{ inputs.dismiss-host-network-prompt }}
         UI_TEST_DEVICE_ISOLATION: ${{ inputs.device-isolation }}
         UI_TEST_AGENT_ID: ${{ inputs.agent-id }}

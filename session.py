@@ -87,6 +87,9 @@ def setup_desktop(target, processes):
                 ["Xvfb", "-displayfd", str(write_fd), "-screen", "0", f"{size}x24", "-nolisten", "tcp"],
                 pass_fds=(write_fd,),
             ))
+        except BaseException:
+            os.close(read_fd)
+            raise
         finally:
             os.close(write_fd)
         with os.fdopen(read_fd) as pipe:
@@ -99,7 +102,7 @@ def setup_desktop(target, processes):
         processes.append(subprocess.Popen(["openbox"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         wm_ready = time.monotonic() + 5
         while time.monotonic() < wm_ready:
-            if subprocess.run(["wmctrl", "-m"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            if subprocess.run(["wmctrl", "-m"], timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 break
             time.sleep(0.1)
     deps = ["Pillow==12.2.0"]
@@ -167,9 +170,11 @@ class Desktop:
 
             post(q.kCGEventMouseMoved, x, y)
             post(q.kCGEventLeftMouseDown, x, y)
-            if kind == "swipe":
-                self.interpolate(points, duration, lambda x, y: post(q.kCGEventLeftMouseDragged, x, y))
-            post(q.kCGEventLeftMouseUp, *points[-1])
+            try:
+                if kind == "swipe":
+                    self.interpolate(points, duration, lambda x, y: post(q.kCGEventLeftMouseDragged, x, y))
+            finally:
+                post(q.kCGEventLeftMouseUp, *points[-1])
 
     @staticmethod
     def interpolate(points, duration, move):
@@ -206,11 +211,13 @@ class Session(ThreadingHTTPServer):
         self.backend = backend
         self.target = target
         self.lock = threading.Lock()
+        self.deadline_lock = threading.Lock()
         self.id = os.urandom(12).hex()
         self.started_monotonic = time.monotonic()
         self.deadline = 0
         self.max_deadline = None
         self.control_dir = None
+        self.isolated_device_key = isolation_lease["device_key"] if isolation_lease else None
         self.last_heartbeat = time.monotonic()
         self.size = (0, 0)
         self.startup = {}
@@ -224,7 +231,11 @@ class Session(ThreadingHTTPServer):
         return max(0, round(self.deadline - time.monotonic()))
 
     def extend_deadline(self, minutes):
-        if not isinstance(minutes, int) or not 1 <= minutes <= 60:
+        with self.deadline_lock:
+            return self._extend_deadline(minutes)
+
+    def _extend_deadline(self, minutes):
+        if type(minutes) is not int or not 1 <= minutes <= 60:
             raise CommandError("invalid_arguments", "minutes must be an integer between 1 and 60.",
                                details={"field": "minutes", "min": 1, "max": 60})
         now = time.monotonic()
@@ -236,16 +247,16 @@ class Session(ThreadingHTTPServer):
         if added <= 0:
             raise CommandError("extension_limit_reached", "The session has reached its maximum authorized duration.", 409,
                                details={"seconds_remaining": self.seconds_remaining()})
-        self.deadline = proposed
-        self.automation.trace.transport("session_extended", {"added_seconds": added})
         if self.control_dir is not None:
             try:
-                expires_unix = int(time.time() + max(0, self.deadline - time.monotonic()))
+                expires_unix = int(time.time() + max(0, proposed - time.monotonic()))
                 tmp = self.control_dir / "deadline.tmp"
                 tmp.write_text(json.dumps({"expires_unix": expires_unix}), encoding="utf-8")
                 tmp.replace(self.control_dir / "deadline")
-            except OSError:
-                pass
+            except OSError as error:
+                raise CommandError("extension_failed", "Could not publish the extended deadline.", 503) from error
+        self.deadline = proposed
+        self.automation.trace.transport("session_extended", {"added_seconds": added})
         return {
             "ok": True,
             "id": self.id,
@@ -255,7 +266,8 @@ class Session(ThreadingHTTPServer):
         }
 
     def close_gracefully(self):
-        self.deadline = 0
+        with self.deadline_lock:
+            self.deadline = 0
         self.automation.trace.transport("session_closed")
         if self.control_dir is not None:
             try:
@@ -306,9 +318,12 @@ class Session(ThreadingHTTPServer):
             except Exception:
                 pass
         png = self.backend.capture()
-        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(png) < 24 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
             raise RuntimeError("Backend returned an invalid PNG")
-        self.size = unpack(">II", png[16:24])
+        size = unpack(">II", png[16:24])
+        if 0 in size:
+            raise RuntimeError("Backend returned an empty screenshot")
+        self.size = size
         return png
 
 
@@ -391,15 +406,22 @@ class Handler(BaseHTTPRequestHandler):
             raise CommandError("invalid_json", "Provide well-formed UTF-8 JSON.") from None
 
     def authorized(self):
-        header = self.headers.get("Authorization", "")
-        scheme, _, token = header.partition(" ")
+        auth_headers = self.headers.get_all("Authorization", [])
+        if len(auth_headers) != 1:
+            self.reply(401, {"error": "Bearer token required"}, close=True)
+            return False
+        scheme, _, token = auth_headers[0].partition(" ")
         if scheme.lower() != "bearer" or not re.fullmatch(r"[0-9a-f]{64}", token):
             self.reply(401, {"error": "Bearer token required"}, close=True)
             return False
         if not hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), self.server.digest):
             self.reply(401, {"error": "Invalid session token"}, close=True)
             return False
-        session_id = self.headers.get("X-UI-Session-ID")
+        session_ids = self.headers.get_all("X-UI-Session-ID", [])
+        if len(session_ids) > 1:
+            self.reply(400, {"error": {"code": "invalid_request", "message": "Provide at most one X-UI-Session-ID header."}}, close=True)
+            return False
+        session_id = session_ids[0] if session_ids else None
         if session_id is not None and session_id != self.server.id:
             self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}}, close=True)
             return False
@@ -607,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(410, {"error": "Session ended"})
                     return
                 self.server.automation.snapshot = None
-                self.server.automation.trace.legacy(self.apply_input(data))
+                self.server.automation.trace.legacy(self.guarded_input(data))
             finally:
                 self.server.lock.release()
         except CommandError as error:
@@ -649,6 +671,25 @@ class Handler(BaseHTTPRequestHandler):
         except CommandError as error:
             status, payload = error.status, {"ok": False, "error": error_result(error)}
         self.reply(status, payload, close=not body_read)
+
+    def guarded_input(self, data):
+        automation = self.server.automation
+        lease = automation.isolation_lease
+        expected_key = self.server.isolated_device_key
+        if expected_key and (not lease or lease["device_key"] != expected_key):
+            raise CommandError("fence_token_stale", "The session no longer owns this device.", 409)
+        if lease:
+            from device_isolation import IsolationError
+            try:
+                with automation.isolation_store.guard_mutation(
+                    lease["device_key"], lease_id=lease["lease_id"], fence_token=lease["fence_token"],
+                ):
+                    return self.apply_input(data)
+            except IsolationError as error:
+                raise CommandError(error.code, str(error), error.status, details=error.details) from error
+        if automation.local_takeover.get("active"):
+            raise CommandError("human_takeover_active", "Human Takeover is active.", 423)
+        return self.apply_input(data)
 
     def apply_input(self, data):
         kind = data.get("action")
@@ -718,7 +759,10 @@ class SimulatorDriver:
         return driver.execute(command, params)
 
     def close(self):
-        self.mobile.close()
+        try:
+            self.mobile.close()
+        finally:
+            self.window.close()
 
 
 def load_driver(backend, target, *, checked_ios_device=None):
@@ -773,7 +817,10 @@ def _initial_capture(session, startup_timeout, cancelled):
 def main(control):
     signal.signal(signal.SIGTERM, stop)
     target = os.environ["UI_TEST_TARGET"]
-    if TARGET_OS.get(target) != platform.system():
+    external_android = target == "android" and (
+        os.environ.get("UI_TEST_DEVICE") or os.environ.get("ADB_SERVER_SOCKET")
+    )
+    if not external_android and TARGET_OS.get(target) != platform.system():
         raise ValueError("Target must match the operating system of the runner")
     digest = os.environ["UI_TEST_TOKEN_SHA256"]
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -798,11 +845,29 @@ def main(control):
                 raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
             native_ios = target == "ios" and bool(webdriver_url or axe_path or xctest_url or xctest_run)
             checked_ios_device = None
+            android_backend = None
+            if os.environ.get("UI_TEST_DEVICE_ISOLATION") == "1":
+                from device_isolation import DeviceLockStore, canonical_device_key
+                device_id = device or target
+                if target == "android" and not device:
+                    from mobile import Android
+                    android_backend = Android("")
+                    device_id = android_backend.adb[-1]
+                if target == "ios" and not device:
+                    from mobile import selected_simulator
+                    device_id = selected_simulator("")
+                    checked_ios_device = device_id
+                isolation_store = DeviceLockStore()
+                isolation_lease = isolation_store.reserve(
+                    canonical_device_key(target, device_id),
+                    agent_id=os.environ.get("UI_TEST_AGENT_ID") or f"uita-{os.getpid()}",
+                    ttl_ms=(180 * 60 + startup + 600) * 1000,
+                )
             if target != "android" and not native_ios:
                 setup_desktop(target, processes)
             if target == "ios" and not webdriver_url and os.environ.get("UI_TEST_IOS_PHYSICAL") != "1":
                 from mobile import open_simulator
-                checked_ios_device = open_simulator(device)
+                checked_ios_device = open_simulator(checked_ios_device or device)
             exchange = None
             if target in ("linux", "windows", "macos") and os.environ.get("UI_TEST_FILE_EXCHANGE") == "1":
                 exchange = Exchange(work / "files")
@@ -822,7 +887,7 @@ def main(control):
                 run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
             if target == "android":
                 from mobile import Android
-                backend = Android(device)
+                backend = android_backend or Android(device)
             else:
                 backend = None if native_ios else Desktop(target)
             if native_ios:
@@ -869,20 +934,6 @@ def main(control):
             elif xctest_url:
                 from ios_xctest import IosXCTestDriver
                 driver = backend = IosXCTestDriver(xctest_url, driver, token=xctest_token)
-            isolation_store = None
-            isolation_lease = None
-            if os.environ.get("UI_TEST_DEVICE_ISOLATION") == "1":
-                from device_isolation import DeviceLockStore, canonical_device_key
-                isolation_store = DeviceLockStore()
-                dev_key = canonical_device_key(
-                    target,
-                    device or (getattr(driver, "device", None) or (getattr(backend, "adb", [""])[-1] if target == "android" else target)),
-                )
-                isolation_lease = isolation_store.reserve(
-                    dev_key,
-                    agent_id=os.environ.get("UI_TEST_AGENT_ID") or f"uita-{os.getpid()}",
-                    ttl_ms=max(60_000, duration * 60 * 1000),
-                )
             with Session(digest, backend, target, driver, exchange, network, diagnostics,
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease) as session:
@@ -944,47 +995,53 @@ def main(control):
                         transport.maintain(session.deadline, lambda: cancelled() or not lease.active())
                         time.sleep(min(remaining, 0.25))
                 finally:
-                    session.deadline = 0
+                    with session.deadline_lock:
+                        session.deadline = 0
                     session.automation.recording.stop.set()
                     session.shutdown()
         finally:
             if xctest_proc is not None:
                 try:
                     xctest_proc.close()
-                except Exception:
-                    pass
-            if isolation_store is not None and isolation_lease is not None:
-                try:
-                    isolation_store.release(
-                        isolation_lease["device_key"],
-                        lease_id=isolation_lease["lease_id"],
-                        fence_token=isolation_lease["fence_token"],
-                    )
-                except Exception:
-                    pass
-            if transport:
-                try:
-                    transport.close()
-                except (RuntimeError, OSError, subprocess.SubprocessError):
-                    print("The session transport could not confirm cleanup", flush=True)
-            if network:
-                try:
-                    network.execute("network.profile.reset", {})
-                except ValueError:
-                    print("The isolated link controller could not confirm reset. Its profile lease will expire.", flush=True)
-            if hasattr(driver, "close"):
-                try:
-                    driver.close()
-                except (RuntimeError, OSError, subprocess.SubprocessError):
-                    print("The platform driver could not complete cleanup", flush=True)
-            for process in reversed(processes):
-                if process.poll() is None:
-                    process.terminate()
+                except Exception as error:
+                    print(f"XCTest cleanup failed ({type(error).__name__})", flush=True)
+            try:
+                if transport:
                     try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                        transport.close()
+                    except Exception:
+                        print("The session transport could not confirm cleanup", flush=True)
+                if network:
+                    try:
+                        network.execute("network.profile.reset", {})
+                    except Exception:
+                        print("The isolated link controller could not confirm reset. Its profile lease will expire.", flush=True)
+                if hasattr(driver, "close"):
+                    try:
+                        driver.close()
+                    except Exception:
+                        print("The platform driver could not complete cleanup", flush=True)
+                for process in reversed(processes):
+                    try:
+                        if process.poll() is None:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait(timeout=5)
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f"Process cleanup failed for PID {process.pid} ({type(error).__name__})", flush=True)
+            finally:
+                if isolation_store is not None and isolation_lease is not None:
+                    try:
+                        isolation_store.release(
+                            isolation_lease["device_key"],
+                            lease_id=isolation_lease["lease_id"],
+                            fence_token=isolation_lease["fence_token"],
+                        )
+                    except Exception as error:
+                        print(f"Device reservation release failed ({type(error).__name__})", flush=True)
 
 
 if __name__ == "__main__":

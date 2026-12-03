@@ -21,6 +21,8 @@ async function request(path, body, binary = false) {
   const response = await fetch("/api/" + path, {
     method: body === undefined ? "GET" : "POST",
     headers,
+    redirect: "error",
+    mode: "same-origin",
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) {

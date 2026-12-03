@@ -6,7 +6,7 @@ from pathlib import Path
 
 from agent import Client, ClientError
 from coordinate import load_devices, run_scenario
-from contract import validate
+from contract import REQUEST_ID, validate
 from explore import ASSERTION, PNG, UI, validate_assertion
 from workflow import read_mapping, replay
 
@@ -51,9 +51,13 @@ class LiveUI:
         return False
 
     def action_status(self, request_id: str):
+        validate(request_id, REQUEST_ID, "request_id")
         return self.client.action_status(request_id)
 
     def recover_action(self, request_id: str, *, attempts: int = 5, delay_s: float = 0.5):
+        validate(request_id, REQUEST_ID, "request_id")
+        if type(attempts) is not int or attempts < 1:
+            raise ValueError("Use at least one recovery attempt.")
         return self.client.recover_action(request_id, attempts=attempts, delay_s=delay_s)
 
     def capabilities(self):
@@ -125,9 +129,13 @@ class LiveUI:
         return self.action("tree.snapshot", params)
 
     def diff(self, *, from_generation=None, from_snapshot_id=None, format="compact",
-             bounds_tolerance=2, full_recovery_ratio=0.65, force_refresh=False):
+             bounds_tolerance=2, full_recovery_ratio=0.65, force_refresh=False,
+             window_id=None, scope=None, include_hidden=None):
         params = {"format": format, "bounds_tolerance": bounds_tolerance,
                   "full_recovery_ratio": full_recovery_ratio}
+        for name, value in (("window_id", window_id), ("scope", scope), ("include_hidden", include_hidden)):
+            if value is not None:
+                params[name] = value
         if from_generation is not None:
             params["from_generation"] = from_generation
         if from_snapshot_id is not None:

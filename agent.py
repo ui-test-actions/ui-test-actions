@@ -265,10 +265,22 @@ class KeepAliveHTTPSHandler(_KeepAliveHandlerMixin, HTTPSHandler):
 def _decompress_bounded(data, limit):
     """Decompress gzip response while enforcing MAX_DOWNLOAD against gzip bombs."""
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
-        out = gz.read(limit + 1)
-    if len(out) > limit:
-        raise ClientError("The response exceeds the client download limit.")
-    return out
+        # A buffered read may allocate its entire requested size up front.
+        block_size = 64 * 1024
+        first = gz.read(min(block_size, limit + 1))
+        if len(first) > limit:
+            raise ClientError("The response exceeds the client download limit.")
+        if len(first) < block_size:
+            return first
+        out = io.BytesIO()
+        out.write(first)
+        while True:
+            block = gz.read(min(block_size, limit - out.tell() + 1))
+            if not block:
+                return out.getvalue()
+            if out.tell() + len(block) > limit:
+                raise ClientError("The response exceeds the client download limit.")
+            out.write(block)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -355,7 +367,7 @@ class Client:
                 if content_encoding == "gzip":
                     try:
                         data = _decompress_bounded(data, MAX_DOWNLOAD)
-                    except OSError:
+                    except (OSError, EOFError):
                         raise ClientError("The server returned a malformed gzip response.") from None
                 return data
             except HTTPError as error:
@@ -365,7 +377,7 @@ class Client:
                         err_hdrs = getattr(error, "headers", None)
                         if err_hdrs is not None and (err_hdrs.get("Content-Encoding") or "").lower() == "gzip":
                             raw = _decompress_bounded(raw, 512 * 1024)
-                except (OSError, HTTPException, ClientError):
+                except (OSError, EOFError, HTTPException, ClientError):
                     raw = b""
                 try:
                     error_payload = json.loads(raw)
@@ -472,6 +484,8 @@ class Client:
         return json.loads(self.fetch("/v1/takeover/status"))
 
     def action_status(self, request_id):
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,64}", request_id):
+            raise ClientError("Invalid request_id format.")
         return json.loads(self.fetch(f"/v2/action/{request_id}"))
 
     def recover_action(self, request_id, *, attempts=5, delay_s=0.5):
@@ -730,8 +744,33 @@ def main():
             data = client.batch(json.loads(args.steps_file.read_text(encoding="utf-8")), args.request_id)
         print(json.dumps(data, ensure_ascii=False, indent=2))
     except ClientError as error:
-        result = error.payload or {"error": {"message": str(error)}}
-        print(json.dumps({"http_status": error.status, **result}, ensure_ascii=False), file=sys.stderr)
+        raw_err = error.payload.get("error") if isinstance(error.payload, dict) else None
+        code = "client_error"
+        safe_err = {}
+        if isinstance(raw_err, dict):
+            raw_code = raw_err.get("code")
+            if isinstance(raw_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", raw_code):
+                code = raw_code
+            safe_err["code"] = code
+            if isinstance(raw_err.get("retryable"), bool):
+                safe_err["retryable"] = raw_err["retryable"]
+            if isinstance(raw_err.get("retry_after_ms"), int):
+                safe_err["retry_after_ms"] = raw_err["retry_after_ms"]
+            raw_details = raw_err.get("details")
+            if isinstance(raw_details, dict):
+                allow_details = {
+                    k: raw_details[k]
+                    for k in ("request_id", "dispatched", "seconds_remaining", "waited_ms", "step_index")
+                    if k in raw_details and isinstance(raw_details[k], (str, int, float, bool))
+                }
+                if allow_details:
+                    safe_err["details"] = allow_details
+        else:
+            safe_err["code"] = code
+        out_err = {"ok": False, "http_status": error.status, "error": safe_err}
+        if isinstance(error.payload, dict) and isinstance(error.payload.get("request_id"), str):
+            out_err["request_id"] = error.payload["request_id"]
+        print(json.dumps(out_err, ensure_ascii=False), file=sys.stderr)
         sys.exit(1)
     except (ValueError, OSError, KeyError, TypeError):
         parser.exit(1, "Could not read the input or decode the server response.\n")

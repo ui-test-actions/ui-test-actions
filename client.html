@@ -32,7 +32,7 @@
 
   async function request(path, body) {
     const headers = { Authorization: 'Bearer ' + token };
-    const options = { headers, cache: 'no-store', redirect: 'error' };
+    const options = { headers, cache: 'no-store', redirect: 'error', mode: 'same-origin' };
     if (body) {
       headers['Content-Type'] = 'application/json';
       Object.assign(options, { method: 'POST', body: JSON.stringify(body) });

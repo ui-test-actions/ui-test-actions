@@ -226,7 +226,7 @@ def build_compact_snapshot(
             continue
         nodes_pool.append(n)
 
-    depths = _compute_depths(nodes_pool)
+    depths = _compute_depths(nodes_pool) if max_depth is not None else {}
     base_depth = min(depths.values()) if depths else 0
 
     # 2. Compose / UIKit folding:
@@ -269,8 +269,7 @@ def build_compact_snapshot(
         nid = n["id"]
         if nid in absorbed_ids:
             continue
-        rel_depth = depths.get(nid, 0) - base_depth
-        if max_depth is not None and rel_depth > max_depth:
+        if max_depth is not None and depths[nid] - base_depth > max_depth:
             continue
         role = n.get("role") or "view"
         props = n.get("properties") or {}
@@ -311,29 +310,30 @@ def build_compact_snapshot(
         if not interactive and lbl and parent_lbl and lbl == parent_lbl:
             continue
 
-        kept_nodes.append((n, rel_depth, lbl, val, interactive, scrollable))
+        kept_nodes.append((n, lbl, val, interactive, scrollable))
         kept_ids.add(nid)
 
     # 4. Recompute compacted display depths and assign stable/dense @eN refs
-    display_depths: dict[str, int] = {}
-    for n, _, _, _, _, _ in kept_nodes:
-        nid = n["id"]
-        d = 0
-        cur = n.get("parent_id")
-        seen = {nid}
-        while cur and cur not in seen:
-            seen.add(cur)
-            if cur in kept_ids:
-                d += 1
-            pnode = by_id.get(cur)
-            cur = pnode.get("parent_id") if pnode else None
-        display_depths[nid] = d
+    display_depths = {}
+    if not effective_interactive_only:
+        for n, _, _, _, _ in kept_nodes:
+            nid = n["id"]
+            d = 0
+            cur = n.get("parent_id")
+            seen = {nid}
+            while cur and cur not in seen and d < 8:
+                seen.add(cur)
+                if cur in kept_ids:
+                    d += 1
+                parent = by_id.get(cur)
+                cur = parent.get("parent_id") if parent else None
+            display_depths[nid] = d
 
     # Compute structural keys for ref carry-forward
     ordinal_counters: dict[tuple, int] = {}
     ordinal_map: dict[str, int] = {}
     parent_keys: dict[str, str] = {}
-    for n, _, lbl, _, _, _ in kept_nodes:
+    for n, lbl, _, _, _ in kept_nodes:
         pid = n.get("parent_id") or "root"
         key_tuple = (pid, n.get("role") or "view", lbl)
         idx = ordinal_counters.get(key_tuple, 0)
@@ -364,7 +364,7 @@ def build_compact_snapshot(
     if offscreen_counts["above"] > 0:
         lines.append(f"[offscreen above: {offscreen_counts['above']} interactive]")
 
-    for n, _, lbl, val, interactive, scrollable in kept_nodes:
+    for n, lbl, val, interactive, scrollable in kept_nodes:
         nid = n["id"]
         role = n.get("role") or "view"
         props = n.get("properties") or {}
@@ -412,7 +412,7 @@ def build_compact_snapshot(
         if n.get("occluded") is True:
             states.append("occluded")
 
-        d = 0 if effective_interactive_only else min(display_depths.get(nid, 0), 8)
+        d = display_depths.get(nid, 0)
         indent = " " * d
         parts = []
         if ref:
