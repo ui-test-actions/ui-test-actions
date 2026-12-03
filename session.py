@@ -817,10 +817,19 @@ def _initial_capture(session, startup_timeout, cancelled):
 def main(control):
     signal.signal(signal.SIGTERM, stop)
     target = os.environ["UI_TEST_TARGET"]
+    remote_ios_host = (os.environ.get("UI_TEST_REMOTE_IOS_HOST") or "").strip()
+    ios_backend = (os.environ.get("UI_TEST_IOS_BACKEND") or "auto").strip().lower()
+    if ios_backend not in ("auto", "native", "hybrid", "xctest"):
+        raise ValueError(f"Unsupported ios-backend value: {ios_backend!r}")
+    if remote_ios_host and target != "ios":
+        raise ValueError("remote-ios-host requires target: ios.")
+    if ios_backend in ("native", "hybrid") and not remote_ios_host:
+        raise ValueError(f"ios-backend={ios_backend!r} requires remote-ios-host.")
     external_android = target == "android" and (
         os.environ.get("UI_TEST_DEVICE") or os.environ.get("ADB_SERVER_SOCKET")
     )
-    if not external_android and TARGET_OS.get(target) != platform.system():
+    remote_physical_ios = target == "ios" and bool(remote_ios_host)
+    if not external_android and not remote_physical_ios and TARGET_OS.get(target) != platform.system():
         raise ValueError("Target must match the operating system of the runner")
     digest = os.environ["UI_TEST_TOKEN_SHA256"]
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -828,7 +837,7 @@ def main(control):
     duration = duration_setting("UI_TEST_DURATION", 1, 180)
     startup = duration_setting("UI_TEST_STARTUP_TIMEOUT", 1, 1800)
     processes = []
-    driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
+    driver = remote_ios_driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
     with tempfile.TemporaryDirectory(prefix="live-ui-") as directory:
         work = Path(directory)
         try:
@@ -839,21 +848,60 @@ def main(control):
             xctest_url = os.environ.get("UI_TEST_IOS_XCTEST_URL")
             xctest_run = os.environ.get("UI_TEST_IOS_XCTEST_RUN")
             xctest_token = os.environ.get("UI_TEST_IOS_XCTEST_TOKEN", "")
+            if remote_physical_ios and (webdriver_url or axe_path or xctest_run):
+                raise ValueError(
+                    "remote-ios-host cannot be combined with webdriver-url, ios-axe-path, or ios-xctest-run."
+                )
             if axe_path and (target != "ios" or webdriver_url):
                 raise ValueError("ios-axe-path requires an iOS Simulator without Appium.")
             if (xctest_url or xctest_run) and target != "ios":
                 raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
-            native_ios = target == "ios" and bool(webdriver_url or axe_path or xctest_url or xctest_run)
+            native_ios = target == "ios" and bool(
+                remote_physical_ios or webdriver_url or axe_path or xctest_url or xctest_run
+            )
             checked_ios_device = None
             android_backend = None
+            remote_ios_driver = None
+            if remote_physical_ios:
+                from ios_physical_driver import RemotePhysicalIosDriver
+
+                bundle_env = (os.environ.get("UI_TEST_IOS_PAIRING_BUNDLE_ENV") or "UITA_IOS_PAIRING_BUNDLE").strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", bundle_env):
+                    raise ValueError(f"Invalid ios-pairing-bundle-env variable name: {bundle_env!r}")
+                pairing_bundle = (os.environ.get(bundle_env) or "").strip()
+                raw_app_ids = {
+                    item.strip() for item in (os.environ.get("UI_TEST_APP_IDS") or "").split(",") if item.strip()
+                }
+                raw_app_installs = json.loads(os.environ.get("UI_TEST_APP_INSTALLS") or "{}")
+                if not isinstance(raw_app_installs, dict):
+                    raise ValueError("app-installs must be a JSON object.")
+                remote_ios_driver = RemotePhysicalIosDriver(
+                    remote_host=remote_ios_host,
+                    pairing_bundle=pairing_bundle,
+                    backend_mode=ios_backend,
+                    expected_udid=device,
+                    target_bundle_id=(os.environ.get("UI_TEST_IOS_TARGET_APP") or "").strip(),
+                    app_ids=raw_app_ids,
+                    app_installs={str(k): str(v) for k, v in raw_app_installs.items()},
+                    runner_ipa=(os.environ.get("UI_TEST_IOS_RUNNER_IPA") or "").strip(),
+                    runner_host_ipa=(os.environ.get("UI_TEST_IOS_RUNNER_HOST_IPA") or "").strip(),
+                    remote_pairing_port=int(os.environ.get("UI_TEST_IOS_REMOTE_PAIRING_PORT") or "49152"),
+                    xctest_port=int(os.environ.get("UI_TEST_IOS_XCTEST_PORT") or "58199"),
+                    xctest_in_tunnel=(os.environ.get("UI_TEST_IOS_XCTEST_IN_TUNNEL") or "always").strip(),
+                    transport_label=(os.environ.get("UI_TEST_IOS_DEVICE_TRANSPORT") or "auto").strip(),
+                    reuse_runner=os.environ.get("UI_TEST_IOS_REUSE_RUNNER", "1") != "0",
+                    wan_tuning=os.environ.get("UI_TEST_IOS_WAN_TUNING", "1") != "0",
+                    session_duration_minutes=duration,
+                )
+                checked_ios_device = remote_ios_driver.udid
             if os.environ.get("UI_TEST_DEVICE_ISOLATION") == "1":
                 from device_isolation import DeviceLockStore, canonical_device_key
-                device_id = device or target
+                device_id = checked_ios_device or device or target
                 if target == "android" and not device:
                     from mobile import Android
                     android_backend = Android("")
                     device_id = android_backend.adb[-1]
-                if target == "ios" and not device:
+                if target == "ios" and not device and not remote_physical_ios:
                     from mobile import selected_simulator
                     device_id = selected_simulator("")
                     checked_ios_device = device_id
@@ -865,7 +913,12 @@ def main(control):
                 )
             if target != "android" and not native_ios:
                 setup_desktop(target, processes)
-            if target == "ios" and not webdriver_url and os.environ.get("UI_TEST_IOS_PHYSICAL") != "1":
+            if (
+                target == "ios"
+                and not remote_physical_ios
+                and not webdriver_url
+                and os.environ.get("UI_TEST_IOS_PHYSICAL") != "1"
+            ):
                 from mobile import open_simulator
                 checked_ios_device = open_simulator(checked_ios_device or device)
             exchange = None
@@ -884,18 +937,27 @@ def main(control):
                     diagnostics = definition
             startup_observation = launch_app(startup)
             if target == "android" or native_ios:
-                run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
-            if target == "android":
+                try:
+                    import PIL  # noqa: F401
+                except ImportError:
+                    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
+            if remote_ios_driver is not None:
+                remote_ios_driver.start()
+                driver = backend = remote_ios_driver
+            elif target == "android":
                 from mobile import Android
                 backend = android_backend or Android(device)
+                driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
             else:
                 backend = None if native_ios else Desktop(target)
-            if native_ios:
-                from mobile_driver import MobileDriver
-                driver = MobileDriver(None, target, checked_ios_device=checked_ios_device)
-            else:
-                driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
-            if webdriver_url:
+                if native_ios:
+                    from mobile_driver import MobileDriver
+                    driver = MobileDriver(None, target, checked_ios_device=checked_ios_device)
+                else:
+                    driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
+            if remote_ios_driver is not None:
+                pass
+            elif webdriver_url:
                 if target not in ("android", "ios"):
                     raise ValueError("The loopback Appium adapter requires an Android or iOS target.")
                 from webdriver_driver import WebDriverMobile
@@ -938,7 +1000,7 @@ def main(control):
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease) as session:
                 session.startup = startup_observation
-                if target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
+                if platform.system() == "Darwin" and target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
                     try:
                         from desktop_driver import dismiss_macos_host_network_prompt
                         if dismiss_macos_host_network_prompt(driver=driver):
@@ -954,7 +1016,7 @@ def main(control):
                     address = transport.start(session, cancelled)
                     if cancelled():
                         raise RuntimeError("Session startup was cancelled.")
-                    if target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
+                    if platform.system() == "Darwin" and target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
                         try:
                             from desktop_driver import dismiss_macos_host_network_prompt
                             if dismiss_macos_host_network_prompt(driver=driver, fast_check=True):
@@ -1016,7 +1078,12 @@ def main(control):
                         network.execute("network.profile.reset", {})
                     except Exception:
                         print("The isolated link controller could not confirm reset. Its profile lease will expire.", flush=True)
-                if hasattr(driver, "close"):
+                if remote_ios_driver is not None:
+                    try:
+                        remote_ios_driver.close()
+                    except Exception:
+                        print("The remote iOS driver could not complete cleanup", flush=True)
+                if hasattr(driver, "close") and driver is not remote_ios_driver:
                     try:
                         driver.close()
                     except Exception:

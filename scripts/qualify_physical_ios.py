@@ -381,7 +381,67 @@ async def _run_native_ios27_benchmark(
                     "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
                 }
 
-        # 5. Native AccessibilityAudit focus-walk (diagnostic — explicitly non-atomic; raw captions omitted)
+        # 5. Fast Native iOS 27+ RemoteAXService bulk snapshot (cold + warm) — no XCTestRunner!
+        if native.capabilities.get("native_bulk_ax_tree_supported") and fg_pid:
+            try:
+                t_ax_cold = time.monotonic()
+                ax_cold = await native.snapshot_tree(
+                    pid=int(fg_pid),
+                    bundle_id=target_bid or None,
+                    max_depth=32,
+                    max_nodes=512,
+                    timeout_s=15.0,
+                )
+                cold_ms = _elapsed_ms(t_ax_cold)
+                t_ax_warm = time.monotonic()
+                ax_warm = await native.snapshot_tree(
+                    pid=int(fg_pid),
+                    bundle_id=target_bid or None,
+                    max_depth=32,
+                    max_nodes=512,
+                    timeout_s=15.0,
+                )
+                warm_ms = _elapsed_ms(t_ax_warm)
+                nodes_w = ax_warm.get("nodes") or []
+                with_bounds = sum(
+                    1
+                    for n in nodes_w
+                    if isinstance(n.get("bounds"), dict)
+                    and float(n["bounds"].get("width") or 0) > 0
+                    and float(n["bounds"].get("height") or 0) > 0
+                )
+                interactive_roles = {"button", "textbox", "secure_textbox", "searchbox", "switch", "slider", "link", "cell"}
+                interactive = sum(1 for n in nodes_w if n.get("role") in interactive_roles)
+                secure_redacted = sum(1 for n in nodes_w if n.get("redacted") or n.get("secure"))
+                result["checks"]["remote_ax_snapshot"] = {
+                    "ok": bool(ax_cold.get("ok") and ax_warm.get("ok") and len(nodes_w) > 0),
+                    "engine": ax_warm.get("engine"),
+                    "cold_ms": cold_ms,
+                    "warm_ms": warm_ms,
+                    "node_count": len(nodes_w),
+                    "nodes_with_bounds": with_bounds,
+                    "interactive_count": interactive,
+                    "secure_fields_redacted": secure_redacted,
+                    "cold_performance": ax_cold.get("performance"),
+                    "warm_performance": ax_warm.get("performance"),
+                }
+            except Exception as exc:
+                result["checks"]["remote_ax_snapshot"] = {
+                    "ok": False,
+                    "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
+                }
+
+        # 6. Live iPhone battery telemetry (DiagnosticsService / Lockdown com.apple.mobile.battery)
+        try:
+            batt = await native.battery_info(timeout_s=10.0)
+            result["checks"]["battery_info"] = batt
+        except Exception as exc:
+            result["checks"]["battery_info"] = {
+                "ok": False,
+                "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
+            }
+
+        # 7. Native AccessibilityAudit focus-walk (diagnostic — explicitly non-atomic; raw captions omitted)
         if ax_precheck is not None:
             result["checks"]["accessibility_audit_focus_walk"] = ax_precheck
         elif native.capabilities.get("ax_audit"):
@@ -390,6 +450,8 @@ async def _run_native_ios27_benchmark(
             )
             result["checks"]["accessibility_audit_focus_walk"] = ax_res
     finally:
+        with suppress(Exception):
+            await native.close()
         if fg_pid:
             with suppress(Exception):
                 async with dvt_provider.DvtProvider(rsd) as dvt_end:
@@ -1957,6 +2019,55 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                         for n in nodes_a
                     ]
                     after_ok = any("AFTER" in t and "physical-ios-v5" in t for t in texts_a)
+
+                    # 7b. Side-by-side Native RemoteAXService vs XCTestRunner parity on the EXACT same screen!
+                    if probe_rsd_capabilities(rsd).get("native_bulk_ax_tree_supported") and stage_c_app_pid:
+                        parity_native = NativeIos27Session(rsd)
+                        try:
+                            t_rc = time.monotonic()
+                            rax_cold = await parity_native.snapshot_tree(
+                                pid=int(stage_c_app_pid), bundle_id=target_bid, timeout_s=15.0
+                            )
+                            perf["remote_ax_cold_ms"] = _elapsed_ms(t_rc)
+                            t_rw = time.monotonic()
+                            rax_warm = await parity_native.snapshot_tree(
+                                pid=int(stage_c_app_pid), bundle_id=target_bid, timeout_s=15.0
+                            )
+                            perf["remote_ax_warm_ms"] = _elapsed_ms(t_rw)
+                            rax_nodes = rax_warm.get("nodes") or []
+                            rax_texts = [
+                                str(n.get("name") or n.get("label") or n.get("value") or "")
+                                for n in rax_nodes
+                            ]
+                            rax_after_ok = any("AFTER" in t and "physical-ios-v5" in t for t in rax_texts)
+                            rax_bounds_n = sum(
+                                1
+                                for n in rax_nodes
+                                if isinstance(n.get("bounds"), dict)
+                                and float(n["bounds"].get("width") or 0) > 0
+                                and float(n["bounds"].get("height") or 0) > 0
+                            )
+                            report["stage_c"]["checks"]["remote_ax_vs_xctest_parity"] = {
+                                "ok": bool(rax_warm.get("ok") and rax_after_ok and rax_bounds_n > 0),
+                                "xctest_snapshot_ms": perf["snapshot_after_ms"],
+                                "remote_ax_cold_ms": perf["remote_ax_cold_ms"],
+                                "remote_ax_warm_ms": perf["remote_ax_warm_ms"],
+                                "xctest_node_count": len(nodes_a),
+                                "remote_ax_node_count": len(rax_nodes),
+                                "remote_ax_nodes_with_bounds": rax_bounds_n,
+                                "remote_ax_after_label_verified": rax_after_ok,
+                                "remote_ax_secure_fields_redacted": sum(
+                                    1 for n in rax_nodes if n.get("redacted") or n.get("secure")
+                                ),
+                            }
+                        except Exception as rax_exc:
+                            report["stage_c"]["checks"]["remote_ax_vs_xctest_parity"] = {
+                                "ok": False,
+                                "error": redact_remote_secrets(f"{type(rax_exc).__name__}: {rax_exc}"),
+                            }
+                        finally:
+                            with suppress(Exception):
+                                await parity_native.close()
                     row1_after = next(
                         (n for n in nodes_a if "swipe row 1" == str(n.get("name") or n.get("label") or "").strip().lower()),
                         None,

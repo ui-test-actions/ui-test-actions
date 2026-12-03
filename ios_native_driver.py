@@ -41,6 +41,8 @@ RSD_SVC_DEVICE_INFO = "com.apple.coredevice.deviceinfo"
 RSD_SVC_DEVICE_CONTROL = "com.apple.coredevice.devicecontrol"
 RSD_SVC_DVT = "com.apple.instruments.dtservicehub"
 RSD_SVC_AX_AUDIT = "com.apple.accessibility.axAuditDaemon.remoteserver.shim.remote"
+RSD_SVC_REMOTE_AX = "com.apple.accessibility.axAuditDaemon.remoteAXService"
+RSD_SVC_DIAGNOSTICS = "com.apple.mobile.diagnostics_relay.shim.remote"
 RSD_SVC_STREAMING_ZIP = "com.apple.streaming_zip_conduit.shim.remote"
 RSD_SVC_TESTMANAGERD = "com.apple.dt.testmanagerd.remote"
 
@@ -95,7 +97,9 @@ def probe_rsd_capabilities(rsd: Any) -> dict[str, Any]:
     has_device_info = RSD_SVC_DEVICE_INFO in services
     has_device_control = RSD_SVC_DEVICE_CONTROL in services
     has_dvt = RSD_SVC_DVT in services or any("instruments" in s.lower() for s in services)
-    has_ax_audit = RSD_SVC_AX_AUDIT in services or any("axauditdaemon" in s.lower() for s in services)
+    has_ax_audit = RSD_SVC_AX_AUDIT in services or any("axauditdaemon.remoteserver" in s.lower() for s in services)
+    has_remote_ax = RSD_SVC_REMOTE_AX in services
+    has_diagnostics = RSD_SVC_DIAGNOSTICS in services or any("diagnostics_relay" in s.lower() for s in services)
     has_streaming_zip = RSD_SVC_STREAMING_ZIP in services
     has_testmanagerd = RSD_SVC_TESTMANAGERD in services or any("testmanagerd" in s.lower() for s in services)
 
@@ -112,11 +116,14 @@ def probe_rsd_capabilities(rsd: Any) -> dict[str, Any]:
         "coredevice_orientation": has_device_control,
         "dvt_instruments": has_dvt,
         "ax_audit": has_ax_audit,
+        "remote_ax_service": has_remote_ax,
+        "diagnostics_relay": has_diagnostics,
         "streaming_zip_conduit": has_streaming_zip,
         "testmanagerd": has_testmanagerd,
         "native_runner_free_touch_supported": bool(has_display and has_universal_hid),
         "native_runner_free_screenshot_supported": bool(has_screen_capture or has_dvt),
-        "atomic_semantic_tree_supported": False,
+        "native_bulk_ax_tree_supported": bool(has_remote_ax),
+        "atomic_semantic_tree_supported": bool(has_remote_ax),
         "xctest_hybrid_supported": bool(has_testmanagerd),
     }
 
@@ -385,6 +392,117 @@ class NativeIos27Session:
     def __init__(self, rsd: Any):
         self.rsd = rsd
         self.capabilities = probe_rsd_capabilities(rsd)
+        self._remote_ax: Any = None
+
+    async def close(self) -> None:
+        """Close any warm persistent native service handles (such as `RemoteAXServiceClient`)."""
+        ax, self._remote_ax = self._remote_ax, None
+        if ax is not None:
+            with suppress(Exception):
+                await ax.close()
+
+    async def snapshot_tree(
+        self,
+        *,
+        pid: int | None = None,
+        hit_test_point: tuple[float, float] | None = None,
+        bundle_id: str | None = None,
+        max_depth: int = 32,
+        max_nodes: int = 512,
+        timeout_s: float = 15.0,
+        keep_warm: bool = True,
+    ) -> dict[str, Any]:
+        """Extract a full, fast native iOS 27+ accessibility tree via `remoteAXService` (zero XCTest)."""
+        from ios_native_ax import RemoteAXServiceClient
+
+        if keep_warm:
+            if self._remote_ax is None:
+                self._remote_ax = RemoteAXServiceClient(
+                    self.rsd,
+                    connect_timeout_s=timeout_s,
+                    rpc_timeout_s=timeout_s,
+                )
+            try:
+                return await self._remote_ax.snapshot_app(
+                    pid=pid,
+                    hit_test_point=hit_test_point,
+                    bundle_id=bundle_id,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                    timeout_s=timeout_s,
+                )
+            except Exception:
+                await self.close()
+                raise
+        async with RemoteAXServiceClient(self.rsd, connect_timeout_s=timeout_s, rpc_timeout_s=timeout_s) as client:
+            return await client.snapshot_app(
+                pid=pid,
+                hit_test_point=hit_test_point,
+                bundle_id=bundle_id,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+                timeout_s=timeout_s,
+            )
+
+    async def battery_info(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        """Query physical iPhone battery level, charging state, temperature, voltage, and cycle count."""
+        t0 = time.monotonic()
+        errors: list[str] = []
+        # 1. Preferred: DiagnosticsService over RSD (`com.apple.mobile.diagnostics_relay.shim.remote`)
+        try:
+            from pymobiledevice3.services.diagnostics import DiagnosticsService
+
+            async with asyncio.timeout(timeout_s):
+                async with DiagnosticsService(self.rsd) as diag:
+                    info = await diag.get_battery_info()
+            if info is not None:
+                level = getattr(info, "level", None)
+                if level is None and isinstance(info, dict):
+                    level = info.get("level") or info.get("CurrentCapacity")
+                return {
+                    "ok": True,
+                    "source": "diagnostics_relay",
+                    "level": level,
+                    "level_pct": level,
+                    "is_charging": getattr(info, "is_charging", None) if not isinstance(info, dict) else info.get("is_charging"),
+                    "external_connected": getattr(info, "external_connected", None) if not isinstance(info, dict) else info.get("external_connected"),
+                    "temperature_c": getattr(info, "temperature", None) if not isinstance(info, dict) else info.get("temperature"),
+                    "voltage_mv": getattr(info, "voltage", None) if not isinstance(info, dict) else info.get("voltage"),
+                    "cycle_count": getattr(info, "cycle_count", None) if not isinstance(info, dict) else info.get("cycle_count"),
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                }
+        except Exception as exc:
+            errors.append(f"diagnostics_relay: {redact_remote_secrets(f'{type(exc).__name__}: {exc}')}")
+
+        # 2. Fallback: Remote Lockdown `com.apple.mobile.battery` domain
+        try:
+            get_value = getattr(self.rsd, "get_value", None)
+            if callable(get_value):
+                raw = await asyncio.wait_for(get_value(domain="com.apple.mobile.battery"), timeout=timeout_s)
+                if isinstance(raw, dict):
+                    cap = raw.get("BatteryCurrentCapacity")
+                    return {
+                        "ok": cap is not None,
+                        "source": "lockdown_battery_domain",
+                        "level": cap,
+                        "level_pct": cap,
+                        "is_charging": raw.get("BatteryIsCharging"),
+                        "external_connected": raw.get("ExternalConnected"),
+                        "fully_charged": raw.get("FullyCharged"),
+                        "temperature_c": None,
+                        "voltage_mv": None,
+                        "cycle_count": None,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+        except Exception as exc:
+            errors.append(f"lockdown_battery: {redact_remote_secrets(f'{type(exc).__name__}: {exc}')}")
+
+        return {
+            "ok": False,
+            "source": None,
+            "errors": errors,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
 
     async def display_info(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
         """Query native display dimensions and lock state via CoreDevice DeviceInfoService."""
@@ -569,6 +687,15 @@ class NativeIos27Session:
 
 class NativeHidController:
     """High-level touch, swipe, button, and virtual-keyboard controller over UniversalHID."""
+
+    _SUPPORTED_ASCII_CHARS = frozenset(
+        [chr(c) for c in range(0x20, 0x7F)] + ["\n", "\r", "\t", "\b"]
+    )
+
+    @classmethod
+    def is_supported_ascii(cls, text: str) -> bool:
+        """Return True iff every character in `text` can be dispatched by UniversalHID keyboard."""
+        return all(ch in cls._SUPPORTED_ASCII_CHARS for ch in text)
 
     def __init__(self, rsd: Any, uhid: Any, *, touch_service_id: int = 257):
         self.rsd = rsd

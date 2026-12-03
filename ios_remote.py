@@ -777,6 +777,14 @@ def generate_ios_ikev2_mobileconfig(
         if eap_password and embed_password:
             ikev2_cfg["AuthPassword"] = eap_password
 
+    if enable_on_demand:
+        ikev2_cfg["OnDemandEnabled"] = 1
+        ikev2_cfg["OnDemandRules"] = [
+            {"InterfaceTypeMatch": "WiFi", "Action": "Connect"},
+            {"InterfaceTypeMatch": "Cellular", "Action": "Connect"},
+            {"Action": "Connect"},
+        ]
+
     vpn_payload: dict[str, Any] = {
         "PayloadType": "com.apple.vpn.managed",
         "PayloadVersion": 1,
@@ -787,13 +795,6 @@ def generate_ios_ikev2_mobileconfig(
         "VPNType": "IKEv2",
         "IKEv2": ikev2_cfg,
     }
-    if enable_on_demand:
-        vpn_payload["OnDemandEnabled"] = 1
-        vpn_payload["OnDemandRules"] = [
-            {"InterfaceTypeMatch": "WiFi", "Action": "Connect"},
-            {"InterfaceTypeMatch": "Cellular", "Action": "Connect"},
-            {"Action": "Connect"},
-        ]
     payloads.append(vpn_payload)
 
     profile = {
@@ -1009,12 +1010,47 @@ class IosRemoteClient:
             "has_remote_pairing_record": bool(self.pairing_store and self.pairing_store.remote_pairing_plist_path),
         }
 
+    def _build_subprocess_env(self) -> dict[str, str] | None:
+        """Provide an isolated HOME/XDG_DATA_HOME/USERPROFILE with staged pairing plist for child CLIs."""
+        if not self.pairing_store or not self.pairing_store.remote_pairing_plist_path:
+            return None
+        staged = self.stage_remote_pairing_for_pmd3()
+        if staged is None or self._owned_pmd3_home_dir is None:
+            return None
+        fake_home = self._owned_pmd3_home_dir / "_subproc_home"
+        for rel in (
+            Path(".pymobiledevice3"),
+            Path(".local") / "share" / "pymobiledevice3",
+            Path("Library") / "Application Support" / "pymobiledevice3",
+        ):
+            sub_dir = fake_home / rel
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            with suppress(OSError):
+                os.chmod(sub_dir, 0o700)
+            dest = sub_dir / staged.name
+            if not dest.exists():
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(str(dest), flags, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(staged.read_bytes())
+                with suppress(OSError):
+                    os.chmod(dest, 0o600)
+        env = os.environ.copy()
+        env["HOME"] = str(fake_home)
+        env["USERPROFILE"] = str(fake_home)
+        env["XDG_DATA_HOME"] = str(fake_home / ".local" / "share")
+        env["LOCALAPPDATA"] = str(fake_home)
+        return env
+
     def _run_cli(self, argv: list[str], *, timeout_s: float | None = None) -> tuple[int, str, str]:
         proc = subprocess.run(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=timeout_s or self.command_timeout_s,
+            env=self._build_subprocess_env(),
             check=False,
         )
         return (
@@ -1053,7 +1089,8 @@ class IosRemoteClient:
                 self.tunnel_info = info
                 return info
 
-        if probe["lockdown_reachable"]:
+        has_lockdown_record = bool(self.pairing_store and self.pairing_store.lockdown_plist_path)
+        if probe["lockdown_reachable"] and has_lockdown_record:
             self.tunnel_info = IosTunnelInfo(
                 mode="lockdown_tcp",
                 host=self.vpn_host,
