@@ -508,6 +508,72 @@ class TestIosRemoteDirectPairing(unittest.TestCase):
             rc = signing.main(["--upload", "--udid", udid, "--repo", "org/pub", "--env", "physical-devices"])
             self.assertEqual(rc, 1)
 
+        # 5. True X.509 Subject OU Team ID extraction (never uses CN parenthesized member ID)
+        import shutil
+        import subprocess
+        if shutil.which("openssl"):
+            with tempfile.TemporaryDirectory() as td:
+                crt_path = Path(td) / "dev.crt"
+                key_path = Path(td) / "dev.key"
+                subprocess.run(
+                    [
+                        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(key_path), "-out", str(crt_path), "-days", "1",
+                        "-subj", "/CN=Apple Development: Dev User (FAKECN9999)/OU=7CGZ2343AA/O=Paid Dev Org/C=US",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                extracted_ou = signing._extract_cert_ou_from_pem(crt_path.read_bytes())
+                self.assertEqual(extracted_ou, "7CGZ2343AA")
+
+        # 6. Prefix SHA-1 + OU Team ID resolution (e.g. BA9492A0 + 7CGZ2343AA)
+        ids = [
+            {"sha1": "BA9492A0" + "1" * 32, "name": "Apple Development: Dev (MEMBER1234)", "team_id": "7CGZ2343AA"},
+            {"sha1": "DEADBEEF" + "2" * 32, "name": "Apple Development: Other (OTHER12345)", "team_id": "OTHERTEAM1"},
+        ]
+        resolved = signing.resolve_signing_identity(ids, cert_sha1="ba9492a0", team_id="7CGZ2343AA")
+        self.assertEqual(resolved["sha1"], "BA9492A0" + "1" * 32)
+        with self.assertRaisesRegex(RuntimeError, "does not match requested --team-id"):
+            signing.resolve_signing_identity(ids, cert_sha1="BA9492A0", team_id="OTHERTEAM1")
+
+        # 7. Wildcard profile materializes concrete application-identifier & keychain-access-groups
+        #    for BOTH LiveUIFixture and UitaRunnerUITests-Runner (never leaving literal '*').
+        wild_plist = plistlib.dumps(
+            {
+                "TeamIdentifier": ["7CGZ2343AA"],
+                "Entitlements": {
+                    "application-identifier": "7CGZ2343AA.*",
+                    "com.apple.developer.team-identifier": "7CGZ2343AA",
+                    "get-task-allow": True,
+                    "keychain-access-groups": ["7CGZ2343AA.*"],
+                },
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        fix_ent = plistlib.loads(signing.materialize_entitlements_for_bundle(wild_plist, "dev.uitest.fixture"))
+        self.assertEqual(fix_ent["application-identifier"], "7CGZ2343AA.dev.uitest.fixture")
+        self.assertEqual(fix_ent["keychain-access-groups"], ["7CGZ2343AA.dev.uitest.fixture"])
+        self.assertTrue(fix_ent["get-task-allow"])
+
+        run_ent = plistlib.loads(
+            signing.materialize_entitlements_for_bundle(wild_plist, "dev.uitest.UitaRunnerUITests.xctrunner")
+        )
+        self.assertEqual(run_ent["application-identifier"], "7CGZ2343AA.dev.uitest.UitaRunnerUITests.xctrunner")
+        self.assertEqual(run_ent["keychain-access-groups"], ["7CGZ2343AA.dev.uitest.UitaRunnerUITests.xctrunner"])
+        self.assertTrue(run_ent["get-task-allow"])
+
+        # Scoped wildcard mismatch is rejected
+        scoped_plist = plistlib.dumps(
+            {
+                "TeamIdentifier": ["7CGZ2343AA"],
+                "Entitlements": {"application-identifier": "7CGZ2343AA.com.acme.*"},
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        with self.assertRaisesRegex(ValueError, "does not match provisioning profile pattern"):
+            signing.materialize_entitlements_for_bundle(scoped_plist, "dev.uitest.fixture")
+
 
 class TestArchitectureELocalConnector(unittest.TestCase):
     def test_local_connector_rpc_artifact_stream_takeover_and_revoke(self):

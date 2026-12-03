@@ -115,7 +115,15 @@ package_ipa() {
   local p_plist="$stage/prof.plist"
   local ent="$stage/ent.plist"
   security cms -D -i "$profile_path" > "$p_plist"
-  /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$p_plist" > "$ent"
+  # Materialize concrete entitlements (expands wildcard `<TeamID>.*` application-identifier -> `<TeamID>.<outer_bid>`)
+  python3 - "$root_dir" "$p_plist" "$outer_bid" "$ent" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+from scripts.setup_ios_signing_creds import materialize_entitlements_for_bundle
+out_bytes = materialize_entitlements_for_bundle(Path(sys.argv[2]).read_bytes(), sys.argv[3])
+Path(sys.argv[4]).write_bytes(out_bytes)
+PY
 
   # Re-sign inside-out: dylibs -> frameworks -> xctest plugin -> outer runner .app
   find "$staged_app" -name '*.dylib' -type f -print0 | while IFS= read -r -d '' dylib; do
