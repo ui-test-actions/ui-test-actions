@@ -151,11 +151,46 @@ def compile_workflow(workflow, inputs, capabilities):
     return steps
 
 
+AMBIGUOUS_ACTION_ERRORS = frozenset({"driver_timeout", "action_outcome_unknown"})
+POSTCONDITION_OBSERVE_TIMEOUT_MS = 2500
+
+
+def _observe_postcondition(ui, expect):
+    """Bounded read-only check of a step's declared postcondition after an ambiguous action timeout (#70).
+
+    Never retries or re-dispatches any mutation; returns a structured status so consumers can distinguish
+    an applied action whose response timed out from an unapplied action or an unreadable UI.
+    """
+    started = time.monotonic()
+    bounded = {**expect, "timeout_ms": min(int(expect.get("timeout_ms", POSTCONDITION_OBSERVE_TIMEOUT_MS)), POSTCONDITION_OBSERVE_TIMEOUT_MS)}
+    try:
+        satisfied = bool(ui.check(bounded, wait=True))
+        return {
+            "status": "observed" if satisfied else "absent",
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
+    except ClientError as exc:
+        code = public_error_code(exc.code)
+        elapsed = round((time.monotonic() - started) * 1000, 3)
+        if exc.status in (404, 408) or code in ("timeout", "wait_timeout", "element_not_found"):
+            return {"status": "absent", "driver_error": code, "elapsed_ms": elapsed}
+        if exc.status == 504 or code in AMBIGUOUS_ACTION_ERRORS:
+            return {"status": "read_timeout", "driver_error": code, "elapsed_ms": elapsed}
+        return {"status": "read_error", "driver_error": code, "elapsed_ms": elapsed}
+    except (OSError, ValueError, KeyError):
+        return {
+            "status": "read_error",
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+        }
+
+
 def replay(client, workflow, inputs, output, screenshots=False):
     output.mkdir(mode=0o700)
     ui = UI(client)
     report = {"version": 1, "status": "running", "steps": []}
     baselines = {}
+    active_step = None
+    active_result = None
     try:
         report["target"] = client.identify()["target"]
         capabilities = json.loads(client.fetch("/v2/capabilities"))
@@ -163,6 +198,8 @@ def replay(client, workflow, inputs, output, screenshots=False):
         (output / "before.png").write_bytes(ui.screenshot())
         for number, step in enumerate(steps, start=1):
             result = {"step": number, "stage": "precondition"}
+            active_step = step
+            active_result = result
             action = step.get("action")
             if action:
                 legacy = action.get("legacy")
@@ -202,12 +239,24 @@ def replay(client, workflow, inputs, output, screenshots=False):
         report["status"] = "passed"
     except (ClientError, ValueError, OSError, KeyError) as error:
         report.update(status="diverged", error="Replay failed during the recorded step or setup.")
-        if isinstance(error, ClientError) and isinstance(error.payload, dict):
-            report["driver_error"] = public_error_code(error.code)
-            if report["driver_error"] == "action_outcome_unknown" and isinstance(error.payload.get("request_id"), str):
-                ledger = settled_ledger(client, error.payload["request_id"])
-                if ledger is not None:
-                    report["ledger"] = ledger
+        if isinstance(error, ClientError):
+            if isinstance(error.payload, dict):
+                report["driver_error"] = public_error_code(error.code)
+                if report["driver_error"] == "action_outcome_unknown" and isinstance(error.payload.get("request_id"), str):
+                    ledger = settled_ledger(client, error.payload["request_id"])
+                    if ledger is not None:
+                        report["ledger"] = ledger
+            if (
+                active_step is not None
+                and active_result is not None
+                and active_result.get("stage") == "action"
+                and active_step.get("action")
+                and "expect" in active_step
+                and (report.get("driver_error") in AMBIGUOUS_ACTION_ERRORS or error.status == 504)
+            ):
+                postcondition = _observe_postcondition(ui, active_step["expect"])
+                active_result["postcondition"] = postcondition
+                report["postcondition"] = postcondition
         try:
             (output / "failure.png").write_bytes(ui.screenshot())
         except (ClientError, ValueError, OSError):

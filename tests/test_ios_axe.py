@@ -46,3 +46,41 @@ class IosAxeTests(unittest.TestCase):
         driver.axe = Mock()
         driver.execute("pointer.scroll", {"x": 300, "y": 600, "dx": 1, "dy": 12})
         driver.axe.assert_called_once_with("draw", "300,600", "236,0", "--duration", "0.4")
+
+    def test_double_tap_exposes_sanitized_xctest_fallback_and_honest_batch_timing_issue_77(self):
+        # Force XCTest failure (with sensitive token text) and disable AXe serve -> falls back to axe_batch.
+        driver = object.__new__(AxeSimulator)
+        driver.viewport = (402, 874)
+        driver._use_serve = False
+        driver.xctest = Mock()
+        driver.xctest.tap.side_effect = RuntimeError("XCTest HTTP 500 token=supersecret123\nfailed")
+        driver._axe_oneshot = Mock(return_value=b"{}")
+
+        res = driver._double_tap(201, 226, interval_ms=80)
+        self.assertEqual(res["method"], "axe_batch_double_tap")
+        self.assertIsNone(res["interval_ms"])
+        self.assertEqual(res["requested_interval_ms"], 80)
+        self.assertFalse(res["interval_applied"])
+        self.assertFalse(res["timing_controlled"])
+        self.assertIn("xctest_failed:RuntimeError:", res["fallback_reason"])
+        self.assertNotIn("supersecret123", res["fallback_reason"])
+        self.assertNotIn("\n", res["fallback_reason"])
+        self.assertEqual(len(res["attempts"]), 2)
+        self.assertEqual(res["attempts"][0]["backend"], "xctest")
+        self.assertFalse(res["attempts"][0]["accepted"])
+        self.assertEqual(res["attempts"][1], {"backend": "axe_batch", "accepted": True})
+
+        # When AXe serve is available after XCTest failure, interval_ms IS applied and fallback_reason is preserved.
+        driver2 = object.__new__(AxeSimulator)
+        driver2.viewport = (402, 874)
+        driver2._use_serve = True
+        driver2.xctest = Mock()
+        driver2.xctest.tap.side_effect = OSError("connection refused")
+        driver2._axe_serve = Mock(return_value=b"{}")
+        res2 = driver2._double_tap(201, 226, interval_ms=95)
+        self.assertEqual(res2["method"], "axe_serve_double_tap")
+        self.assertEqual(res2["interval_ms"], 95)
+        self.assertTrue(res2["interval_applied"])
+        self.assertIn("xctest_failed:OSError:", res2["fallback_reason"])
+        self.assertEqual(res2["attempts"][0]["accepted"], False)
+        self.assertEqual(res2["attempts"][1], {"backend": "axe_serve", "accepted": True})
