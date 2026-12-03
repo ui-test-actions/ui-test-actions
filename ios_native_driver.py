@@ -138,6 +138,7 @@ def apply_wan_pytcp_tuning(
     base_mss_seed: int = 1200,
     mtu_probing: int = 0,
     remotexpc_handshake_timeout_s: float = 15.0,
+    remotepairing_connect_timeout_s: float = 20.0,
 ):
     """Reference-counted, thread-safe WAN/DERP sysctl & RemoteXPC tuning for `UserspaceRsdTunnel`.
 
@@ -166,6 +167,7 @@ def apply_wan_pytcp_tuning(
         "base_mss_seed": max(1100, min(1400, int(base_mss_seed))),
         "mtu_probing": 0 if int(mtu_probing) <= 0 else min(2, int(mtu_probing)),
         "remotexpc_handshake_timeout_s": max(3.0, min(60.0, float(remotexpc_handshake_timeout_s))),
+        "remotepairing_connect_timeout_s": max(5.0, min(60.0, float(remotepairing_connect_timeout_s))),
     }
 
     with _WAN_TUNING_LOCK:
@@ -183,6 +185,7 @@ def apply_wan_pytcp_tuning(
                 "NUDGE_DELAY": getattr(ut, "NUDGE_DELAY", 0.02),
                 "PROBE_TIMER_MS": getattr(ut, "PROBE_TIMER_MS", 1500),
                 "BASE_MSS_SEED": getattr(ut, "BASE_MSS_SEED", 1400),
+                "REMOTEPAIRING_CONNECT_TIMEOUT": getattr(ut, "REMOTEPAIRING_CONNECT_TIMEOUT", 5.0),
                 "throughput_sysctls": orig_sysctls_fn,
                 "rxpc_mod": rxpc,
                 "FIRST_REPLY_TIMEOUT": getattr(rxpc, "FIRST_REPLY_TIMEOUT", 3) if rxpc is not None else None,
@@ -191,6 +194,8 @@ def apply_wan_pytcp_tuning(
             ut.NUDGE_DELAY = cfg["nudge_delay_s"]
             ut.PROBE_TIMER_MS = cfg["probe_timer_ms"]
             ut.BASE_MSS_SEED = cfg["base_mss_seed"]
+            if hasattr(ut, "REMOTEPAIRING_CONNECT_TIMEOUT"):
+                ut.REMOTEPAIRING_CONNECT_TIMEOUT = cfg["remotepairing_connect_timeout_s"]
             if rxpc is not None and hasattr(rxpc, "FIRST_REPLY_TIMEOUT"):
                 rxpc.FIRST_REPLY_TIMEOUT = cfg["remotexpc_handshake_timeout_s"]
 
@@ -218,6 +223,8 @@ def apply_wan_pytcp_tuning(
                 ut.NUDGE_DELAY = orig["NUDGE_DELAY"]
                 ut.PROBE_TIMER_MS = orig["PROBE_TIMER_MS"]
                 ut.BASE_MSS_SEED = orig["BASE_MSS_SEED"]
+                if hasattr(ut, "REMOTEPAIRING_CONNECT_TIMEOUT"):
+                    ut.REMOTEPAIRING_CONNECT_TIMEOUT = orig["REMOTEPAIRING_CONNECT_TIMEOUT"]
                 if callable(orig["throughput_sysctls"]):
                     ut.throughput_sysctls = orig["throughput_sysctls"]
                 if orig["rxpc_mod"] is not None and orig["FIRST_REPLY_TIMEOUT"] is not None:

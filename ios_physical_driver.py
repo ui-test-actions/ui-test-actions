@@ -246,7 +246,7 @@ class RemotePhysicalIosDriver:
             self._loop_thread = _AsyncLoopThread()
 
             try:
-                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=60.0)
+                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
                 if self.active_bundle_id:
                     with suppress(Exception):
                         self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
@@ -275,13 +275,28 @@ class RemotePhysicalIosDriver:
     async def _async_open_tunnel_and_probe(self) -> None:
         from pymobiledevice3.remote import userspace_tunnel
 
-        tunnel = userspace_tunnel.UserspaceRsdTunnel(
-            serial=self.udid,
-            autopair=False,
-            remotepairing=True,
-            remotepairing_address=(self.remote_host, self.remote_pairing_port),
-        )
-        rsd = await asyncio.wait_for(tunnel.aopen(), timeout=35.0)
+        last_exc: Exception | None = None
+        tunnel: Any = None
+        rsd: Any = None
+        for attempt in range(3):
+            candidate = userspace_tunnel.UserspaceRsdTunnel(
+                serial=self.udid,
+                autopair=False,
+                remotepairing=True,
+                remotepairing_address=(self.remote_host, self.remote_pairing_port),
+            )
+            try:
+                rsd = await asyncio.wait_for(candidate.aopen(), timeout=35.0)
+                tunnel = candidate
+                break
+            except Exception as exc:
+                last_exc = exc
+                with suppress(Exception):
+                    await candidate.aclose()
+                if attempt < 2:
+                    await asyncio.sleep(2.0 * (attempt + 1))
+        if rsd is None or tunnel is None:
+            raise last_exc or RuntimeError("Failed to establish RemotePairing RSD tunnel.")
         connected_udid = str(getattr(rsd, "udid", "") or "")
         if connected_udid and connected_udid != self.udid:
             with suppress(Exception):
