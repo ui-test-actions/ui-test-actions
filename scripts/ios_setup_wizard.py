@@ -508,7 +508,8 @@ def main(argv: list[str] | None = None) -> int:
                 "  1. Ensure the iPhone and this computer are on the same non-isolated Wi-Fi LAN.\n"
                 "  2. On iPhone: Settings -> Developer -> Paired Macs -> Other Devices -> tap this host.\n"
                 "  3. If Docker/VPN/Hyper-V adapters are active, re-run with --bind-ip <your-wifi-lan-ipv4>.\n"
-                "  4. Verify UDP 5353 (mDNS) and inbound Python TCP are allowed by your host firewall.",
+                "  4. Verify UDP 5353 (mDNS) and inbound Python TCP are allowed by your host firewall.\n"
+                "  5. On macOS 15+, grant Terminal/Python Local Network access under System Settings -> Privacy & Security -> Local Network.",
                 file=sys.stderr,
             )
             return 3
