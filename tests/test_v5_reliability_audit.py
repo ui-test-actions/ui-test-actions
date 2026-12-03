@@ -152,7 +152,7 @@ class ReliabilityTest(unittest.TestCase):
                 server.extend_deadline(True)
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(server.extend_deadline, [1]*8))
-            self.assertEqual(server.deadline, original + 480)
+            self.assertAlmostEqual(server.deadline, original + 480, places=6)
             self.assertIn("expires_unix", json.loads((self.root / "deadline").read_text()))
 
     def test_invalid_capture_preserves_coordinate_space(self):

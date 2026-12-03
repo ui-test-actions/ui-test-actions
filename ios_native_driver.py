@@ -125,13 +125,14 @@ def probe_rsd_capabilities(rsd: Any) -> dict[str, Any]:
 def apply_wan_pytcp_tuning(
     *,
     enabled: bool = True,
-    min_rto_ms: int = 800,
-    nudge_delay_s: float = 0.15,
+    min_rto_ms: int = 600,
+    nudge_delay_s: float = 0.05,
     probe_timer_ms: int = 4000,
     base_mss_seed: int = 1200,
     mtu_probing: int = 0,
+    remotexpc_handshake_timeout_s: float = 15.0,
 ):
-    """Reference-counted, thread-safe WAN/DERP sysctl tuning for `UserspaceRsdTunnel`.
+    """Reference-counted, thread-safe WAN/DERP sysctl & RemoteXPC tuning for `UserspaceRsdTunnel`.
 
     Coordinated across overlapping contexts: identical active parameters share the single patched
     configuration safely, incompatible simultaneous parameters raise `RuntimeError`, and the
@@ -146,6 +147,10 @@ def apply_wan_pytcp_tuning(
     except ImportError:
         yield {"applied": False, "reason": "pymobiledevice3_not_installed"}
         return
+    try:
+        from pymobiledevice3.remote import remotexpc as rxpc
+    except ImportError:
+        rxpc = None
 
     cfg = {
         "min_rto_ms": max(200, min(5000, int(min_rto_ms))),
@@ -153,6 +158,7 @@ def apply_wan_pytcp_tuning(
         "probe_timer_ms": max(1500, min(30000, int(probe_timer_ms))),
         "base_mss_seed": max(1100, min(1400, int(base_mss_seed))),
         "mtu_probing": 0 if int(mtu_probing) <= 0 else min(2, int(mtu_probing)),
+        "remotexpc_handshake_timeout_s": max(3.0, min(60.0, float(remotexpc_handshake_timeout_s))),
     }
 
     with _WAN_TUNING_LOCK:
@@ -171,11 +177,15 @@ def apply_wan_pytcp_tuning(
                 "PROBE_TIMER_MS": getattr(ut, "PROBE_TIMER_MS", 1500),
                 "BASE_MSS_SEED": getattr(ut, "BASE_MSS_SEED", 1400),
                 "throughput_sysctls": orig_sysctls_fn,
+                "rxpc_mod": rxpc,
+                "FIRST_REPLY_TIMEOUT": getattr(rxpc, "FIRST_REPLY_TIMEOUT", 3) if rxpc is not None else None,
             }
             ut.MIN_RTO_MS = cfg["min_rto_ms"]
             ut.NUDGE_DELAY = cfg["nudge_delay_s"]
             ut.PROBE_TIMER_MS = cfg["probe_timer_ms"]
             ut.BASE_MSS_SEED = cfg["base_mss_seed"]
+            if rxpc is not None and hasattr(rxpc, "FIRST_REPLY_TIMEOUT"):
+                rxpc.FIRST_REPLY_TIMEOUT = cfg["remotexpc_handshake_timeout_s"]
 
             def _wan_throughput_sysctls() -> dict[str, Any]:
                 base = orig_sysctls_fn() if callable(orig_sysctls_fn) else {}
@@ -203,6 +213,8 @@ def apply_wan_pytcp_tuning(
                 ut.BASE_MSS_SEED = orig["BASE_MSS_SEED"]
                 if callable(orig["throughput_sysctls"]):
                     ut.throughput_sysctls = orig["throughput_sysctls"]
+                if orig["rxpc_mod"] is not None and orig["FIRST_REPLY_TIMEOUT"] is not None:
+                    orig["rxpc_mod"].FIRST_REPLY_TIMEOUT = orig["FIRST_REPLY_TIMEOUT"]
                 _WAN_TUNING_ORIGINALS = None
                 _WAN_TUNING_ACTIVE_CFG = None
 

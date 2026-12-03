@@ -133,6 +133,7 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           audience: ${{ vars.TS_OIDC_AUDIENCE }}
           tags: tag:uita-ci
+          args: --accept-dns=false
 
       - name: Resolve iPhone endpoint & capture connectivity diagnostics (strictly validated)
         env:

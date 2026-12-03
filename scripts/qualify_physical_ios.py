@@ -164,8 +164,12 @@ async def _install_ipa_profiled(
             finally:
                 t_clean = time.monotonic()
                 try:
-                    rm_res = await afc.rm_single(remote_path, force=True)
-                    afc_cleanup_ok = bool(rm_res is not False)
+                    if await afc.exists(remote_path):
+                        rm_res = await afc.rm_single(remote_path, force=True)
+                        afc_cleanup_ok = bool(rm_res is not False)
+                    else:
+                        # installd already consumed/removed the staged IPA file cleanly
+                        afc_cleanup_ok = True
                 except Exception:
                     afc_cleanup_ok = False
                 afc_cleanup_ms = _elapsed_ms(t_clean)
@@ -1502,7 +1506,18 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 installed_runner_info: dict[str, Any] | None = None
                 try:
                     async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
-                        looked = await installer.get_apps(bundle_identifiers=[runner_bid])
+                        looked = await installer.lookup(
+                            {
+                                "BundleIDs": [runner_bid],
+                                "ApplicationType": "User",
+                                "ReturnAttributes": [
+                                    "CFBundleIdentifier",
+                                    "CFBundleVersion",
+                                    "CFBundleShortVersionString",
+                                    "UitaRunnerHash",
+                                ],
+                            }
+                        )
                         if isinstance(looked, dict) and runner_bid in looked:
                             installed_runner_info = looked[runner_bid]
                 except Exception:
