@@ -943,7 +943,17 @@ class AxeSimulator:
             value, prior = fresh[target], (before or {}).get(target)
             if text in value and value != prior:
                 return "verified"
-        if target_seen and after is not None and target in after:
+        if fresh is not None and target in fresh and _masked(fresh[target]) and not _masked(text):
+            # A secure field Compose does not mark as one shows bullets, which cannot show the text (#61). The fresh
+            # read must apply the same rule as the reads above (v4.5.5 reported a correctly typed passphrase as a
+            # mismatch when only the fresh read could see the field).
+            return "unverified"
+        if fresh is not None and target in fresh:
+            # The fresh read found the field without the text. It decides even when every earlier read failed:
+            # those failures used to fall through to "unverified" (#75: an unfocused tap left the placeholder).
+            value, prior = fresh[target], (before or {}).get(target)
+            field, reason = target, "unchanged" if prior is not None and value == prior else "different"
+        elif target_seen and after is not None and target in after:
             value, prior = after[target], (before or {}).get(target)
             field, reason = target, "unchanged" if prior is not None and value == prior else "different"
         elif changed and not target_seen:
@@ -966,10 +976,12 @@ class AxeSimulator:
             retryable=False,
         )
 
-    def _field_state(self, target):
-        """(value, placeholder) of the editable, unmasked field tagged [target], or None when it cannot be read."""
+    def _field_state(self, target, *, fresh=False):
+        """(value, placeholder) of the editable, unmasked field tagged [target], or None when it cannot be read.
+        [fresh] reads with a one-shot `axe describe-ui` instead of the long-lived `axe serve` session."""
         try:
-            tree = source_tree(self.observe(timeout=5.0), self.viewport, pid_map=self._pid_map())
+            tree = source_tree(self.observe(timeout=10.0 if fresh else 5.0, force_oneshot=fresh), self.viewport,
+                               pid_map=self._pid_map())
         except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return None
         for node in tree["nodes"]:
@@ -999,18 +1011,31 @@ class AxeSimulator:
         rounds. AXe reports an empty UITextField's placeholder as its value, so a value that deletes no longer
         change is probed: one typed character that leaves the field holding exactly that character proves the
         field was empty, and a backspace removes it again. A field that still holds text fails with
-        `409 text_mismatch`, reason `not_cleared`. A field that cannot be read stays `unverified`, as typing does.
+        `409 text_mismatch`, reason `not_cleared`.
+
+        A field that cannot be read before clearing is read once more with a one-shot read. If it still cannot be
+        read, nothing has been deleted beyond Cmd+A's single backspace, so the command fails with
+        `409 text_mismatch`, reason `unreadable`, instead of answering `cleared: true` (a downstream iOS replay: the
+        first read timed out on a loaded simulator, no deletes were sent, "Plan the organize test" became "Plan the
+        organize tes" and the next typing was appended to it). A field that cannot be read after its deletes were
+        sent is read once more the same way, and stays `unverified` only if that read fails too.
         """
-        state = self._field_state(target)
+        state = self._field_state(target) or self._field_state(target, fresh=True)
+        if state is None:
+            raise CommandError(
+                "text_mismatch",
+                "The field could not be read, so it was not cleared.",
+                409,
+                details={"requested": "", "field": str(target)[:256], "method": "native", "reason": "unreadable"},
+                retryable=False,
+            )
         for _ in range(CLEAR_ROUNDS):
-            if state is None:
-                return {"cleared": True, "text_verification": "unverified"}
             value, placeholder = state
             if value == "" or (placeholder and value == placeholder):
                 return {"cleared": True, "text_verification": "verified"}
             sent = min(len(value), CLEAR_MAX_KEYS)
             self._delete_keys(sent)
-            state = self._field_state(target)
+            state = self._field_state(target) or self._field_state(target, fresh=True)
             if state is None:
                 return {"cleared": True, "text_verification": "unverified"}
             if state[0] == "" or (state[1] and state[0] == state[1]):

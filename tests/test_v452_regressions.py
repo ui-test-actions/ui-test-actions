@@ -106,11 +106,13 @@ class VerifiedClearTests(unittest.TestCase):
         self.assertEqual(failure.exception.details["reason"], "not_cleared")
         self.assertEqual(len(self.key_sequences(driver)), ios_axe.CLEAR_ROUNDS, "bounded, never endless")
 
-    def test_an_unreadable_field_stays_unverified(self):
+    def test_an_unreadable_field_is_not_reported_cleared(self):
+        # v4.5.5 (a downstream iOS replay): an unreadable field used to answer `cleared: true` with no deletes sent.
         busy = CommandError("driver_timeout", "busy", 504)
-        driver = simulator(busy)
-        self.assertEqual(self.clear(driver, _target_resource_id="model.endpoint"),
-                         {"cleared": True, "text_verification": "unverified"})
+        driver = simulator(busy, busy)
+        with self.assertRaises(CommandError) as failure:
+            self.clear(driver, _target_resource_id="model.endpoint")
+        self.assertEqual(failure.exception.details["reason"], "unreadable")
 
     def test_without_a_target_the_old_answer_is_kept(self):
         driver = simulator()
