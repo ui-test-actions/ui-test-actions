@@ -38,9 +38,9 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install pinned pymobiledevice3 and Pillow
+      - name: Install pinned pymobiledevice3, Pillow, and zeroconf
         shell: bash
-        run: python -m pip install --no-cache-dir "pymobiledevice3==11.69.1" "Pillow==12.2.0"
+        run: python -m pip install --no-cache-dir "pymobiledevice3==11.69.1" "Pillow==12.2.0" "zeroconf>=0.132.0"
 
       - name: Verify wireless-only 6-digit pairing listener, mDNS browse, & bundle isolation
         shell: bash
