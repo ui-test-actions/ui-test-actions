@@ -133,7 +133,14 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           audience: ${{ vars.TS_OIDC_AUDIENCE }}
           tags: tag:uita-ci
-          args: --accept-dns=false
+
+      - name: Restore macOS DHCP DNS after Tailscale setup (keeps 100.x tailnet routing intact)
+        if: inputs.transport == 'tailscale' && runner.os == 'macOS'
+        run: |
+          networksetup -listallnetworkservices | tail -n +2 | grep -v '^\*' | while IFS= read -r svc; do
+            sudo networksetup -setdnsservers "$svc" Empty 2>/dev/null || true
+            sudo networksetup -setsearchdomains "$svc" Empty 2>/dev/null || true
+          done
 
       - name: Resolve iPhone endpoint & capture connectivity diagnostics (strictly validated)
         env:
