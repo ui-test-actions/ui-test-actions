@@ -210,6 +210,7 @@ class ReliabilityTest(unittest.TestCase):
         controller.path = endpoint
         endpoint.__fspath__ = Mock(return_value="/socket")
         with patch("network_control.os.getuid", return_value=123, create=True), \
+             patch("network_control.socket.AF_UNIX", 1, create=True), \
              patch("network_control.socket.socket") as factory, \
              patch("network_control.time.monotonic", side_effect=[0, 1, 2.1]):
             sock = factory.return_value.__enter__.return_value
