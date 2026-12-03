@@ -578,15 +578,24 @@ async def _probe_remotepairing_endpoint(
 
 
 def _stage_remote_pairing_for_pmd3(store: IosPairingRecordStore) -> Path | None:
-    """Copy `remote_<UDID>.plist` into `~/.pymobiledevice3/` with 0600 permissions so
-    pymobiledevice3's `UserspaceRsdTunnel(remotepairing=True)` locates it automatically."""
+    """Copy `remote_<UDID>.plist` into pymobiledevice3's actual home folder (`get_home_folder()`,
+    e.g. `~/.local/share/pymobiledevice3` on Linux) with 0600 permissions so
+    `UserspaceRsdTunnel(remotepairing=True)` locates it automatically."""
     if not store.remote_pairing_plist_path or not store.remote_pairing_plist_path.is_file():
         return None
-    pmd3_dir = Path.home() / ".pymobiledevice3"
+    try:
+        from pymobiledevice3.common import get_home_folder
+        from pymobiledevice3.pair_records import PAIRING_RECORD_EXT, get_remote_pairing_record_filename
+
+        pmd3_dir = Path(get_home_folder())
+        filename = f"{get_remote_pairing_record_filename(store.udid)}.{PAIRING_RECORD_EXT}"
+    except Exception:
+        pmd3_dir = Path.home() / ".pymobiledevice3"
+        filename = f"remote_{store.udid}.plist"
     pmd3_dir.mkdir(parents=True, exist_ok=True)
     with suppress(OSError):
         os.chmod(pmd3_dir, 0o700)
-    dest = pmd3_dir / f"remote_{store.udid}.plist"
+    dest = pmd3_dir / filename
     dest.write_bytes(store.remote_pairing_plist_path.read_bytes())
     with suppress(OSError):
         os.chmod(dest, 0o600)
