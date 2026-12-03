@@ -942,6 +942,10 @@ def main(control):
                 except ImportError:
                     run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
             if remote_ios_driver is not None:
+                try:
+                    import pymobiledevice3  # noqa: F401
+                except ImportError:
+                    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pymobiledevice3==11.69.1", timeout=180)
                 remote_ios_driver.start()
                 driver = backend = remote_ios_driver
             elif target == "android":
