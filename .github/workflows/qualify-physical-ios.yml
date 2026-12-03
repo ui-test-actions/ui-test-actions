@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: Qualification stage — A (Lockdown+IPA), B (+CoreDevice/Test 3B/RSD/DDI), C (+XCTest), or all
+        description: Qualification stage — A (Install+Update), B (+RSD/DDI/Launch/Screenshot/Syslog), C (+XCTest UI), or all
         type: choice
         options:
           - A
@@ -14,29 +14,34 @@ on:
         default: all
         required: true
       ios_tailscale_ip:
-        description: Physical iPhone Tailscale IPv4 address (100.x.x.x)
+        description: Optional Physical iPhone Tailscale IPv4 address (100.x.x.x); leave blank to auto-discover online iOS peer
         type: string
-        required: true
+        required: false
+        default: ''
       ios_udid:
         description: Optional iPhone UDID (defaults to UDID inside UITA_IOS_PAIRING_BUNDLE)
         type: string
         default: ''
       remote_pairing_port:
-        description: Optional dynamic RemotePairing TCP port (only needed if Test 3B over port 62078 fails)
+        description: RemotePairing TCP port over Tailscale (default 49152)
         type: string
-        default: '0'
+        default: '49152'
+      xctest_port:
+        description: UitaXCTestRunner HTTP port (default 58199, inside 49152-65535 Tailscale ACL)
+        type: string
+        default: '58199'
       target_bundle_id:
-        description: Provisioned CFBundleIdentifier for LiveUIFixture (must match APPLE_PROVISION_PROFILE_B64)
+        description: Optional LiveUIFixture CFBundleIdentifier override (defaults to bundle ID inside APPLE_FIXTURE_PROFILE_B64)
         type: string
-        default: ''
-      host_bundle_id:
-        description: Provisioned CFBundleIdentifier for UitaRunnerHost (Stage C only)
-        type: string
-        default: ''
+        default: 'auto'
       runner_bundle_id:
-        description: Provisioned CFBundleIdentifier for UitaRunnerUITests (Stage C only; runner becomes <id>.xctrunner)
+        description: Optional UitaRunnerUITests-Runner CFBundleIdentifier override (defaults to bundle ID inside APPLE_RUNNER_PROFILE_B64)
         type: string
-        default: ''
+        default: 'auto'
+      cleanup_apps:
+        description: Uninstall fixture & runner apps after qualification (frees Free Apple account 3-app slots)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,12 +53,12 @@ jobs:
     environment: physical-devices
     timeout-minutes: 25
     steps:
-      - name: Mask device IP and UDID in workflow logs
+      - name: Mask provided device IP and UDID in workflow logs
         env:
           IOS_IP: ${{ inputs.ios_tailscale_ip }}
           IOS_UDID: ${{ inputs.ios_udid }}
         run: |
-          echo "::add-mask::$IOS_IP"
+          if [[ -n "$IOS_IP" ]]; then echo "::add-mask::$IOS_IP"; fi
           if [[ -n "$IOS_UDID" ]]; then echo "::add-mask::$IOS_UDID"; fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -67,27 +72,78 @@ jobs:
       - name: Install pinned pymobiledevice3
         run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.0"
 
-      - name: Join Tailscale tailnet
+      - name: Join Tailscale tailnet (ephemeral CI node tagged tag:uita-ci)
         uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:uita-ci
 
+      - name: Resolve iPhone Tailscale peer & verify reachability (masked)
+        env:
+          INPUT_IOS_IP: ${{ inputs.ios_tailscale_ip }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, subprocess
+          raw = subprocess.check_output(["tailscale", "status", "--json"], text=True)
+          data = json.loads(raw)
+          peers = list((data.get("Peer") or {}).values())
+          ios_peers = [p for p in peers if str(p.get("OS") or "").lower() == "ios"]
+          ios_peers.sort(key=lambda p: (not bool(p.get("Online")), not bool(p.get("Active"))))
+          input_ip = os.environ.get("INPUT_IOS_IP", "").strip()
+          chosen = next((p for p in peers if input_ip and input_ip in (p.get("TailscaleIPs") or [])), None)
+          if chosen is None and ios_peers:
+              chosen = ios_peers[0]
+          ipv4 = input_ip
+          ipv6 = ""
+          if chosen:
+              for ip in (chosen.get("TailscaleIPs") or []):
+                  if "." in ip and not ipv4:
+                      ipv4 = ip
+                  elif ":" in ip and not ipv6:
+                      ipv6 = ip
+              for secret_name in (chosen.get("HostName"), chosen.get("DNSName")):
+                  if secret_name:
+                      print(f"::add-mask::{secret_name}")
+          if not ipv4:
+              raise SystemExit("No iOS peer Tailscale IPv4 found (and ios_tailscale_ip input was empty).")
+          print(f"::add-mask::{ipv4}")
+          if ipv6:
+              print(f"::add-mask::{ipv6}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"RESOLVED_IOS_IP={ipv4}\n")
+              fh.write(f"RESOLVED_IOS_IPV6={ipv6}\n")
+          proc = subprocess.run(["tailscale", "ping", "-c", "2", "--timeout=5s", ipv4], capture_output=True, text=True)
+          ping_summary = [m.group(1) for line in (proc.stdout + "\n" + proc.stderr).splitlines() if (m := re.search(r"(via\s+.+|timed out|error.+)", line, re.IGNORECASE))]
+          print(json.dumps({
+              "ios_peer_count": len(ios_peers),
+              "chosen_online": bool(chosen.get("Online")) if chosen else None,
+              "chosen_relay": chosen.get("Relay") if chosen else None,
+              "ping_summary": ping_summary,
+          }, indent=2))
+          EOF
+
       - name: Import Apple Development certificate & provisioning profiles into ephemeral keychain
-        if: inputs.target_bundle_id != ''
         id: signing
         env:
           APPLE_CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
-          APPLE_PROVISION_PROFILE_B64: ${{ secrets.APPLE_PROVISION_PROFILE_B64 }}
-          APPLE_XCTEST_HOST_PROFILE_B64: ${{ secrets.APPLE_XCTEST_HOST_PROFILE_B64 }}
-          APPLE_XCTEST_RUNNER_PROFILE_B64: ${{ secrets.APPLE_XCTEST_RUNNER_PROFILE_B64 }}
+          APPLE_FIXTURE_PROFILE_B64: ${{ secrets.APPLE_FIXTURE_PROFILE_B64 }}
+          APPLE_RUNNER_PROFILE_B64: ${{ secrets.APPLE_RUNNER_PROFILE_B64 }}
+          LEGACY_FIXTURE_PROFILE_B64: ${{ secrets.APPLE_PROVISION_PROFILE_B64 }}
+          LEGACY_RUNNER_PROFILE_B64: ${{ secrets.APPLE_XCTEST_RUNNER_PROFILE_B64 }}
         run: |
           set -euo pipefail
           SIGN_DIR="$RUNNER_TEMP/ios-signing"
           mkdir -p "$SIGN_DIR"
           chmod 700 "$SIGN_DIR"
+
+          FIX_B64="${APPLE_FIXTURE_PROFILE_B64:-${LEGACY_FIXTURE_PROFILE_B64:-}}"
+          RUN_B64="${APPLE_RUNNER_PROFILE_B64:-${LEGACY_RUNNER_PROFILE_B64:-}}"
+          if [[ -z "${APPLE_CERT_P12_B64:-}" || -z "${APPLE_CERT_PASSWORD:-}" || -z "$FIX_B64" ]]; then
+            echo "ERROR: Missing required signing secrets (APPLE_CERT_P12_B64, APPLE_CERT_PASSWORD, APPLE_FIXTURE_PROFILE_B64)." >&2
+            exit 1
+          fi
 
           KC_PATH="$SIGN_DIR/uita-ci.keychain-db"
           KC_PASS="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
@@ -97,83 +153,157 @@ jobs:
 
           printf '%s' "$APPLE_CERT_P12_B64" | base64 --decode > "$SIGN_DIR/dev.p12"
           chmod 600 "$SIGN_DIR/dev.p12"
-          security import "$SIGN_DIR/dev.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
-          security list-keychain -d user -s "$KC_PATH"
+
+          # Import PKCS#12 (with automatic legacy PBES1 re-wrap fallback for OpenSSL 3 -> macOS Security.framework compatibility)
+          if ! security import "$SIGN_DIR/dev.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH" 2>/dev/null; then
+            openssl pkcs12 -in "$SIGN_DIR/dev.p12" -nodes -passin "env:APPLE_CERT_PASSWORD" -out "$SIGN_DIR/dev.pem"
+            chmod 600 "$SIGN_DIR/dev.pem"
+            openssl pkcs12 -export -legacy -in "$SIGN_DIR/dev.pem" -passout "env:APPLE_CERT_PASSWORD" -out "$SIGN_DIR/dev-legacy.p12"
+            chmod 600 "$SIGN_DIR/dev-legacy.p12"
+            security import "$SIGN_DIR/dev-legacy.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+            rm -f "$SIGN_DIR/dev.pem" "$SIGN_DIR/dev-legacy.p12"
+          fi
+
+          # Ensure Apple WWDR G3 intermediate certificate is present in ephemeral keychain for codesign chain trust
+          if curl -fsSL --max-time 15 "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o "$SIGN_DIR/wwdrg3.cer"; then
+            security import "$SIGN_DIR/wwdrg3.cer" -k "$KC_PATH" -T /usr/bin/codesign 2>/dev/null || true
+          fi
+
+          security list-keychain -d user -s "$KC_PATH" /Library/Keychains/System.keychain
           security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KC_PATH"
 
-          SIGN_ID="$(security find-identity -v -p codesigning "$KC_PATH" | awk -F'"' '/Apple Development|iPhone Developer|Apple Distribution/{print $2; exit}')"
-          if [[ -z "$SIGN_ID" ]]; then
-            echo "ERROR: No valid Apple codesigning identity found in APPLE_CERT_P12_B64." >&2
+          SIGN_SHA1="$(security find-identity -v -p codesigning "$KC_PATH" | awk '/Apple Development|iPhone Developer/{print $2; exit}')"
+          if [[ -z "$SIGN_SHA1" ]]; then
+            echo "ERROR: No valid Apple Development codesigning identity found in APPLE_CERT_P12_B64." >&2
+            security find-identity -p codesigning "$KC_PATH" >&2 || true
             exit 1
           fi
-          echo "sign_id=$SIGN_ID" >> "$GITHUB_OUTPUT"
+          echo "sign_id=$SIGN_SHA1" >> "$GITHUB_OUTPUT"
 
-          printf '%s' "$APPLE_PROVISION_PROFILE_B64" | base64 --decode > "$SIGN_DIR/fixture.mobileprovision"
+          printf '%s' "$FIX_B64" | base64 --decode > "$SIGN_DIR/fixture.mobileprovision"
           echo "fixture_profile=$SIGN_DIR/fixture.mobileprovision" >> "$GITHUB_OUTPUT"
 
-          if [[ -n "${APPLE_XCTEST_HOST_PROFILE_B64:-}" && -n "${APPLE_XCTEST_RUNNER_PROFILE_B64:-}" ]]; then
-            printf '%s' "$APPLE_XCTEST_HOST_PROFILE_B64" | base64 --decode > "$SIGN_DIR/host.mobileprovision"
-            printf '%s' "$APPLE_XCTEST_RUNNER_PROFILE_B64" | base64 --decode > "$SIGN_DIR/runner.mobileprovision"
-            echo "host_profile=$SIGN_DIR/host.mobileprovision" >> "$GITHUB_OUTPUT"
+          if [[ -n "$RUN_B64" ]]; then
+            printf '%s' "$RUN_B64" | base64 --decode > "$SIGN_DIR/runner.mobileprovision"
             echo "runner_profile=$SIGN_DIR/runner.mobileprovision" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build & sign LiveUIFixture.ipa for physical iPhone
-        if: inputs.target_bundle_id != ''
+          # Print non-secret provisioning metadata (account tier: free_personal_team vs paid_developer_account, expiry days)
+          python3 - "$SIGN_DIR/fixture.mobileprovision" "${SIGN_DIR}/runner.mobileprovision" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from scripts.setup_ios_signing_creds import parse_mobileprovision_bytes
+          out = {}
+          for label, p in (("fixture", Path(sys.argv[1])), ("runner", Path(sys.argv[2]))):
+              if p.is_file():
+                  m = parse_mobileprovision_bytes(p.read_bytes(), source_path=p)
+                  out[label] = {
+                      "account_tier": m["account_tier"],
+                      "bundle_id": m["bundle_id"],
+                      "is_wildcard": m["is_wildcard"],
+                      "get_task_allow": m["get_task_allow"],
+                      "days_remaining": m["days_remaining"],
+                      "is_expired": m["is_expired"],
+                      "provisioned_device_count": m["provisioned_device_count"],
+                  }
+                  if m["is_expired"]:
+                      raise SystemExit(f"ERROR: {label} provisioning profile is EXPIRED ({m['expiration_date']}).")
+          print(json.dumps(out, indent=2))
+          PY
+
+      - name: Build & sign LiveUIFixture v1 (1.0) and v2 (2.0) IPAs for install + update qualification
         id: build_fixture
         run: |
           set -euo pipefail
-          IPA="$(bash fixtures/ios/build-device-ipa.sh \
-            "$RUNNER_TEMP/ios-fixture-ipa" \
+          IPA_V1="$(bash fixtures/ios/build-device-ipa.sh \
+            "$RUNNER_TEMP/ios-fixture-v1" \
             "${{ inputs.target_bundle_id }}" \
             "${{ steps.signing.outputs.sign_id }}" \
-            "${{ steps.signing.outputs.fixture_profile }}")"
-          echo "ipa=$IPA" >> "$GITHUB_OUTPUT"
+            "${{ steps.signing.outputs.fixture_profile }}" \
+            "1.0" "1" "LiveUIFixture-v1.ipa")"
+          IPA_V2="$(bash fixtures/ios/build-device-ipa.sh \
+            "$RUNNER_TEMP/ios-fixture-v2" \
+            "${{ inputs.target_bundle_id }}" \
+            "${{ steps.signing.outputs.sign_id }}" \
+            "${{ steps.signing.outputs.fixture_profile }}" \
+            "2.0" "2" "LiveUIFixture-v2.ipa")"
+          echo "ipa_v1=$IPA_V1" >> "$GITHUB_OUTPUT"
+          echo "ipa_v2=$IPA_V2" >> "$GITHUB_OUTPUT"
 
-      - name: Build & sign UitaXCTestRunner IPAs for physical iPhone (Stage C)
-        if: (inputs.stage == 'C' || inputs.stage == 'all') && inputs.runner_bundle_id != ''
+      - name: Build & sign UitaRunnerUITests-Runner.ipa (Stage C, 2-app Free/Paid compatible)
+        if: (inputs.stage == 'C' || inputs.stage == 'all') && steps.signing.outputs.runner_profile != ''
         id: build_xctest
-        env:
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/ios-xctest-ipas"
-          bash scripts/build_ios_xctest_device.sh \
+          RES="$(bash scripts/build_ios_xctest_device.sh \
             "$OUT" \
-            "$APPLE_TEAM_ID" \
             "${{ steps.signing.outputs.sign_id }}" \
-            "${{ inputs.host_bundle_id }}" \
-            "${{ steps.signing.outputs.host_profile }}" \
             "${{ inputs.runner_bundle_id }}" \
-            "${{ steps.signing.outputs.runner_profile }}"
-          echo "host_ipa=$OUT/UitaRunnerHost.ipa" >> "$GITHUB_OUTPUT"
-          echo "runner_ipa=$OUT/UitaRunnerUITests-Runner.ipa" >> "$GITHUB_OUTPUT"
+            "${{ steps.signing.outputs.runner_profile }}")"
+          echo "$RES"
+          RUNNER_IPA="$(printf '%s\n' "$RES" | awk -F= '/^RUNNER_IPA=/{print $2}')"
+          RUNNER_BID="$(printf '%s\n' "$RES" | awk -F= '/^RUNNER_BUNDLE_ID=/{print $2}')"
+          echo "runner_ipa=$RUNNER_IPA" >> "$GITHUB_OUTPUT"
+          echo "runner_bundle_id=$RUNNER_BID" >> "$GITHUB_OUTPUT"
 
-      - name: Run Physical iPhone Direct PC-Free Qualification
+      - name: Run Physical iPhone Direct PC-Free Qualification (Stages A + B + C + Benchmarks)
         env:
           UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}
         run: |
           set -euo pipefail
           ARGS=(
             --stage "${{ inputs.stage }}"
-            --vpn-host "${{ inputs.ios_tailscale_ip }}"
+            --vpn-host "$RESOLVED_IOS_IP"
+            --vpn-host-v6 "$RESOLVED_IOS_IPV6"
             --remote-pairing-port "${{ inputs.remote_pairing_port }}"
+            --xctest-port "${{ inputs.xctest_port }}"
+            --app-ipa "${{ steps.build_fixture.outputs.ipa_v1 }}"
+            --app-update-ipa "${{ steps.build_fixture.outputs.ipa_v2 }}"
             --output-dir "$RUNNER_TEMP/ios-evidence"
           )
           if [[ -n "${{ inputs.ios_udid }}" ]]; then
             ARGS+=(--udid "${{ inputs.ios_udid }}")
           fi
-          if [[ -n "${{ steps.build_fixture.outputs.ipa }}" ]]; then
-            ARGS+=(--app-ipa "${{ steps.build_fixture.outputs.ipa }}" --target-bundle-id "${{ inputs.target_bundle_id }}")
+          if [[ "${{ inputs.target_bundle_id }}" != "auto" && -n "${{ inputs.target_bundle_id }}" ]]; then
+            ARGS+=(--target-bundle-id "${{ inputs.target_bundle_id }}")
           fi
           if [[ -n "${{ steps.build_xctest.outputs.runner_ipa }}" ]]; then
             ARGS+=(
-              --host-ipa "${{ steps.build_xctest.outputs.host_ipa }}"
               --runner-ipa "${{ steps.build_xctest.outputs.runner_ipa }}"
-              --runner-bundle-id "${{ inputs.runner_bundle_id }}.xctrunner"
+              --runner-bundle-id "${{ steps.build_xctest.outputs.runner_bundle_id }}"
             )
           fi
+          if [[ "${{ inputs.cleanup_apps }}" == "true" ]]; then
+            ARGS+=(--cleanup-apps)
+          fi
           python3 scripts/qualify_physical_ios.py "${ARGS[@]}"
+
+      - name: Publish Performance & Qualification Summary
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/ios-evidence/ios-qualification-report.json" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          if not p.is_file():
+              raise SystemExit(0)
+          r = json.loads(p.read_text(encoding="utf-8"))
+          perf = r.get("performance_ms") or {}
+          lines = [
+              "## Physical iPhone PC-Free Qualification Report",
+              f"- **Overall:** {'PASS' if r.get('ok') else 'FAIL'}",
+              f"- **Stage A:** {r.get('stage_a', {}).get('ok')} | **Stage B:** {r.get('stage_b', {}).get('ok')} | **Stage C:** {r.get('stage_c', {}).get('ok')}",
+              "",
+              "### Latency & Performance Benchmarks (ms)",
+              "| Metric | Elapsed (ms) |",
+              "|---|---:|",
+          ]
+          for k, v in perf.items():
+              lines.append(f"| `{k}` | {v} |")
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
 
       - name: Clean up ephemeral keychain & disconnect Tailscale immediately
         if: always()
