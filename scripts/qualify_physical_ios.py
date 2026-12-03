@@ -58,6 +58,19 @@ from ios_xctest import XCTestClient
 from remote_device import is_private_or_vpn_host, redact_remote_secrets
 
 
+def _mask_udid(udid: str) -> str:
+    if len(udid) <= 8:
+        return "***"
+    return f"{udid[:4]}...{udid[-6:]}"
+
+
+def _mask_ip(host: str) -> str:
+    parts = host.split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.x.x.{parts[3]}"
+    return host[:6] + "..." if len(host) > 6 else "***"
+
+
 def _stage_remote_pairing_for_pmd3(store: IosPairingRecordStore) -> Path | None:
     """Copy `remote_<UDID>.plist` into `~/.pymobiledevice3/` with 0600 permissions so
     pymobiledevice3's `UserspaceRsdTunnel(remotepairing=True)` locates it automatically."""
@@ -93,14 +106,20 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
     if not bundle:
         raise RuntimeError(f"Missing required GitHub Environment Secret `{args.bundle_env}`.")
 
-    stages_requested = {"A", "B", "C"} if args.stage == "all" else {args.stage.upper()}
-    if "C" in stages_requested:
-        stages_requested.update({"A", "B"})
-    elif "B" in stages_requested:
-        stages_requested.add("A")
+    connectivity_only = args.stage == "connectivity"
+    if connectivity_only:
+        stages_requested = {"A", "B"}
+    elif args.stage == "all":
+        stages_requested = {"A", "B", "C"}
+    else:
+        stages_requested = {args.stage.upper()}
+        if "C" in stages_requested:
+            stages_requested.update({"A", "B"})
+        elif "B" in stages_requested:
+            stages_requested.add("A")
 
     report: dict[str, Any] = {
-        "vpn_host": vpn_host,
+        "vpn_host_masked": _mask_ip(vpn_host),
         "requested_stage": args.stage,
         "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "stage_a": {"ran": False, "ok": False, "checks": {}},
@@ -117,7 +136,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
     with IosPairingRecordStore() as store:
         store_info = store.restore_bundle(bundle)
         udid = args.udid.strip() or store_info["udid"]
-        report["udid"] = udid
+        report["udid_masked"] = _mask_udid(udid)
         report["pairing_records"] = {
             "has_lockdown_record": store_info["has_lockdown_record"],
             "has_remote_pairing_record": store_info["has_remote_pairing_record"],
@@ -170,10 +189,9 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 "heartbeat_error": hb_error[0] if hb_error else None,
             }
 
-            # Device info (non-secret hardware/OS metadata)
+            # Device info (non-secret hardware/OS metadata; omit personal DeviceName for privacy)
             all_vals = getattr(tcp_lockdown, "all_values", {}) or {}
             dev_info = {
-                "DeviceName": all_vals.get("DeviceName"),
                 "ProductType": all_vals.get("ProductType"),
                 "ProductVersion": all_vals.get("ProductVersion"),
                 "BuildVersion": all_vals.get("BuildVersion"),
@@ -278,6 +296,11 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     report["stage_b"]["checks"]["dynamic_remotepairing_fallback"] = rp_result
 
                 if rsd is None:
+                    if connectivity_only:
+                        # Connectivity-only mode records Stage A success + exact Test 3B failure cleanly.
+                        report["stage_b"]["ok"] = False
+                        report["ok"] = report["stage_a"]["ok"]
+                        return report
                     raise RuntimeError(
                         "Stage B could not establish an RSD tunnel via Test 3B (CoreDeviceProxy:62078) "
                         "or dynamic RemotePairing. Inspect stage_b.checks for exact root cause."
@@ -303,6 +326,12 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     ddi_res["error"] = redact_remote_secrets(str(exc))
                     ddi_res["classification"] = classify_ios_remote_error(str(exc))
                 report["stage_b"]["checks"]["ddi_or_cryptex_mount"] = ddi_res
+
+                if connectivity_only:
+                    # Lightweight connectivity-only mode avoids capturing personal screen pixels or syslog.
+                    report["stage_b"]["ok"] = report["stage_b"]["checks"]["rsd_service_discovery"]["ok"]
+                    report["ok"] = report["stage_a"]["ok"] and report["stage_b"]["ok"]
+                    return report
 
                 # --- Launch, Terminate, Screenshot, Syslog ---
                 target_bid = args.target_bundle_id
@@ -516,7 +545,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Physical iPhone 3-Stage PC-Free Qualification Runner (v5)")
-    parser.add_argument("--stage", choices=("A", "B", "C", "all"), default="all")
+    parser.add_argument("--stage", choices=("connectivity", "A", "B", "C", "all"), default="connectivity")
     parser.add_argument("--vpn-host", required=True, help="iPhone Tailscale/WireGuard IP (e.g. 100.x.x.x)")
     parser.add_argument("--udid", default="", help="Optional iPhone UDID override (defaults to bundle UDID)")
     parser.add_argument("--bundle-env", default="UITA_IOS_PAIRING_BUNDLE")

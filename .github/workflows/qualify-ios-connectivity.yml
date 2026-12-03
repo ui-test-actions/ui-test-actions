@@ -1,0 +1,72 @@
+name: Qualify Physical iPhone — Connectivity & Test 3B (No Signing Required)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ios_tailscale_ip:
+        description: Physical iPhone Tailscale IPv4 address (100.x.x.x)
+        type: string
+        required: true
+      remote_pairing_port:
+        description: Optional dynamic RemotePairing TCP port (leave 0 to test Test 3B port 62078 first)
+        type: string
+        default: '0'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-connectivity-test3b:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: physical-devices
+    timeout-minutes: 10
+    steps:
+      - name: Mask device IP in workflow logs
+        env:
+          IOS_IP: ${{ inputs.ios_tailscale_ip }}
+        run: echo "::add-mask::$IOS_IP"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned pymobiledevice3
+        run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.0"
+
+      - name: Join Tailscale tailnet (ephemeral CI node tagged tag:uita-ci)
+        uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:uita-ci
+
+      - name: Run Lockdown (:62078) + Heartbeat + Test 3B (CoreDeviceProxy) + RSD Discovery
+        env:
+          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}
+          IOS_IP: ${{ inputs.ios_tailscale_ip }}
+          RP_PORT: ${{ inputs.remote_pairing_port }}
+        run: |
+          set -euo pipefail
+          python3 scripts/qualify_physical_ios.py \
+            --stage connectivity \
+            --vpn-host "$IOS_IP" \
+            --remote-pairing-port "$RP_PORT" \
+            --output-dir "$RUNNER_TEMP/ios-connectivity-evidence"
+
+      - name: Disconnect ephemeral CI node from Tailscale immediately
+        if: always()
+        run: sudo tailscale logout || true
+
+      - name: Upload sanitized connectivity & Test 3B JSON report (no screenshots, no secrets)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios-connectivity-test3b-report
+          path: ${{ runner.temp }}/ios-connectivity-evidence/ios-qualification-report.json
+          if-no-files-found: warn
+          retention-days: 7

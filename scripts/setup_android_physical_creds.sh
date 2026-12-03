@@ -84,8 +84,16 @@ if [[ "$QEMU" == "1" ]]; then
 fi
 echo "Verified physical phone: $MODEL (Android $ANDROID_VER, serial=$SERIAL)"
 
-echo "==> 4. Uploading UITA_ANDROID_ADB_BUNDLE directly to GitHub Environment '$GH_ENV' on $REPO..."
-gh api --method PUT "repos/$REPO/environments/$GH_ENV" >/dev/null
+echo "==> 4. Checking GitHub Environment '$GH_ENV' on $REPO (read-only; never mutates environments)..."
+if ! gh api "repos/$REPO/environments/$GH_ENV" >/dev/null 2>&1; then
+  echo "ERROR: GitHub Environment '$GH_ENV' does not exist in '$REPO'. Create and secure it first." >&2
+  exit 1
+fi
+read -r -p "Type 'UPLOAD' to confirm uploading UITA_ANDROID_ADB_BUNDLE to $REPO ($GH_ENV): " CONFIRM
+if [[ "$CONFIRM" != "UPLOAD" ]]; then
+  echo "Upload cancelled. Zero secrets uploaded." >&2
+  exit 1
+fi
 python3 "$ROOT_DIR/remote_device.py" export-adb-bundle --key-dir "$WORK_DIR" \
   | gh secret set UITA_ANDROID_ADB_BUNDLE --repo "$REPO" --env "$GH_ENV"
 
