@@ -222,16 +222,21 @@ async def _run_native_ios27_benchmark(
                 if not fg_pid or int(fg_pid) <= 0:
                     raise RuntimeError(f"Fixture launch returned invalid PID {fg_pid!r}")
                 await asyncio.sleep(0.8)
-                # Fail-closed verification: launched PID MUST appear in the device process table before capture/HID!
+                # Fail-closed verification: launched PID MUST be verified alive on-device before capture/HID!
+                # Prefer O(1) `is_running_pid()` RPC over downloading the entire 300+ process table over WAN,
+                # falling back to `proclist()` when a mock/older provider does not expose `is_running_pid`.
                 pid_alive = False
                 try:
                     async with dvt_device_info.DeviceInfo(dvt_fg) as dinfo_svc:
-                        procs = await asyncio.wait_for(dinfo_svc.proclist(), timeout=10.0)
-                    if isinstance(procs, list):
-                        pid_alive = any(
-                            isinstance(p, dict) and p.get("pid") is not None and int(p.get("pid")) == int(fg_pid)
-                            for p in procs
-                        )
+                        if hasattr(dinfo_svc, "is_running_pid") and callable(dinfo_svc.is_running_pid):
+                            pid_alive = bool(await asyncio.wait_for(dinfo_svc.is_running_pid(int(fg_pid)), timeout=15.0))
+                        else:
+                            procs = await asyncio.wait_for(dinfo_svc.proclist(), timeout=25.0)
+                            if isinstance(procs, list):
+                                pid_alive = any(
+                                    isinstance(p, dict) and p.get("pid") is not None and int(p.get("pid")) == int(fg_pid)
+                                    for p in procs
+                                )
                 except Exception:
                     pid_alive = False
                 if not pid_alive:

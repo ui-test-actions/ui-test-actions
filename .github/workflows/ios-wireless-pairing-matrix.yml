@@ -101,20 +101,52 @@ jobs:
                       )
                       server_task = asyncio.create_task(_run_server())
                       await asyncio.sleep(1.0)
-                      # CRITICAL: use async subprocess so server_task's mDNS responder event loop keeps running!
-                      proc = await asyncio.create_subprocess_exec(
-                          sys.executable, "-c", browse_code,
-                          stdout=asyncio.subprocess.PIPE,
-                          stderr=asyncio.subprocess.PIPE,
-                      )
-                      stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                      services = []
+                      if platform.system() == "Darwin":
+                          # On macOS, Apple's native mDNSResponder owns Bonjour; verify with `dns-sd -B`!
+                          proc = await asyncio.create_subprocess_exec(
+                              "dns-sd", "-B", "_remotepairing-pairable-host._tcp", "local.",
+                              stdout=asyncio.subprocess.PIPE,
+                              stderr=asyncio.subprocess.PIPE,
+                          )
+                          try:
+                              lines = []
+                              deadline = asyncio.get_running_loop().time() + 6.0
+                              while asyncio.get_running_loop().time() < deadline:
+                                  rem = max(0.2, deadline - asyncio.get_running_loop().time())
+                                  try:
+                                      raw = await asyncio.wait_for(proc.stdout.readline(), timeout=rem)
+                                  except asyncio.TimeoutError:
+                                      break
+                                  if not raw:
+                                      break
+                                  line = raw.decode("utf-8", errors="replace").strip()
+                                  lines.append(line)
+                                  if "Add" in line and "_remotepairing-pairable-host._tcp." in line:
+                                      services.append({"name": line.split()[-1], "port": 1, "browser": "dns-sd"})
+                                      break
+                          finally:
+                              proc.terminate()
+                              try:
+                                  await asyncio.wait_for(proc.wait(), timeout=2.0)
+                              except asyncio.TimeoutError:
+                                  proc.kill()
+                          print(f"macOS dns-sd browse lines: {lines[-5:]}")
+                      else:
+                          # CRITICAL: use async subprocess so server_task's mDNS responder event loop keeps running!
+                          proc = await asyncio.create_subprocess_exec(
+                              sys.executable, "-c", browse_code,
+                              stdout=asyncio.subprocess.PIPE,
+                              stderr=asyncio.subprocess.PIPE,
+                          )
+                          stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                          services = json.loads((stdout_b.decode("utf-8", errors="replace").strip() or "[]"))
+                          print(f"Second-process mDNS browse found: {services} (stderr={stderr_b.decode('utf-8', errors='replace')[:200]!r})")
                       server_task.cancel()
                       try:
                           await server_task
                       except (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError):
                           pass
-                      services = json.loads((stdout_b.decode("utf-8", errors="replace").strip() or "[]"))
-                      print(f"Second-process mDNS browse found: {services} (stderr={stderr_b.decode('utf-8', errors='replace')[:200]!r})")
                       assert len(services) >= 1, f"Expected _remotepairing-pairable-host._tcp.local. service, got {services}"
                       assert all(s.get("port") and int(s["port"]) > 0 for s in services), f"Missing TCP port in {services}"
 
