@@ -6,7 +6,7 @@
 
 Run real Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners and drive their live native UI over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v5.0.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.0.0)
+[![Release v5.1.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.1.0)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#platform-and-capability-support)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -28,7 +28,7 @@ Instead of writing fragile coordinate scripts or maintaining custom device farms
 - **AI-native observation loop:** Normalized accessibility snapshots (`full`, `compact`, `summary`, and text modes), structural `tree.diff` deltas (**148–149 `cl100k_base` tokens**), stable `@eN` element refs, and automatic `ui.settle` with volatile-widget quarantine.
 - **Persistent native drivers across 5 OSes:** In-process/persistent accessibility workers on Android (`AndroidAccessibilityDaemon`), Windows (`windows_uia_worker`), Linux (`linux_atspi_worker`), macOS (`macos_ax`), and iOS (`axe_serve` + `UitaXCTestRunner` for cross-process sheets).
 - **Sub-200 ms remote control over HTTPS:** Persistent HTTP/1.1 keep-alive connection pooling, `TCP_NODELAY`, and `gzip` compression cut Cloudflare Quick Tunnel round-trips from **601 ms → 162 ms** while supporting Cloudflare Named Tunnels + Access, private overlays (WireGuard/Tailscale), and same-runner loopback (`transport: local`).
-- **Direct PC-free remote physical devices (`v5.0.0`):** Connect your personal physical Android or iOS device directly to a remote GitHub Actions runner after a one-time pairing — via Tailscale/WireGuard VPN (`remote_device.py` / `ios_remote.py`), the minimal PC-free Android E2EE WSS companion relay (`android_phone_relay/`), or the optional local-workstation fallback (`local_connector.py`). See [`docs/remote-physical-devices.md`](docs/remote-physical-devices.md).
+- **Hardware-verified PC-free remote physical iOS & Android devices (`v5.1.0`):** Connect your physical iPhone or Android device directly to remote GitHub Actions runners with **3.45× faster cold IPA installs** (`93.2 s → 27.0 s` over WAN/DERP), **zero-reinstall runner reuse** (`UitaRunnerHash`, `0.0 ms`), **encrypted in-tunnel XCTest forwarding (`RsdLoopbackForwarder`)**, **HTTP/1.1 Keep-Alive**, **runner-free iOS 27+ CoreDevice capture & `50.9 ms` UniversalHID touch**, **one-command wireless 6-digit / cross-platform USB onboarding (`scripts/ios_setup_wizard.py`)**, and **pluggable Tailscale-free transports** (`direct`, app-free iOS `ikev2` `.mobileconfig`, `wireguard`, `ssh-tunnel`, or optional `tailscale` OIDC). See [`docs/remote-physical-devices.md`](docs/remote-physical-devices.md).
 - **Production reliability guarantees:** 256-bit SHA-256 bearer authentication, fail-closed device selection, decentralized per-device file-lock isolation (`device-isolation: '1'`) with full v1 & v2 monotonic fencing, Human Takeover (`HTTP 423`), a session-scoped action ledger with `request_id` idempotency, dropped-response recovery (`/v2/action/{request_id}`), and resumable server-side `/v2/batch` execution.
 
 ---
@@ -56,6 +56,18 @@ All benchmarks were executed on **GitHub-hosted runners** against real applicati
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-latency-light.svg">
   <img alt="ui-test-actions v4.1.1 vs v4.2.0 p50 latency improvements across Windows, Linux, Android, iOS, and remote Cloudflare Tunnel" src="docs/assets/benchmark-latency-light.svg" width="100%">
 </picture>
+
+### Hardware-Verified Physical iPhone PC-Free Improvements (`v5.0.0` → `v5.1.0`)
+
+Measured on GitHub-hosted `macos-15` runners driving a real physical **iPhone 17 (`iOS 27.0.1`)** over Tailscale DERP (`202–423 ms` RTT) with zero local computer attached (see [`docs/remote-physical-devices.md`](docs/remote-physical-devices.md) for full run breakdowns):
+
+| Workload (Physical iPhone 17, `iOS 27.0.1`, DERP) | `v5.0.0` Baseline | `v5.1.0` Cold / Warm | Improvement |
+|---|---:|---:|---:|
+| **`UitaRunnerUITests-Runner.ipa` install (5.62 MB)** | 93.16 s | **26.98 s cold / 0.0 s warm reuse** | **3.45× cold / −100% warm** |
+| **XCTest screenshot (Full PNG → `0.5×` JPEG)** | 4,587 ms | **1,640 ms PNG / 866 ms JPEG** | **2.80× PNG / 5.29× JPEG** |
+| **Remote `type_text` / `reconnect` (Keep-Alive)** | 3,506 ms / 893 ms | **899 ms / 413 ms** | **3.90× / 2.16× faster** |
+| **Native iOS 27 CoreDevice touch tap / drag (Runner-Free)** | Unsupported | **50.9 ms tap / 360.2 ms drag** | Zero-signing runner-free |
+| **15-iteration sustained stress test (in-tunnel encrypted)** | Unverified | **15/15 passed (`0` failures, `+0.01 MB` RSS, `0` FD leaks)** | Production stability verified |
 
 ### Core Engine & Memory Improvements (`v4.5.4` → `v5.0.0`)
 

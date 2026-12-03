@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes for v4 ship on the latest v4.x minor release and the floating v4 tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
+Security fixes ship on the latest `v5.x` minor release (`v5.1.0`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
 
 ---
 
@@ -45,7 +45,13 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 Use a dedicated runner account and test devices that can be reset between jobs. Restrict ADB, wireless pairing, iOS developer services, and WebDriver endpoints to the runner or a private lab network. Limit the job to the devices it needs. A device lease coordinates clients that use the isolation mechanism. Host processes with USB, ADB, or pairing access can still control the device directly.
 
-Keep ADB private keys, wireless pairing codes, iOS pairing records, signing identities, tunnel credentials, and the local dashboard access link out of session registries shared with others, workflow outputs, command transcripts, and uploaded evidence. Revoke device trust and rotate exposed credentials after a runner compromise. End a session whose bearer token was exposed.
+For physical iOS CI (`v5.1.0+`):
+- **Private-network-only enforcement:** `IosRemoteClient` and `scripts/qualify_physical_ios.py` refuse public internet IPs (only RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`, and loopback are permitted). Never expose iOS RemotePairing (`:49152`) or Lockdown (`:62078`) on the public internet.
+- **In-tunnel encrypted XCTest forwarding:** `RsdLoopbackForwarder` relays XCTest HTTP traffic through Apple's encrypted `UserspaceRsdTunnel` (`127.0.0.1:<ephemeral>` → `rsd.create_service_connection(58199)`). Direct HTTP fallback (`--xctest-in-tunnel auto`) is restricted strictly to encrypted VPN transports (`tailscale`, `wireguard`, `ikev2`).
+- **Isolated credential staging & zero-overwrite cleanup:** `isolated_pmd3_home_folder()` keeps CI pairing caches isolated from operator home directories, stages secrets with `0o600` (`O_CREAT|O_EXCL`), restricts macOS keychain ACLs (`-T /usr/bin/codesign -T /usr/bin/security`), and overwrites temporary key material with zero bytes before deletion.
+- **Public-repo upload guard:** `scripts/ios_setup_wizard.py` and `scripts/setup_ios_signing_creds.py` refuse uploading `UITA_IOS_PAIRING_BUNDLE` or `UITA_IOS_SIGNING_BUNDLE` to public repositories unless explicitly overridden.
+
+Keep ADB private keys, wireless pairing codes, iOS pairing records, signing identities, `.mobileconfig` VPN credentials, tunnel credentials, and the local dashboard access link out of session registries shared with others, workflow outputs, command transcripts, and uploaded evidence. Revoke device trust (**Clear Trusted Computers** / **Revoke USB debugging authorizations**), remove any `.mobileconfig` profile, and rotate exposed credentials after a runner compromise. End a session whose bearer token was exposed.
 
 ## Trusted inputs and captured data
 

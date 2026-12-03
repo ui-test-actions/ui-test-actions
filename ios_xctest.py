@@ -18,6 +18,7 @@ import secrets
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -145,9 +146,16 @@ def _allowed_runner_host(host, allow_private_network):
 
 
 class XCTestClient:
-    """HTTP client for a local runner or an explicitly enabled private IP endpoint."""
+    """Persistent HTTP/1.1 keep-alive client for a local runner or explicitly enabled private IP endpoint."""
 
-    def __init__(self, endpoint: str, *, token: str = "", allow_private_network: bool | None = None):
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        token: str = "",
+        allow_private_network: bool | None = None,
+        keep_alive: bool = True,
+    ):
         if allow_private_network is None:
             allow_private_network = os.environ.get("UI_TEST_IOS_XCTEST_ALLOW_PRIVATE_NETWORK") == "1"
         parsed = urlsplit(endpoint)
@@ -163,30 +171,162 @@ class XCTestClient:
         self.host = parsed.hostname
         self.port = parsed.port
         self.token = token
+        self.keep_alive = bool(keep_alive)
         self.last_viewport = None
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._conn_timeout: float | None = None
+        self._conn_last_used: float = 0.0
+        self.keep_alive_idle_s: float = 45.0
+        self.reused_connections = 0
+        self.opened_connections = 0
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        conn = self._conn
+        self._conn = None
+        self._conn_timeout = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "XCTestClient":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _ensure_conn_locked(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+        if (
+            self.keep_alive
+            and self._conn is not None
+            and self._conn.sock is not None
+            and (time.monotonic() - self._conn_last_used) < self.keep_alive_idle_s
+        ):
+            if self._conn_timeout != timeout:
+                try:
+                    self._conn.sock.settimeout(timeout)
+                    self._conn.timeout = timeout
+                    self._conn_timeout = timeout
+                except OSError:
+                    self._close_locked()
+            if self._conn is not None:
+                self.reused_connections += 1
+                return self._conn, True
+        self._close_locked()
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        conn.connect()
+        try:
+            if conn.sock is not None:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.opened_connections += 1
+        if self.keep_alive:
+            self._conn = conn
+            self._conn_timeout = timeout
+            self._conn_last_used = time.monotonic()
+        return conn, False
 
     def _request(self, method: str, path: str, payload: dict | None = None, *, timeout: float = 15.0):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-        headers = {}
+        headers = {"Connection": "keep-alive" if self.keep_alive else "close"}
         if self.token:
             headers["X-UITA-Token"] = self.token
         body = None
         if payload is not None:
             body = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read(MAX_XCTEST_RESPONSE + 1)
-        except (OSError, http.client.HTTPException) as exc:
-            raise RuntimeError(f"XCTest runner request failed: {exc}") from None
-        finally:
-            conn.close()
-        if len(raw) > MAX_XCTEST_RESPONSE:
-            raise RuntimeError("XCTest runner response exceeded the size limit.")
-        if resp.status >= 300:
-            raise RuntimeError(f"XCTest runner returned HTTP {resp.status}")
-        return resp.getheader("Content-Type", ""), raw
+
+        # Only idempotent GET requests may transparently reconnect & retry on a stale keep-alive EOF.
+        # Mutating POST requests (/tap, /drag, /type, /button, /orientation) NEVER blindly retry after send.
+        is_idempotent = method.upper() == "GET"
+        max_attempts = 2 if (self.keep_alive and is_idempotent) else 1
+
+        with self._lock:
+            for attempt in range(max_attempts):
+                conn: http.client.HTTPConnection | None = None
+                was_reused = False
+                try:
+                    conn, was_reused = self._ensure_conn_locked(timeout)
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    declared_len_hdr = resp.getheader("Content-Length")
+                    declared_len: int | None = None
+                    if declared_len_hdr is not None:
+                        try:
+                            declared_len = int(declared_len_hdr.strip())
+                        except ValueError:
+                            self._close_locked()
+                            raise RuntimeError("XCTest runner returned invalid Content-Length header.")
+                        if declared_len < 0 or declared_len > MAX_XCTEST_RESPONSE:
+                            if conn is self._conn:
+                                self._close_locked()
+                            else:
+                                conn.close()
+                            raise RuntimeError("XCTest runner response exceeded the size limit.")
+                    raw = resp.read(MAX_XCTEST_RESPONSE + 1)
+                    if len(raw) > MAX_XCTEST_RESPONSE:
+                        if conn is self._conn:
+                            self._close_locked()
+                        else:
+                            conn.close()
+                        raise RuntimeError("XCTest runner response exceeded the size limit.")
+                    if declared_len is not None and len(raw) != declared_len:
+                        if conn is self._conn:
+                            self._close_locked()
+                        else:
+                            conn.close()
+                        raise RuntimeError(
+                            f"XCTest runner returned truncated response ({len(raw)} of {declared_len} bytes)."
+                        )
+                    resp_conn_hdr = (resp.getheader("Connection") or "").lower()
+                    if not self.keep_alive or "close" in resp_conn_hdr or resp.will_close or resp.status >= 300:
+                        if conn is self._conn:
+                            self._close_locked()
+                        else:
+                            conn.close()
+                    elif conn is self._conn:
+                        self._conn_last_used = time.monotonic()
+                    if resp.status >= 300:
+                        raise RuntimeError(f"XCTest runner returned HTTP {resp.status}")
+                    return resp.getheader("Content-Type", ""), raw
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ) as exc:
+                    if conn is self._conn:
+                        self._close_locked()
+                    elif conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    if was_reused and attempt + 1 < max_attempts:
+                        continue
+                    raise RuntimeError(f"XCTest runner request failed: {exc}") from None
+                except (OSError, http.client.HTTPException) as exc:
+                    if conn is self._conn:
+                        self._close_locked()
+                    elif conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    raise RuntimeError(f"XCTest runner request failed: {exc}") from None
+        raise RuntimeError("XCTest runner request failed unexpectedly.")
 
     def health(self, timeout: float = 3.0) -> dict:
         _, raw = self._request("GET", "/health", timeout=timeout)
@@ -264,8 +404,16 @@ class XCTestClient:
         _, raw = self._request("POST", "/orientation", {"orientation": orientation})
         return json.loads(raw.decode("utf-8"))
 
-    def screenshot(self) -> bytes:
-        _, raw = self._request("GET", "/screenshot", timeout=15.0)
+    def screenshot(self, *, fmt: str = "png", quality: int = 80, scale: float = 1.0) -> bytes:
+        fmt_clean = (fmt or "png").strip().lower()
+        if fmt_clean not in ("png", "jpeg", "jpg"):
+            raise ValueError(f"Unsupported screenshot format: {fmt!r}")
+        scale_val = max(0.25, min(1.0, float(scale)))
+        q_val = max(20, min(98, int(quality)))
+        path = "/screenshot"
+        if fmt_clean != "png" or scale_val < 0.99:
+            path = f"/screenshot?format={fmt_clean}&quality={q_val}&scale={scale_val:.2f}"
+        _, raw = self._request("GET", path, timeout=15.0)
         return raw
 
     def shutdown(self):
@@ -273,6 +421,8 @@ class XCTestClient:
             self._request("POST", "/shutdown", {}, timeout=2.0)
         except (OSError, RuntimeError):
             pass
+        finally:
+            self.close()
 
 
 class XCTestRunnerProcess:
