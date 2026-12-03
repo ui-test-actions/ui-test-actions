@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       ios_tailscale_ip:
-        description: Physical iPhone Tailscale IPv4 address (100.x.x.x)
+        description: Optional Physical iPhone Tailscale IPv4 address (100.x.x.x); leave blank to auto-discover online iOS peer
         type: string
-        required: true
+        required: false
+        default: ''
       remote_pairing_port:
-        description: Optional dynamic RemotePairing TCP port (leave 0 to test Test 3B port 62078 first)
+        description: RemotePairing TCP port over Tailscale (default 49152)
         type: string
-        default: '0'
+        default: '49152'
 
 permissions:
   contents: read
@@ -25,7 +26,10 @@ jobs:
       - name: Mask device IP in workflow logs
         env:
           IOS_IP: ${{ inputs.ios_tailscale_ip }}
-        run: echo "::add-mask::$IOS_IP"
+        run: |
+          if [ -n "$IOS_IP" ]; then
+            echo "::add-mask::$IOS_IP"
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -45,16 +49,55 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:uita-ci
 
-      - name: Run Lockdown (:62078) + Heartbeat + Test 3B (CoreDeviceProxy) + RSD Discovery
+      - name: Resolve iPhone Tailscale peer & verify tailnet reachability (masked)
+        env:
+          INPUT_IOS_IP: ${{ inputs.ios_tailscale_ip }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, subprocess
+          raw = subprocess.check_output(["tailscale", "status", "--json"], text=True)
+          data = json.loads(raw)
+          peers = list((data.get("Peer") or {}).values())
+          ios_peers = [p for p in peers if str(p.get("OS") or "").lower() == "ios"]
+          ios_peers.sort(key=lambda p: (not bool(p.get("Online")), not bool(p.get("Active"))))
+          input_ip = os.environ.get("INPUT_IOS_IP", "").strip()
+          chosen = next((p for p in peers if input_ip and input_ip in (p.get("TailscaleIPs") or [])), None)
+          if chosen is None and ios_peers:
+              chosen = ios_peers[0]
+          ipv4 = input_ip
+          ipv6 = ""
+          if chosen:
+              for ip in (chosen.get("TailscaleIPs") or []):
+                  if "." in ip and not ipv4:
+                      ipv4 = ip
+                  elif ":" in ip and not ipv6:
+                      ipv6 = ip
+              for secret_name in (chosen.get("HostName"), chosen.get("DNSName")):
+                  if secret_name:
+                      print(f"::add-mask::{secret_name}")
+          if not ipv4:
+              raise SystemExit("No iOS peer Tailscale IPv4 found (and ios_tailscale_ip input was empty).")
+          print(f"::add-mask::{ipv4}")
+          if ipv6:
+              print(f"::add-mask::{ipv6}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"RESOLVED_IOS_IP={ipv4}\n")
+              fh.write(f"RESOLVED_IOS_IPV6={ipv6}\n")
+          proc = subprocess.run(["tailscale", "ping", "-c", "2", "--timeout=5s", ipv4], capture_output=True, text=True)
+          ping_summary = [m.group(1) for line in (proc.stdout + "\n" + proc.stderr).splitlines() if (m := re.search(r"(via\s+.+|timed out|error.+)", line, re.IGNORECASE))]
+          print(json.dumps({"ios_peer_count": len(ios_peers), "chosen_online": bool(chosen.get("Online")) if chosen else None, "ping_summary": ping_summary}, indent=2))
+          EOF
+
+      - name: Run RemotePairing (:49152) / Lockdown (:62078) + RSD Discovery
         env:
           UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}
-          IOS_IP: ${{ inputs.ios_tailscale_ip }}
           RP_PORT: ${{ inputs.remote_pairing_port }}
         run: |
           set -euo pipefail
           python3 scripts/qualify_physical_ios.py \
             --stage connectivity \
-            --vpn-host "$IOS_IP" \
+            --vpn-host "$RESOLVED_IOS_IP" \
+            --vpn-host-v6 "$RESOLVED_IOS_IPV6" \
             --remote-pairing-port "$RP_PORT" \
             --output-dir "$RUNNER_TEMP/ios-connectivity-evidence"
 

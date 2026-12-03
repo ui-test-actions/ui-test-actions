@@ -350,6 +350,66 @@ class TestIosRemoteDirectPairing(unittest.TestCase):
         self.assertEqual(ios_remote.classify_ios_remote_error("ApplicationVerificationFailed 0xe8008015")["code"], "signing_or_provisioning_failed")
         self.assertEqual(ios_remote.classify_ios_remote_error("Personalized Developer Disk Image missing")["code"], "ddi_unmounted")
 
+    def test_remote_pairing_plist_accepts_str_unlock_key_and_portable_host_identifier(self):
+        # pymobiledevice3 11.x writes remote_unlock_host_key as base64 str or "" (when unsupported),
+        # and setup_ios_physical_creds.py adds host_identifier for cross-host CI portability.
+        for unlock_val in ("YmFzZTY0aG9zdGtleQ==", "", b"\x01" * 32):
+            rp = plistlib.dumps(
+                {
+                    "public_key": b"\xaa" * 32,
+                    "private_key": b"\xbb" * 32,
+                    "remote_unlock_host_key": unlock_val,
+                    "host_identifier": "12345678-1234-5678-1234-567812345678",
+                }
+            )
+            parsed = ios_remote.IosPairingRecordStore.validate_remote_pairing_plist(rp)
+            self.assertEqual(parsed["host_identifier"], "12345678-1234-5678-1234-567812345678")
+
+        # Still rejects wrong key sizes and Lockdown plists.
+        with self.assertRaises(ValueError):
+            ios_remote.IosPairingRecordStore.validate_remote_pairing_plist(
+                plistlib.dumps({"public_key": b"short", "private_key": b"\xbb" * 32, "remote_unlock_host_key": ""})
+            )
+
+    def test_qualify_physical_ios_sanitizers_never_leak_secrets(self):
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "qualify_physical_ios.py"
+        spec = importlib.util.spec_from_file_location("qualify_physical_ios", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        meta = mod._summarize_pair_record_metadata(
+            {
+                "HostID": "12345678-1234-5678-1234-567812345678",
+                "SystemBUID": "87654321-4321-8765-4321-876543218765",
+                "HostPrivateKey": b"-----BEGIN PRIVATE KEY-----\nTOPSECRET\n-----END PRIVATE KEY-----\n",
+                "EscrowBag": b"secret-escrow-bytes",
+                "WiFiMACAddress": "aa:bb:cc:dd:ee:ff",
+            }
+        )
+        serialized = json.dumps(meta)
+        self.assertNotIn("TOPSECRET", serialized)
+        self.assertNotIn("secret-escrow-bytes", serialized)
+        self.assertNotIn("12345678-1234-5678", serialized)
+        self.assertTrue(meta["host_id_valid_uuid"])
+        self.assertTrue(meta["has_escrow_bag"])
+
+        sanitized = mod._sanitize_plist_response(
+            {
+                "Request": "StartSession",
+                "SessionID": "SUPER-SECRET-SESSION-ID",
+                "EnableSessionSSL": True,
+                "DeviceName": "Personal iPhone",
+            }
+        )
+        self.assertNotIn("SUPER-SECRET-SESSION-ID", json.dumps(sanitized))
+        self.assertNotIn("Personal iPhone", json.dumps(sanitized))
+        self.assertTrue(sanitized["has_session_id"])
+        self.assertTrue(sanitized["EnableSessionSSL"])
+        self.assertEqual(mod.DEFAULT_REMOTE_PAIRING_PORT, 49152)
+
 
 class TestArchitectureELocalConnector(unittest.TestCase):
     def test_local_connector_rpc_artifact_stream_takeover_and_revoke(self):
