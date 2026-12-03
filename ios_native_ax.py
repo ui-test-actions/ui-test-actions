@@ -479,6 +479,7 @@ class RemoteAXServiceClient:
         self._subscribed: bool = False
         self._rpc_lock = asyncio.Lock()
         self.device_api_version: int | None = None
+        self._cached_root: tuple[int, dict[str, Any]] | None = None
 
     @staticmethod
     def resolve_service_port(rsd: Any) -> int:
@@ -554,6 +555,7 @@ class RemoteAXServiceClient:
             raise
 
     async def close(self) -> None:
+        self._cached_root = None
         dtx, self._dtx = self._dtx, None
         conn, self._conn = self._conn, None
         subscribed, self._subscribed = self._subscribed, False
@@ -596,6 +598,7 @@ class RemoteAXServiceClient:
             attribute_type=attribute_type,
         )
         eff_timeout = float(timeout_s or self.rpc_timeout_s)
+        self._rx_bytes = 0
         unsolicited_count = 0
         try:
             async with asyncio.timeout(eff_timeout):
@@ -637,12 +640,27 @@ class RemoteAXServiceClient:
                 await self.connect()
 
             t_root = time.monotonic()
+            root_bytes = 0
+            root_token: dict[str, Any] | None = None
+            used_cached_root = False
             if pid is not None and int(pid) > 0:
-                root_reply, root_bytes = await self._send_ax_request(
-                    1,
-                    {"pid": int(pid)},
-                    timeout_s=timeout_s,
-                )
+                want_pid = int(pid)
+                if self._cached_root is not None and self._cached_root[0] == want_pid:
+                    root_token = self._cached_root[1]
+                    used_cached_root = True
+                else:
+                    root_reply, root_bytes = await self._send_ax_request(
+                        1,
+                        {"pid": want_pid},
+                        timeout_s=timeout_s,
+                    )
+                    cand = root_reply.get("resultData")
+                    if not isinstance(cand, dict):
+                        raise RuntimeError(
+                            f"remoteAXService failed to resolve app handle (error={root_reply.get('error')!r})."
+                        )
+                    root_token = cand
+                    self._cached_root = (want_pid, root_token)
             elif hit_test_point is not None:
                 hit_reply, hit_bytes = await self._send_ax_request(
                     6,
@@ -652,21 +670,23 @@ class RemoteAXServiceClient:
                 hit_token = hit_reply.get("resultData")
                 if not isinstance(hit_token, dict) or not int(hit_token.get("pid") or 0):
                     raise RuntimeError("remoteAXService hit-test did not resolve an active app PID.")
+                hit_pid = int(hit_token["pid"])
                 root_reply, app_bytes = await self._send_ax_request(
                     1,
-                    {"pid": int(hit_token["pid"])},
+                    {"pid": hit_pid},
                     timeout_s=timeout_s,
                 )
                 root_bytes = hit_bytes + app_bytes
+                cand = root_reply.get("resultData")
+                if not isinstance(cand, dict):
+                    raise RuntimeError(
+                        f"remoteAXService failed to resolve app handle (error={root_reply.get('error')!r})."
+                    )
+                root_token = cand
+                self._cached_root = (hit_pid, root_token)
             else:
                 raise ValueError("snapshot_app requires a positive pid or hit_test_point.")
             resolve_root_ms = round((time.monotonic() - t_root) * 1000.0, 1)
-
-            root_token = root_reply.get("resultData")
-            if not isinstance(root_token, dict):
-                raise RuntimeError(
-                    f"remoteAXService failed to resolve app handle (error={root_reply.get('error')!r})."
-                )
 
             t_snap = time.monotonic()
             snap_params = {
@@ -686,10 +706,36 @@ class RemoteAXServiceClient:
                 attribute_type=52,
                 timeout_s=timeout_s,
             )
+            snapshot_obj = snap_reply.get("resultData")
+            # If a cached PID handle went stale (e.g. app restarted with same PID), re-resolve once cleanly.
+            if used_cached_root and not isinstance(snapshot_obj, dict) and pid is not None and int(pid) > 0:
+                self._cached_root = None
+                t_re = time.monotonic()
+                root_reply, root_bytes = await self._send_ax_request(
+                    1,
+                    {"pid": int(pid)},
+                    timeout_s=timeout_s,
+                )
+                resolve_root_ms = round((time.monotonic() - t_re) * 1000.0, 1)
+                cand = root_reply.get("resultData")
+                if not isinstance(cand, dict):
+                    raise RuntimeError(
+                        f"remoteAXService failed to re-resolve app handle (error={root_reply.get('error')!r})."
+                    )
+                root_token = cand
+                self._cached_root = (int(pid), root_token)
+                t_snap = time.monotonic()
+                snap_reply, snap_bytes = await self._send_ax_request(
+                    2,
+                    snap_params,
+                    translation=root_token,
+                    attribute_type=52,
+                    timeout_s=timeout_s,
+                )
+                snapshot_obj = snap_reply.get("resultData")
             snapshot_rpc_ms = round((time.monotonic() - t_snap) * 1000.0, 1)
 
             t_dec = time.monotonic()
-            snapshot_obj = snap_reply.get("resultData")
             nodes = normalize_ax_snapshot_tree(
                 snapshot_obj,
                 root_token,
@@ -698,7 +744,6 @@ class RemoteAXServiceClient:
             )
             decode_ms = round((time.monotonic() - t_dec) * 1000.0, 1)
 
-            # Optional root recheck (confirm target app stayed live across the snapshot)
             resolved_pid = int(root_token.get("pid") or (pid or 0))
             resolved_bundle = bundle_id or (nodes[0].get("bundle_id") if nodes else "") or ""
 
@@ -713,6 +758,7 @@ class RemoteAXServiceClient:
                 "nodes": nodes,
                 "performance": {
                     "resolve_root_ms": resolve_root_ms,
+                    "used_cached_root": used_cached_root,
                     "snapshot_rpc_ms": snapshot_rpc_ms,
                     "decode_ms": decode_ms,
                     "total_ms": round((time.monotonic() - t_total) * 1000.0, 1),
