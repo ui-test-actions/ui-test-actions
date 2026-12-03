@@ -219,12 +219,18 @@ jobs:
               fh.write(f"RESOLVED_IOS_IPV6={ipv6}\n")
 
           # Warm up Tailscale path negotiation (up to 4 probes) & inspect Direct vs DERP status
+          # Strictly sanitize output to path type + relay region + latency ONLY (never log peer public IP/port).
           ping_proc = subprocess.run(["tailscale", "ping", "-c", "4", "--timeout=5s", ipv4], capture_output=True, text=True)
-          ping_summary = [
-              m.group(1)
-              for line in (ping_proc.stdout + "\n" + ping_proc.stderr).splitlines()
-              if (m := re.search(r"(via\s+.+|timed out|error.+)", line, re.IGNORECASE))
-          ]
+          ping_summary = []
+          for line in (ping_proc.stdout + "\n" + ping_proc.stderr).splitlines():
+              if m_derp := re.search(r"via\s+DERP\(([a-z0-9_-]{1,16})\)\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
+                  ping_summary.append(f"via DERP({m_derp.group(1)}) in {m_derp.group(2)}")
+              elif m_dir := re.search(r"via\s+[^\s]+\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
+                  ping_summary.append(f"direct in {m_dir.group(1)}")
+              elif re.search(r"timed out", line, re.IGNORECASE):
+                  ping_summary.append("timed out")
+              elif re.search(r"\berror\b", line, re.IGNORECASE):
+                  ping_summary.append("error")
           netcheck = {}
           nc_proc = subprocess.run(["tailscale", "netcheck", "--format=json"], capture_output=True, text=True)
           if nc_proc.returncode == 0:
@@ -454,18 +460,27 @@ jobs:
           PY
           rm -rf "$RUNNER_TEMP/ios-signing"
 
-      - name: Upload sanitized iOS qualification evidence
+      - name: Upload sanitized iOS qualification report (JSON & redacted syslog)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: physical-ios-qualification-stage-${{ inputs.stage }}
+          name: physical-ios-qualification-report-stage-${{ inputs.stage }}
           path: |
             ${{ runner.temp }}/ios-evidence/ios-qualification-report.json
+            ${{ runner.temp }}/ios-evidence/ios-syslog-sample.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload verified iOS fixture screenshots (success only)
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: physical-ios-qualification-screenshots-stage-${{ inputs.stage }}
+          path: |
             ${{ runner.temp }}/ios-evidence/ios-stage-b-screenshot.png
             ${{ runner.temp }}/ios-evidence/ios-stage-c-after.png
             ${{ runner.temp }}/ios-evidence/ios-stage-c-after-half.jpg
             ${{ runner.temp }}/ios-evidence/ios-native-coredevice-screenshot.png
-            ${{ runner.temp }}/ios-evidence/ios-syslog-sample.txt
           if-no-files-found: warn
           retention-days: 14
 

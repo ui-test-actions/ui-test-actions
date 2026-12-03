@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import http.server
+import io
 import json
 from pathlib import Path
 import plistlib
 import socket
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 import zipfile
@@ -460,6 +463,7 @@ class TestV51IosImprovements(unittest.TestCase):
                 await w.wait_closed()
             except OSError:
                 pass
+            await asyncio.sleep(0)
 
         asyncio.run(_run())
 
@@ -505,6 +509,142 @@ class TestV51IosImprovements(unittest.TestCase):
             i2 = store.restore_bundle(fix_only["bundle_b64"])
             self.assertIsNone(i2["runner_profile_path"])
             self.assertIsNone(store.runner_profile_path)
+
+    def test_ios_remote_client_stages_in_isolated_home_without_touching_operator_home(self):
+        udid = "00008140-0011223344556677"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            operator_home = td_path / "operator_pmd3_home"
+            operator_home.mkdir()
+            existing_personal = operator_home / f"remote_{udid}.plist"
+            existing_personal.write_bytes(b"PERSONAL-OPERATOR-RECORD")
+
+            rp_src = td_path / f"remote_{udid}.plist"
+            rp_src.write_bytes(
+                plistlib.dumps({
+                    "public_key": b"A" * 32,
+                    "private_key": b"B" * 32,
+                    "host_identifier": "12345678-1234-1234-1234-1234567890AB",
+                })
+            )
+            fake_common = types.ModuleType("pymobiledevice3.common")
+            fake_common.get_home_folder = lambda: operator_home
+            fake_pair = types.ModuleType("pymobiledevice3.pair_records")
+            fake_pair.PAIRING_RECORD_EXT = "plist"
+            fake_pair.get_remote_pairing_record_filename = lambda u: f"remote_{u}"
+            fake_pmd3 = types.ModuleType("pymobiledevice3")
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "pymobiledevice3": fake_pmd3,
+                    "pymobiledevice3.common": fake_common,
+                    "pymobiledevice3.pair_records": fake_pair,
+                },
+            ):
+                with ios_remote.IosPairingRecordStore() as pstore:
+                    bundle = ios_remote.IosPairingRecordStore.export_bundle(
+                        udid=udid, remote_pairing_plist_path=rp_src
+                    )
+                    pstore.restore_bundle(bundle)
+                    with ios_remote.IosRemoteClient(
+                        udid=udid, vpn_host="10.0.0.5", pairing_store=pstore, transport="direct"
+                    ) as client:
+                        staged = client.stage_remote_pairing_for_pmd3()
+                        self.assertIsNotNone(staged)
+                        self.assertNotEqual(staged.parent.resolve(), operator_home.resolve())
+                        self.assertEqual(fake_common.get_home_folder().resolve(), staged.parent.resolve())
+                        # Operator's personal file must remain untouched!
+                        self.assertEqual(existing_personal.read_bytes(), b"PERSONAL-OPERATOR-RECORD")
+                    # After close, isolated staging dir is cleaned up and operator home is restored & intact!
+                    self.assertFalse(staged.exists())
+                    self.assertEqual(fake_common.get_home_folder().resolve(), operator_home.resolve())
+                    self.assertEqual(existing_personal.read_bytes(), b"PERSONAL-OPERATOR-RECORD")
+
+    def test_isolated_pmd3_home_folder_non_blocking_conflict_check(self):
+        with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
+            with ios_remote.isolated_pmd3_home_folder(Path(td1)) as p1:
+                # Re-entering with same dir succeeds
+                with ios_remote.isolated_pmd3_home_folder(Path(td1)) as p1_again:
+                    self.assertEqual(p1, p1_again)
+                # Overlapping different dir raises immediately instead of deadlocking
+                with self.assertRaises(RuntimeError):
+                    with ios_remote.isolated_pmd3_home_folder(Path(td2)):
+                        pass
+
+    def test_wizard_accepts_transport_alias_and_emits_runner_ipa_in_hybrid_snippet(self):
+        snippet_hybrid = ios_setup_wizard.render_workflow_snippet(
+            connectivity="ikev2",
+            repo="owner/private-repo",
+            env_name="ios-physical-device",
+            use_signing_bundle=True,
+            native_runner_free=False,
+        )
+        self.assertIn("--runner-ipa", snippet_hybrid)
+        self.assertIn("--transport ikev2", snippet_hybrid)
+
+        snippet_native = ios_setup_wizard.render_workflow_snippet(
+            connectivity="direct",
+            repo="owner/private-repo",
+            env_name="ios-physical-device",
+            use_signing_bundle=False,
+            native_runner_free=True,
+        )
+        self.assertIn("--stage native", snippet_native)
+        self.assertNotIn("--runner-ipa", snippet_native)
+
+        # Verify CLI parser accepts --transport alias
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = ios_setup_wizard.main(["--mode", "preflight", "--transport", "ikev2"])
+        self.assertEqual(rc, 0)
+
+    def test_ax_audit_omits_raw_captions_by_default_and_matches_markers(self):
+        class _FakeItem:
+            def __init__(self, caption: str):
+                self.caption = caption
+                self.spoken_description = caption
+                self.estimated_uid = "uid-1"
+
+        class _FakeAudit:
+            def __init__(self, _rsd):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+            async def iter_elements(self):
+                yield _FakeItem("BEFORE · Ready for input")
+                yield _FakeItem("Private SMS notification")
+
+        fake_mod = types.ModuleType("pymobiledevice3.services.accessibilityaudit")
+        fake_mod.AccessibilityAudit = _FakeAudit
+        fake_svcs = types.ModuleType("pymobiledevice3.services")
+        fake_pmd3 = types.ModuleType("pymobiledevice3")
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "pymobiledevice3": fake_pmd3,
+                "pymobiledevice3.services": fake_svcs,
+                "pymobiledevice3.services.accessibilityaudit": fake_mod,
+            },
+        ):
+            sess = ios_native_driver.NativeIos27Session(object())
+            res = asyncio.run(
+                sess.inspect_accessibility_audit(
+                    max_elements=5,
+                    timeout_s=2.0,
+                    expected_markers=("BEFORE",),
+                )
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["raw_captions_omitted"])
+            self.assertTrue(res["fixture_marker_verified"])
+            self.assertNotIn("elements", res)
+            self.assertNotIn("Private SMS", json.dumps(res))
 
 
 if __name__ == "__main__":

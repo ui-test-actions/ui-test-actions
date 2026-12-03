@@ -181,6 +181,9 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
 
 
 _PMD3_HOME_LOCK = threading.Lock()
+_PMD3_HOME_REFCOUNT = 0
+_PMD3_HOME_ACTIVE_DIR: Path | None = None
+_PMD3_HOME_PATCHED: list[tuple[Any, str, Any]] = []
 
 
 @contextmanager
@@ -188,34 +191,54 @@ def isolated_pmd3_home_folder(work_dir: Path) -> Iterator[Path]:
     """Isolate `pymobiledevice3.common.get_home_folder()` to an ephemeral per-run directory.
 
     Prevents pairing and CI consumers from overwriting, reading, or wiping the operator's personal
-    `~/.local/share/pymobiledevice3/remote_<UDID>.plist` or racing across concurrent runs.
+    `~/.local/share/pymobiledevice3/remote_<UDID>.plist`. Uses a ref-counted short critical section
+    (never holding the lock across `yield`) so overlapping async tasks on the same event loop
+    fail fast on conflicting directories instead of deadlocking.
     """
+    global _PMD3_HOME_REFCOUNT, _PMD3_HOME_ACTIVE_DIR, _PMD3_HOME_PATCHED
     target = Path(work_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)
     with suppress(OSError):
         os.chmod(target, 0o700)
 
-    patched: list[tuple[Any, str, Any]] = []
     with _PMD3_HOME_LOCK:
-        for mod_name in (
-            "pymobiledevice3.common",
-            "pymobiledevice3.remote.userspace_tunnel",
-            "pymobiledevice3.remote.tunnel_service",
-            "pymobiledevice3.pair_records",
-        ):
-            mod = __import__("sys").modules.get(mod_name)
-            if mod is None:
-                with suppress(Exception):
-                    mod = __import__(mod_name, fromlist=["get_home_folder"])
-            if mod is not None and hasattr(mod, "get_home_folder"):
-                patched.append((mod, "get_home_folder", getattr(mod, "get_home_folder")))
-                setattr(mod, "get_home_folder", lambda _t=target: _t)
-        try:
-            yield target
-        finally:
-            for mod, attr, orig in reversed(patched):
-                with suppress(Exception):
-                    setattr(mod, attr, orig)
+        if _PMD3_HOME_REFCOUNT > 0:
+            if _PMD3_HOME_ACTIVE_DIR != target:
+                raise RuntimeError(
+                    "Conflicting simultaneous isolated_pmd3_home_folder() directories "
+                    f"(active={_PMD3_HOME_ACTIVE_DIR}, requested={target})."
+                )
+            _PMD3_HOME_REFCOUNT += 1
+        else:
+            patched: list[tuple[Any, str, Any]] = []
+            for mod_name in (
+                "pymobiledevice3.common",
+                "pymobiledevice3.remote.userspace_tunnel",
+                "pymobiledevice3.remote.tunnel_service",
+                "pymobiledevice3.pair_records",
+            ):
+                mod = __import__("sys").modules.get(mod_name)
+                if mod is None:
+                    with suppress(Exception):
+                        mod = __import__(mod_name, fromlist=["get_home_folder"])
+                if mod is not None and hasattr(mod, "get_home_folder"):
+                    patched.append((mod, "get_home_folder", getattr(mod, "get_home_folder")))
+                    setattr(mod, "get_home_folder", lambda _t=target: _t)
+            _PMD3_HOME_PATCHED = patched
+            _PMD3_HOME_ACTIVE_DIR = target
+            _PMD3_HOME_REFCOUNT = 1
+
+    try:
+        yield target
+    finally:
+        with _PMD3_HOME_LOCK:
+            _PMD3_HOME_REFCOUNT = max(0, _PMD3_HOME_REFCOUNT - 1)
+            if _PMD3_HOME_REFCOUNT == 0:
+                for mod, attr, orig in reversed(_PMD3_HOME_PATCHED):
+                    with suppress(Exception):
+                        setattr(mod, attr, orig)
+                _PMD3_HOME_PATCHED = []
+                _PMD3_HOME_ACTIVE_DIR = None
 
 
 def decide_runner_reuse(
@@ -866,28 +889,55 @@ class IosRemoteClient:
         self.tunnel_info: IosTunnelInfo | None = None
         self._tunnel_proc: subprocess.Popen | None = None
         self._staged_pmd3_rp_path: Path | None = None
+        self._pmd3_home_ctx: Any = None
+        self._owned_pmd3_home_dir: Path | None = None
 
     def stage_remote_pairing_for_pmd3(self) -> Path | None:
-        """Stage `remote_<UDID>.plist` into `pymobiledevice3`'s home folder with `0o600` permissions."""
+        """Stage `remote_<UDID>.plist` inside an isolated ephemeral `pymobiledevice3` home folder.
+
+        Never writes to, overwrites, or deletes files in the operator's personal
+        `~/.local/share/pymobiledevice3` directory.
+        """
         if not self.pairing_store or not self.pairing_store.remote_pairing_plist_path:
             return None
         src = self.pairing_store.remote_pairing_plist_path
         if not src.is_file():
             return None
         try:
-            from pymobiledevice3.common import get_home_folder
             from pymobiledevice3.pair_records import PAIRING_RECORD_EXT, get_remote_pairing_record_filename
 
-            pmd3_dir = Path(get_home_folder())
             filename = f"{get_remote_pairing_record_filename(self.udid)}.{PAIRING_RECORD_EXT}"
         except Exception:
-            pmd3_dir = Path.home() / ".pymobiledevice3"
             filename = f"remote_{self.udid}.plist"
-        pmd3_dir.mkdir(parents=True, exist_ok=True)
-        with suppress(OSError):
-            os.chmod(pmd3_dir, 0o700)
-        dest = pmd3_dir / filename
-        dest.write_bytes(src.read_bytes())
+
+        if self._pmd3_home_ctx is None:
+            # Prefer a dedicated private temp directory so even repeated calls never touch user home.
+            stage_dir = Path(tempfile.mkdtemp(prefix="uita-pmd3-home-"))
+            with suppress(OSError):
+                os.chmod(stage_dir, 0o700)
+            ctx = isolated_pmd3_home_folder(stage_dir)
+            try:
+                ctx.__enter__()
+            except Exception:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                raise
+            self._pmd3_home_ctx = ctx
+            self._owned_pmd3_home_dir = stage_dir
+        assert self._owned_pmd3_home_dir is not None
+        dest = self._owned_pmd3_home_dir / filename
+        if dest.exists():
+            _secure_wipe_file(dest)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(dest), flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(src.read_bytes())
+        except Exception:
+            with suppress(OSError):
+                dest.unlink(missing_ok=True)
+            raise
         with suppress(OSError):
             os.chmod(dest, 0o600)
         self._staged_pmd3_rp_path = dest
@@ -1159,6 +1209,18 @@ class IosRemoteClient:
         self._staged_pmd3_rp_path = None
         if staged is not None and staged.is_file():
             _secure_wipe_file(staged)
+        ctx = self._pmd3_home_ctx
+        self._pmd3_home_ctx = None
+        if ctx is not None:
+            with suppress(Exception):
+                ctx.__exit__(None, None, None)
+        owned_dir = self._owned_pmd3_home_dir
+        self._owned_pmd3_home_dir = None
+        if owned_dir is not None and owned_dir.is_dir():
+            for p in owned_dir.rglob("*"):
+                if p.is_file():
+                    _secure_wipe_file(p)
+            shutil.rmtree(owned_dir, ignore_errors=True)
 
     def __enter__(self) -> "IosRemoteClient":
         return self

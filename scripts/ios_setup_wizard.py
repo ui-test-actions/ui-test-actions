@@ -330,23 +330,42 @@ def render_workflow_snippet(
 
     stage = "native" if native_runner_free else "all"
     transport = "tailscale" if connectivity == "tailscale-oidc" else connectivity
-    lines.extend([
-        "      - name: Run physical iPhone automation",
-        "        env:",
-        "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
-        "          IOS_DEVICE_IP: ${{ vars.IOS_DEVICE_IP }}",
-        "          TARGET_BUNDLE_ID: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
-    ])
-    if use_signing_bundle and not native_runner_free:
-        lines.append("          UITA_IOS_SIGNING_BUNDLE: ${{ secrets.UITA_IOS_SIGNING_BUNDLE }}")
-    lines.extend([
-        "        run: |",
-        f"          python3 scripts/qualify_physical_ios.py --stage {stage} \\",
-        f"            --transport {transport} \\",
-        "            --vpn-host \"$IOS_DEVICE_IP\" \\",
-        "            --target-bundle-id \"$TARGET_BUNDLE_ID\" \\",
-        "            --reuse-runner --output-dir \"$RUNNER_TEMP/ios-evidence\"",
-    ])
+    if native_runner_free:
+        lines.extend([
+            "      - name: Run runner-free native iOS 27 automation",
+            "        env:",
+            "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
+            "          IOS_DEVICE_IP: ${{ vars.IOS_DEVICE_IP }}",
+            "          TARGET_BUNDLE_ID: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
+            "        run: |",
+            f"          python3 scripts/qualify_physical_ios.py --stage {stage} \\",
+            f"            --transport {transport} \\",
+            "            --vpn-host \"$IOS_DEVICE_IP\" \\",
+            "            --target-bundle-id \"$TARGET_BUNDLE_ID\" \\",
+            "            --wan-pytcp-tuning --output-dir \"$RUNNER_TEMP/ios-evidence\"",
+        ])
+    else:
+        lines.extend([
+            "      # For full Stage C (XCTestRunner) with automatic signing-bundle import & runner build,",
+            "      # prefer `.github/workflows/qualify-physical-ios.yml`, or build the runner IPA first:",
+            "      - name: Run physical iPhone hybrid XCTest automation",
+            "        env:",
+            "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
+            "          IOS_DEVICE_IP: ${{ vars.IOS_DEVICE_IP }}",
+            "          TARGET_BUNDLE_ID: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
+            "          RUNNER_IPA: ${{ env.RUNNER_IPA }} # path to signed UitaRunnerUITests-Runner.ipa from scripts/build_ios_xctest_device.sh",
+        ])
+        if use_signing_bundle:
+            lines.append("          UITA_IOS_SIGNING_BUNDLE: ${{ secrets.UITA_IOS_SIGNING_BUNDLE }}")
+        lines.extend([
+            "        run: |",
+            f"          python3 scripts/qualify_physical_ios.py --stage {stage} \\",
+            f"            --transport {transport} \\",
+            "            --vpn-host \"$IOS_DEVICE_IP\" \\",
+            "            --target-bundle-id \"$TARGET_BUNDLE_ID\" \\",
+            "            --runner-ipa \"$RUNNER_IPA\" \\",
+            "            --reuse-runner --wan-pytcp-tuning --output-dir \"$RUNNER_TEMP/ios-evidence\"",
+        ])
     return "\n".join(lines)
 
 
@@ -362,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--connectivity",
+        "--transport",
+        dest="connectivity",
         choices=("direct", "ikev2", "wireguard", "ssh-tunnel", "tailscale-oidc"),
         default="direct",
         help="Target connectivity mode for generated CI guidance (default: direct — zero Tailscale)",
@@ -509,10 +530,11 @@ def main(argv: list[str] | None = None) -> int:
             ]
             if args.allow_public_repo:
                 sign_argv.append("--allow-public-repo")
-            rc_sign = setup_ios_signing_creds.main(sign_argv)
+            actual_sign_secrets: list[str] = []
+            rc_sign = setup_ios_signing_creds.main(sign_argv, uploaded_out=actual_sign_secrets)
             if rc_sign != 0:
                 raise RuntimeError(f"Signing credential upload failed (exit code {rc_sign}).")
-            uploaded_secrets.append("UITA_IOS_SIGNING_BUNDLE")
+            uploaded_secrets.extend(actual_sign_secrets or ["UITA_IOS_SIGNING_BUNDLE"])
 
     snippet = render_workflow_snippet(
         connectivity=args.connectivity,

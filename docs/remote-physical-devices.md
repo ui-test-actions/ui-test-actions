@@ -37,6 +37,12 @@ All physical iOS measurements below were executed on **GitHub-hosted `macos-15` 
 | **HTTP/1.1 Keep-Alive connection reuse** | `0` (new TCP/req) | **`8`** reused (`1` opened) | **`8`** (scenario) / **`42`** (15-iter stress) | Persistent pool verified |
 | **Equivalent Stage A + B + C total runtime** | `164,875 ms` (`164.9 s`) | `136,064 ms` *(excl. native)* | **`63,007 ms` (`63.0 s`)** *(excl. native + stress)* | **2.62× faster end-to-end** |
 
+### Workflow Run Outcomes & Transparency
+
+- **Run `47187338563` (`v5.0.0` baseline):** All stages passed end-to-end (`164.9 s`, `93.16 s` cold runner install).
+- **Run `47205234084` (`v5.1.0` cold):** Stage A, Stage B, and Stage C all passed (`26.98 s` cold runner install, `899 ms` `type_text`, `8` Keep-Alive reuses); `stage_native` failed due to upstream `pymobiledevice3` `FIRST_REPLY_TIMEOUT=3s` (fixed in `1e5109a`) and artifact upload failed before macOS DHCP DNS restoration (fixed in `062b786`).
+- **Run `47206896499` (`v5.1.0` warm + native + 15-iter stress):** The entire qualification step passed (`ok: true`) across Stage A, Stage B, Native iOS 27 CoreDevice, Stage C warm runner reuse (`0.0 ms` reinstall, `rsd_encrypted_in_tunnel_loopback`), and 15-iteration stress (`0/15` failures); artifact upload failed before the macOS DHCP DNS restoration fix (`062b786`), which was subsequently verified on Run `47208447483` (`Artifact ID 15774773282` uploaded cleanly).
+
 ### Long-Running Physical iPhone Stability Stress Test (Run `47206896499`)
 
 15 consecutive iterations of `snapshot` + interactive `tap` + periodic `0.5× JPEG screenshot` + periodic fresh-client `reconnect` over `rsd_encrypted_in_tunnel_loopback` (`DERP(lhr)` `310–423 ms`):
@@ -100,7 +106,7 @@ python3 scripts/ios_setup_wizard.py \
   --mode wireless \
   --repo owner/private-qualification-repo \
   --env ios-physical-device \
-  --transport ikev2
+  --connectivity ikev2
 
 # 2. iOS <=26 cross-platform USB pairing (macOS, Windows, or Linux)
 python3 scripts/ios_setup_wizard.py \

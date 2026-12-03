@@ -657,7 +657,7 @@ def _upload_secret(repo: str, env_name: str, secret_name: str, value: str) -> No
     subprocess.run(cmd, input=value, text=True, check=True, stdout=subprocess.DEVNULL)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, uploaded_out: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Prepare, validate, and upload Apple Development signing secrets (Free Personal Team OR Paid Developer)."
     )
@@ -875,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
                     "APPLE_FIXTURE_PROFILE_B64",
                     "APPLE_RUNNER_PROFILE_B64",
                 ]
+            if uploaded_out is not None:
+                uploaded_out.extend(uploaded)
             print(
                 json.dumps(
                     {

@@ -349,7 +349,7 @@ class RsdLoopbackForwarder:
             elif remote_writer is not None:
                 with suppress(Exception):
                     remote_writer.close()
-            with suppress(Exception):
+            with suppress(BaseException):
                 local_writer.close()
                 await asyncio.wait_for(local_writer.wait_closed(), timeout=1.0)
 
@@ -368,6 +368,7 @@ class RsdLoopbackForwarder:
         if srv is not None:
             with suppress(Exception):
                 await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
+        await asyncio.sleep(0)
         self.local_port = 0
 
     async def __aenter__(self) -> "RsdLoopbackForwarder":
@@ -505,34 +506,55 @@ class NativeIos27Session:
         *,
         max_elements: int = 25,
         timeout_s: float = 8.0,
+        include_raw_captions: bool = False,
+        expected_markers: tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """Diagnostic runner-free focus-walk via `AccessibilityAudit` (NOT a full atomic snapshot)."""
+        """Diagnostic runner-free focus-walk via `AccessibilityAudit` (NOT a full atomic snapshot).
+
+        Omits raw screen caption strings from the returned payload by default (`include_raw_captions=False`)
+        so routine CI reports never export unintended foreground notifications or banners.
+        """
         from pymobiledevice3.services.accessibilityaudit import AccessibilityAudit
 
         t0 = time.monotonic()
-        elements: list[dict[str, Any]] = []
+        raw_elements: list[dict[str, Any]] = []
         try:
             async with AccessibilityAudit(self.rsd) as audit:
                 async def _walk() -> None:
                     async for item in audit.iter_elements():
-                        elements.append({
+                        raw_elements.append({
                             "caption": getattr(item, "caption", None),
                             "spoken_description": getattr(item, "spoken_description", None),
                             "estimated_uid": getattr(item, "estimated_uid", None),
                         })
-                        if len(elements) >= max_elements:
+                        if len(raw_elements) >= max_elements:
                             break
 
                 with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(_walk(), timeout=timeout_s)
-            return {
-                "ok": len(elements) > 0,
+
+            combined_texts = [
+                f"{e.get('caption') or ''} {e.get('spoken_description') or ''}".lower()
+                for e in raw_elements
+            ]
+            matched_markers = [
+                m for m in expected_markers if any(m.lower() in txt for txt in combined_texts)
+            ]
+            out: dict[str, Any] = {
+                "ok": len(raw_elements) > 0,
                 "backend": "ax_audit_focus_walk",
                 "atomic_semantic_tree": False,
-                "element_count": len(elements),
-                "elements": elements,
+                "element_count": len(raw_elements),
+                "raw_captions_omitted": not include_raw_captions,
+                "caption_lengths": [len(str(e.get("caption") or "")) for e in raw_elements[:10]],
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
+            if expected_markers:
+                out["expected_markers_matched"] = matched_markers
+                out["fixture_marker_verified"] = len(matched_markers) > 0
+            if include_raw_captions:
+                out["elements"] = raw_elements
+            return out
         except Exception as exc:
             return {
                 "ok": False,

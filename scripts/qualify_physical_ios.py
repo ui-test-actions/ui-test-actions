@@ -211,18 +211,61 @@ async def _run_native_ios27_benchmark(
     }
 
     fg_pid: int | None = None
+    ax_precheck: dict[str, Any] | None = None
     if target_bid:
         try:
-            from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
+            from pymobiledevice3.services.dvt.instruments import device_info as dvt_device_info, dvt_provider, process_control
 
             async with dvt_provider.DvtProvider(rsd) as dvt_fg:
                 async with process_control.ProcessControl(dvt_fg) as pc_fg:
                     fg_pid = await asyncio.wait_for(pc_fg.launch(target_bid), timeout=20.0)
-            if not fg_pid or int(fg_pid) <= 0:
-                raise RuntimeError(f"Fixture launch returned invalid PID {fg_pid!r}")
-            await asyncio.sleep(0.8)
-            result["checks"]["fixture_foreground"] = {"ok": True, "bundle_id": target_bid, "pid": int(fg_pid)}
+                if not fg_pid or int(fg_pid) <= 0:
+                    raise RuntimeError(f"Fixture launch returned invalid PID {fg_pid!r}")
+                await asyncio.sleep(0.8)
+                # Verify the launched process is still alive in the device process table before capture/HID!
+                pid_alive = True
+                try:
+                    async with dvt_device_info.DeviceInfo(dvt_fg) as dinfo_svc:
+                        procs = await asyncio.wait_for(dinfo_svc.proclist(), timeout=10.0)
+                    if isinstance(procs, list) and procs:
+                        pid_alive = any(int(p.get("pid", -1)) == int(fg_pid) for p in procs if isinstance(p, dict))
+                except Exception:
+                    pid_alive = False
+                if not pid_alive:
+                    raise RuntimeError(f"Launched fixture PID {fg_pid} is not running in device proclist.")
+
+            # When running against the built-in LiveUIFixture and ax_audit is available, verify foreground
+            # accessibility content belongs to the fixture BEFORE any screenshot capture or HID dispatch!
+            fg_marker_verified: bool | None = None
+            if target_bid == "dev.uitest.fixture" and native.capabilities.get("ax_audit"):
+                ax_precheck = await native.inspect_accessibility_audit(
+                    max_elements=15,
+                    timeout_s=10.0,
+                    include_raw_captions=False,
+                    expected_markers=("BEFORE", "AFTER", "Swipe row", "Apply change"),
+                )
+                fg_marker_verified = bool(ax_precheck.get("fixture_marker_verified"))
+                if not fg_marker_verified:
+                    raise RuntimeError(
+                        "Foreground screen did not match LiveUIFixture markers in AccessibilityAudit; "
+                        "refusing runner-free screenshot and HID input to avoid touching an unintended app or system sheet."
+                    )
+
+            result["checks"]["fixture_foreground"] = {
+                "ok": True,
+                "bundle_id": target_bid,
+                "pid": int(fg_pid),
+                "pid_verified_alive": True,
+                "foreground_marker_verified": fg_marker_verified,
+            }
         except Exception as exc:
+            if fg_pid:
+                with suppress(Exception):
+                    from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
+
+                    async with dvt_provider.DvtProvider(rsd) as dvt_abort:
+                        async with process_control.ProcessControl(dvt_abort) as pc_abort:
+                            await asyncio.wait_for(pc_abort.kill(fg_pid), timeout=10.0)
             result["checks"]["fixture_foreground"] = {
                 "ok": False,
                 "bundle_id": target_bid,
@@ -327,9 +370,13 @@ async def _run_native_ios27_benchmark(
                     "error": redact_remote_secrets(f"{type(exc).__name__}: {exc}"),
                 }
 
-        # 5. Native AccessibilityAudit focus-walk (diagnostic — explicitly non-atomic)
-        if native.capabilities.get("ax_audit"):
-            ax_res = await native.inspect_accessibility_audit(max_elements=15, timeout_s=8.0)
+        # 5. Native AccessibilityAudit focus-walk (diagnostic — explicitly non-atomic; raw captions omitted)
+        if ax_precheck is not None:
+            result["checks"]["accessibility_audit_focus_walk"] = ax_precheck
+        elif native.capabilities.get("ax_audit"):
+            ax_res = await native.inspect_accessibility_audit(
+                max_elements=15, timeout_s=8.0, include_raw_captions=False
+            )
             result["checks"]["accessibility_audit_focus_walk"] = ax_res
     finally:
         if fg_pid:
