@@ -25,7 +25,6 @@ mkdir -p "$app"
 profile_plist="$out_dir/profile.plist"
 entitlements="$out_dir/entitlements.plist"
 security cms -D -i "$profile" > "$profile_plist"
-/usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$profile_plist" > "$entitlements"
 
 if [[ "$bundle_id" == "auto" ]]; then
   bundle_id="$(python3 - "$profile_plist" <<'PY'
@@ -44,6 +43,16 @@ else:
 PY
 )"
 fi
+
+# Materialize concrete entitlements (expands wildcard `<TeamID>.*` application-identifier -> `<TeamID>.<bundle_id>`)
+python3 - "$src/../.." "$profile_plist" "$bundle_id" "$entitlements" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+from scripts.setup_ios_signing_creds import materialize_entitlements_for_bundle
+out_bytes = materialize_entitlements_for_bundle(Path(sys.argv[2]).read_bytes(), sys.argv[3])
+Path(sys.argv[4]).write_bytes(out_bytes)
+PY
 
 cp "$src/Info.plist" "$app/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$app/Info.plist"

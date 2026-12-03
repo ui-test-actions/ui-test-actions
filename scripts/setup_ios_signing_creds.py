@@ -232,16 +232,124 @@ def validate_signing_pair(
     }
 
 
+def materialize_entitlements_for_bundle(profile_plist_bytes: bytes, bundle_id: str) -> bytes:
+    """Extract `<Entitlements>` from a decoded provisioning profile plist and expand wildcard
+    `application-identifier` / `keychain-access-groups` (`<TeamID>.*`) into concrete `<TeamID>.<bundle_id>`.
+
+    iOS AMFI rejects a literal `*` inside a signed binary's `application-identifier` entitlement,
+    so Paid Developer wildcard profiles MUST be materialized to concrete bundle IDs before `codesign`.
+    """
+    doc = plistlib.loads(profile_plist_bytes)
+    ent = dict(doc.get("Entitlements") or {})
+    team_ids = doc.get("TeamIdentifier") or []
+    team_id = str(team_ids[0]) if team_ids else str(ent.get("com.apple.developer.team-identifier") or "")
+    if not team_id:
+        raise ValueError("Provisioning profile is missing TeamIdentifier.")
+    clean_bid = bundle_id.strip()
+    if not clean_bid or "*" in clean_bid:
+        raise ValueError(f"Concrete bundle_id required for signing entitlements, got {bundle_id!r}.")
+
+    app_id = str(ent.get("application-identifier") or "")
+    if "*" in app_id:
+        prefix = app_id.split("*", 1)[0]
+        concrete_app_id = f"{team_id}.{clean_bid}"
+        if not concrete_app_id.startswith(prefix):
+            raise ValueError(
+                f"Bundle ID {clean_bid!r} ({concrete_app_id!r}) does not match provisioning profile pattern {app_id!r}."
+            )
+        ent["application-identifier"] = concrete_app_id
+    elif app_id and app_id != f"{team_id}.{clean_bid}":
+        raise ValueError(
+            f"Bundle ID {clean_bid!r} does not match explicit provisioning profile application-identifier {app_id!r}."
+        )
+
+    kag = ent.get("keychain-access-groups")
+    if isinstance(kag, list):
+        ent["keychain-access-groups"] = [
+            f"{team_id}.{clean_bid}" if isinstance(g, str) and "*" in g else g
+            for g in kag
+        ]
+
+    return plistlib.dumps(ent, fmt=plistlib.FMT_XML)
+
+
+def _extract_cert_ou_from_pem(cert_pem: bytes) -> str:
+    """Extract the true 10-char Apple Team ID from an X.509 certificate's Subject OU field.
+
+    Never relies on the parenthesized Member/Person ID at the end of the Subject CN.
+    """
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+
+        cert = x509.load_pem_x509_certificate(cert_pem)
+        ous = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+        if ous:
+            return str(ous[0].value).strip()
+    except Exception:
+        pass
+
+    if shutil.which("openssl"):
+        proc = subprocess.run(
+            ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
+            input=cert_pem,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            subj = proc.stdout.decode("utf-8", errors="replace")
+            m = re.search(r"(?:^|[,/\s])OU=([A-Za-z0-9]+)(?:[,/\s]|$)", subj)
+            if m:
+                return m.group(1).strip()
+    return ""
+
+
+def _keychain_cert_ous_by_sha1() -> dict[str, str]:
+    """Map uppercase 40-char SHA-1 fingerprints of macOS Keychain certs to their X.509 Subject OU."""
+    if not shutil.which("security"):
+        return {}
+    proc = subprocess.run(
+        ["security", "find-certificate", "-a", "-Z", "-p"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {}
+    mapping: dict[str, str] = {}
+    for blk in proc.stdout.split("SHA-1 hash: ")[1:]:
+        lines = blk.splitlines()
+        if not lines:
+            continue
+        sha1 = lines[0].strip().upper()
+        if not re.fullmatch(r"[0-9A-F]{40}", sha1) or sha1 in mapping:
+            continue
+        pem_start = blk.find("-----BEGIN CERTIFICATE-----")
+        pem_end = blk.find("-----END CERTIFICATE-----")
+        if pem_start >= 0 and pem_end > pem_start:
+            pem = (blk[pem_start : pem_end + len("-----END CERTIFICATE-----")] + "\n").encode("ascii", errors="ignore")
+            ou = _extract_cert_ou_from_pem(pem)
+            if ou:
+                mapping[sha1] = ou
+    return mapping
+
+
 def list_local_codesigning_identities() -> list[dict[str, str]]:
-    """List valid local macOS Keychain Apple Development identities (SHA-1 + name; never private keys)."""
+    """List valid local macOS Keychain Apple Development identities (SHA-1, CN, and true X.509 Subject OU Team ID)."""
     if not shutil.which("security"):
         return []
     proc = subprocess.run(
         ["security", "find-identity", "-v", "-p", "codesigning"],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        timeout=15,
         check=False,
     )
+    ou_by_sha1 = _keychain_cert_ous_by_sha1()
     out: list[dict[str, str]] = []
     seen: set[str] = set()
     for line in (proc.stdout or "").splitlines():
@@ -253,13 +361,50 @@ def list_local_codesigning_identities() -> list[dict[str, str]]:
             continue
         if any(tok in name for tok in ("Apple Development", "iPhone Developer")):
             seen.add(sha1)
-            team_m = re.search(r"\(([A-Z0-9]{10})\)\s*$", name)
+            cn_m = re.search(r"\(([A-Z0-9]{10})\)\s*$", name)
             out.append({
                 "sha1": sha1,
+                "sha1_prefix": sha1[:8],
                 "name": name,
-                "team_id": team_m.group(1) if team_m else "",
+                "team_id": ou_by_sha1.get(sha1, ""),
+                "cn_member_id": cn_m.group(1) if cn_m else "",
             })
     return out
+
+
+def resolve_signing_identity(
+    identities: list[dict[str, str]],
+    *,
+    cert_sha1: str = "",
+    team_id: str = "",
+) -> dict[str, str]:
+    """Resolve a single signing identity by full SHA-1 or unambiguous SHA-1 prefix and/or X.509 OU Team ID."""
+    want_sha1 = cert_sha1.strip().upper()
+    want_team = team_id.strip().upper()
+
+    matches = list(identities)
+    if want_sha1:
+        matches = [i for i in matches if i["sha1"].upper().startswith(want_sha1)]
+        if not matches:
+            raise RuntimeError(f"No valid local Apple Development certificate matches SHA-1/prefix {want_sha1!r}.")
+        if len(matches) > 1:
+            raise RuntimeError(f"Ambiguous certificate prefix {want_sha1!r} matched {len(matches)} identities; pass full SHA-1.")
+        if want_team and matches[0].get("team_id") and matches[0]["team_id"].upper() != want_team:
+            raise RuntimeError(
+                f"Certificate {matches[0]['sha1'][:8]} has X.509 OU Team ID {matches[0]['team_id']!r}, "
+                f"which does not match requested --team-id {want_team!r}."
+            )
+        return matches[0]
+
+    if want_team:
+        matches = [i for i in matches if (i.get("team_id") or "").upper() == want_team]
+        if not matches:
+            raise RuntimeError(
+                f"No valid local Apple Development certificate found with X.509 Subject OU Team ID {want_team!r}."
+            )
+    if not matches:
+        raise RuntimeError("No valid local Apple Development signing identity found in macOS Keychain.")
+    return matches[0]
 
 
 def scan_local_profiles(udid: str = "") -> list[dict[str, Any]]:
@@ -524,7 +669,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bundle-prefix", default="dev.uitest.personal", help="Unique reverse-DNS bundle prefix for --bootstrap-profiles")
     parser.add_argument("--fixture-profile", default="", help="Path to LiveUIFixture .mobileprovision (auto-detected if omitted)")
     parser.add_argument("--runner-profile", default="", help="Path to UitaRunnerUITests.xctrunner .mobileprovision (auto-detected if omitted)")
-    parser.add_argument("--cert-sha1", default="", help="Optional 40-char SHA-1 of Apple Development signing certificate")
+    parser.add_argument("--wildcard-only", action="store_true", help="Select only a wildcard (*) provisioning profile for both fixture and XCTestRunner")
+    parser.add_argument("--cert-sha1", default="", help="Optional 40-char SHA-1 or unambiguous prefix (e.g. BA9492A0) of Apple Development cert")
     parser.add_argument("--p12", default="", help="Optional existing .p12 path (skips Keychain export)")
     parser.add_argument("--p12-password-env", default="", help="Env var holding password for --p12 (never pass passwords on CLI)")
     parser.add_argument("--repo", default=DEFAULT_PRIVATE_REPO, help=f"Target GitHub repo (default: {DEFAULT_PRIVATE_REPO})")
@@ -580,53 +726,91 @@ def main(argv: list[str] | None = None) -> int:
                 f"REFUSED: Target repo {args.repo!r} is PUBLIC! Use private repo {DEFAULT_PRIVATE_REPO!r}."
             )
 
+        identities = list_local_codesigning_identities()
+        chosen_identity: dict[str, str] | None = None
+        if args.cert_sha1 or args.team_id:
+            chosen_identity = resolve_signing_identity(
+                identities,
+                cert_sha1=args.cert_sha1,
+                team_id=args.team_id,
+            )
+            chosen_sha1 = chosen_identity["sha1"]
+            effective_team_id = args.team_id.strip().upper() or (chosen_identity.get("team_id") or "").upper()
+        else:
+            chosen_sha1 = ""
+            effective_team_id = ""
+
         profiles = scan_local_profiles(args.udid)
+
+        def _profile_matches_filters(p: dict[str, Any], *, team_filter: str) -> bool:
+            if p["is_expired"] or not p["get_task_allow"]:
+                return False
+            if team_filter and (p.get("team_id") or "").upper() != team_filter:
+                return False
+            if chosen_sha1 and chosen_sha1 not in set(p.get("developer_cert_sha1s") or []):
+                return False
+            if args.wildcard_only and not p.get("is_wildcard"):
+                return False
+            return True
+
         if args.fixture_profile:
             fix_path = Path(args.fixture_profile).expanduser().resolve()
             fix_meta = parse_mobileprovision_bytes(fix_path.read_bytes(), source_path=fix_path)
         else:
             candidates = [
                 p for p in profiles
-                if not p["is_expired"]
-                and p["get_task_allow"]
-                and (not args.team_id or p["team_id"] == args.team_id)
+                if _profile_matches_filters(p, team_filter=effective_team_id)
                 and not str(p["bundle_id"]).endswith(".xctrunner")
             ]
+            # Prefer wildcard Paid profile with longest remaining validity when available
+            candidates.sort(
+                key=lambda p: (not bool(p.get("is_wildcard")), -(p.get("days_remaining") or 0.0))
+            )
             if not candidates:
-                raise RuntimeError("No matching non-expired fixture .mobileprovision found. Run --bootstrap-profiles or pass --fixture-profile.")
+                raise RuntimeError(
+                    "No matching non-expired fixture .mobileprovision found for the selected team/certificate. "
+                    "Pass --fixture-profile explicitly or run --bootstrap-profiles."
+                )
             fix_meta = candidates[0]
             fix_path = Path(fix_meta["path"])
 
         if args.runner_profile:
             run_path = Path(args.runner_profile).expanduser().resolve()
             run_meta = parse_mobileprovision_bytes(run_path.read_bytes(), source_path=run_path)
+        elif fix_meta.get("is_wildcard"):
+            # A Paid wildcard profile cleanly signs BOTH LiveUIFixture and UitaRunnerUITests-Runner
+            run_meta = fix_meta
+            run_path = fix_path
         else:
             candidates = [
                 p for p in profiles
-                if not p["is_expired"]
-                and p["get_task_allow"]
-                and p["team_id"] == fix_meta["team_id"]
+                if _profile_matches_filters(p, team_filter=(fix_meta.get("team_id") or "").upper())
                 and (str(p["bundle_id"]).endswith(".xctrunner") or p["is_wildcard"])
             ]
+            candidates.sort(
+                key=lambda p: (not str(p["bundle_id"]).endswith(".xctrunner"), -(p.get("days_remaining") or 0.0))
+            )
             if not candidates:
-                raise RuntimeError("No matching non-expired .xctrunner .mobileprovision found. Run --bootstrap-profiles or pass --runner-profile.")
+                raise RuntimeError(
+                    "No matching non-expired .xctrunner or wildcard .mobileprovision found. "
+                    "Pass --runner-profile explicitly or run --bootstrap-profiles."
+                )
             run_meta = candidates[0]
             run_path = Path(run_meta["path"])
 
-        # Select signing certificate matching BOTH profiles
-        common_certs = set(fix_meta["developer_cert_sha1s"]) & set(run_meta["developer_cert_sha1s"])
-        identities = list_local_codesigning_identities()
-        if args.cert_sha1:
-            chosen_sha1 = args.cert_sha1.strip().upper()
-        else:
+        # If no cert was explicitly requested up front, resolve the local Keychain cert matching BOTH profiles
+        if not chosen_sha1:
+            common_certs = set(fix_meta["developer_cert_sha1s"]) & set(run_meta["developer_cert_sha1s"])
             matching_ids = [i for i in identities if i["sha1"] in common_certs]
             if not matching_ids:
                 raise RuntimeError(
                     "No local macOS Keychain Apple Development certificate matches BOTH provisioning profiles."
                 )
-            chosen_sha1 = matching_ids[0]["sha1"]
+            chosen_identity = matching_ids[0]
+            chosen_sha1 = chosen_identity["sha1"]
 
         validation = validate_signing_pair(fix_meta, run_meta, udid=args.udid, cert_sha1=chosen_sha1)
+        validation["wildcard_profile_shared"] = (fix_path == run_path and bool(fix_meta.get("is_wildcard")))
 
         work_dir = Path(tempfile.mkdtemp(prefix="uita-p12-export-"))
         os.chmod(work_dir, 0o700)
