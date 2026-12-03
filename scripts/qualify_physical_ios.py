@@ -1572,10 +1572,13 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
 
                 async def _boot_and_verify_xctest() -> tuple[Any, Any, XCTestClient, str, dict[str, Any], RsdLoopbackForwarder | None, str, list[str]]:
                     token = secrets.token_hex(32)
-                    cfg = await TestConfig.create_for(
-                        rsd,
-                        runner_bundle_id=runner_bid,
-                        target_bundle_id=target_bid,
+                    cfg = await asyncio.wait_for(
+                        TestConfig.create_for(
+                            rsd,
+                            runner_bundle_id=runner_bid,
+                            target_bundle_id=target_bid,
+                        ),
+                        timeout=30.0,
                     )
                     cfg.runner_app_env = {
                         "UITA_XCTEST_TOKEN": token,
