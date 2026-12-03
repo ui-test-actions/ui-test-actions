@@ -1,6 +1,8 @@
 package dev.uitestactions.phonerelay
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -8,12 +10,16 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 
 /**
  * Minimal onboarding UI accepting `uita://connect?url=wss://...&token=...&code=...` deep links
- * or manual entry, requiring explicit user tap on "Approve & Connect", with a 1-tap kill switch.
+ * or pasted invite links / manual entry, requiring explicit user tap on "Approve & Connect",
+ * with live status & mDNS port display and a 1-tap Disconnect & Revoke kill switch.
  */
 class MainActivity : AppCompatActivity() {
+    private lateinit var inviteInput: EditText
     private lateinit var urlInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var codeInput: EditText
@@ -23,13 +29,29 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        inviteInput = findViewById(R.id.input_deep_link)
         urlInput = findViewById(R.id.input_wss_url)
         tokenInput = findViewById(R.id.input_token)
         codeInput = findViewById(R.id.input_code)
         portInput = findViewById(R.id.input_port)
         statusView = findViewById(R.id.status_text)
 
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+
         applyDeepLink(intent?.data)
+
+        findViewById<Button>(R.id.btn_parse_link).setOnClickListener {
+            val raw = inviteInput.text.toString().trim()
+            if (raw.startsWith("uita://connect")) {
+                applyDeepLink(Uri.parse(raw))
+            } else {
+                statusView.text = "Paste a full uita://connect?... invite URL from the GitHub Actions log."
+            }
+        }
 
         findViewById<Button>(R.id.btn_connect).setOnClickListener {
             val url = urlInput.text.toString().trim()
@@ -53,6 +75,23 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, RelayService::class.java).setAction(RelayService.ACTION_REVOKE))
             statusView.text = "Session revoked and disconnected."
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        RelayService.statusListener = { msg, port ->
+            runOnUiThread {
+                val portSuffix = if (port > 0) " [mDNS ADB port: $port]" else ""
+                statusView.text = "$msg$portSuffix"
+            }
+        }
+        val portSuffix = if (RelayService.lastDiscoveredPort > 0) " [mDNS ADB port: ${RelayService.lastDiscoveredPort}]" else ""
+        statusView.text = "${RelayService.lastStatus}$portSuffix"
+    }
+
+    override fun onStop() {
+        RelayService.statusListener = null
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

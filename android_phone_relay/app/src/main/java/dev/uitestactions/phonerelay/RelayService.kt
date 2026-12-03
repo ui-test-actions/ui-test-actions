@@ -21,9 +21,19 @@ class RelayService : Service() {
         const val EXTRA_PORT = "adbd_port"
         private const val CHANNEL_ID = "uita_relay_channel"
         private const val NOTIF_ID = 5001
+
+        @Volatile var lastStatus: String = "Idle — tap Approve & Connect after loading runner invite."
+        @Volatile var lastDiscoveredPort: Int = 0
+        @Volatile var statusListener: ((String, Int) -> Unit)? = null
+
+        private fun publishStatus(text: String, port: Int) {
+            lastStatus = text
+            lastDiscoveredPort = port
+            statusListener?.invoke(text, port)
+        }
     }
 
-    private val discoveredPort = AtomicInteger(5555)
+    private val discoveredPort = AtomicInteger(0)
     private var mdns: MdnsPortDiscovery? = null
     private var bridge: WebSocketAdbBridge? = null
 
@@ -32,6 +42,7 @@ class RelayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_REVOKE) {
             bridge?.revokeAndDisconnect("notification_kill_switch")
+            publishStatus("Revoked and disconnected.", discoveredPort.get())
             stopSelf()
             return START_NOT_STICKY
         }
@@ -39,19 +50,30 @@ class RelayService : Service() {
         val token = intent?.getStringExtra(EXTRA_TOKEN).orEmpty()
         val code = intent?.getStringExtra(EXTRA_CODE)
         val initialPort = intent?.getIntExtra(EXTRA_PORT, 0) ?: 0
-        if (initialPort in 1024..65535) discoveredPort.set(initialPort)
+        if (initialPort in 1024..65535) {
+            discoveredPort.set(initialPort)
+        }
 
         ensureChannel()
         startForeground(NOTIF_ID, buildNotification("Starting secure relay..."))
 
-        mdns = MdnsPortDiscovery(this).also { it.start { p -> discoveredPort.set(p) } }
+        mdns?.stop()
+        mdns = MdnsPortDiscovery(this).also {
+            it.start { p ->
+                discoveredPort.set(p)
+                publishStatus("Discovered Wireless Debugging port $p · $lastStatus", p)
+            }
+        }
         bridge?.revokeAndDisconnect("replaced")
         bridge = WebSocketAdbBridge(
             wssUrl = wssUrl,
             token = token,
             approvalCode = code,
             adbdPortProvider = { discoveredPort.get() },
-            onStatus = { msg -> updateNotification(msg) },
+            onStatus = { msg ->
+                publishStatus(msg, discoveredPort.get())
+                updateNotification(msg)
+            },
         ).also { it.connect() }
 
         return START_NOT_STICKY

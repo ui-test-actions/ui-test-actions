@@ -1,0 +1,92 @@
+name: Qualify Physical Android (Direct PC-Free)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Connectivity mode — vpn-direct (Tailscale/WireGuard) or phone-relay (uita-phone-relay, zero VPN)
+        type: choice
+        options:
+          - vpn-direct
+          - phone-relay
+        default: vpn-direct
+        required: true
+      android_endpoint:
+        description: Phone Tailscale/WireGuard IP:PORT (required when mode=vpn-direct, e.g. 100.88.12.34:41235)
+        type: string
+        default: ''
+      relay_wait_seconds:
+        description: Max seconds to wait for you to tap Approve & Connect in uita-phone-relay (phone-relay mode)
+        type: string
+        default: '300'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-android:
+    runs-on: ubuntu-24.04
+    environment: physical-devices
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Join Tailscale tailnet (vpn-direct mode)
+        if: inputs.mode == 'vpn-direct'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:uita-ci
+
+      - name: Install cloudflared (phone-relay mode)
+        if: inputs.mode == 'phone-relay'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Build fixture v1 & v2 APKs (shared keystore for real in-place update test)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/android-apks"
+          mkdir -p "$OUT"
+          KS="$OUT/fixture-shared.jks"
+          VERSION_CODE=1 VERSION_NAME=1.0 APK_NAME=fixture-v1.apk KEYSTORE_PATH="$KS" \
+            bash fixtures/android/build.sh "$OUT/v1"
+          VERSION_CODE=2 VERSION_NAME=2.0 APK_NAME=fixture-v2.apk KEYSTORE_PATH="$KS" \
+            bash fixtures/android/build.sh "$OUT/v2"
+          ls -lh "$OUT/v1/fixture-v1.apk" "$OUT/v2/fixture-v2.apk"
+
+      - name: Run 12-point Physical Android Qualification
+        env:
+          UITA_ANDROID_ADB_BUNDLE: ${{ secrets.UITA_ANDROID_ADB_BUNDLE }}
+          MODE: ${{ inputs.mode }}
+          ANDROID_ENDPOINT: ${{ inputs.android_endpoint }}
+          RELAY_WAIT: ${{ inputs.relay_wait_seconds }}
+        run: |
+          set -euo pipefail
+          python3 scripts/qualify_physical_android.py \
+            --mode "$MODE" \
+            --endpoint "$ANDROID_ENDPOINT" \
+            --apk-v1 "$RUNNER_TEMP/android-apks/v1/fixture-v1.apk" \
+            --apk-v2 "$RUNNER_TEMP/android-apks/v2/fixture-v2.apk" \
+            --output-dir "$RUNNER_TEMP/android-evidence" \
+            --relay-wait-seconds "$RELAY_WAIT"
+
+      - name: Upload sanitized qualification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: physical-android-qualification-${{ inputs.mode }}
+          path: ${{ runner.temp }}/android-evidence/
+          if-no-files-found: warn
+          retention-days: 14

@@ -2,3 +2,7 @@ __pycache__/
 .coverage
 .venv/
 evidence/
+android_phone_relay/.gradle/
+android_phone_relay/build/
+android_phone_relay/app/build/
+android_phone_relay/local.properties

@@ -285,6 +285,10 @@ class AdbCredentialStore:
         if pub.is_file():
             payload["adbkey_pub_b64"] = base64.b64encode(pub.read_bytes()).decode("ascii")
         known = base / "adb_known_hosts.pb"
+        if not known.is_file():
+            alt_known = base / ".android" / "adb_known_hosts.pb"
+            if alt_known.is_file():
+                known = alt_known
         if known.is_file():
             payload["adb_known_hosts_b64"] = base64.b64encode(known.read_bytes()).decode("ascii")
         raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -512,6 +516,21 @@ class DirectVpnAndroidConnector:
     def disconnect(self) -> dict[str, Any]:
         rc, out, err = self._run_adb("disconnect", self.serial, timeout=8.0)
         return {"ok": rc == 0, "serial": self.serial, "message": (out + err).strip()}
+
+    def forward_port(self, local_port: int, remote_spec: str) -> dict[str, Any]:
+        """Establish a runner-side `adb forward tcp:<local> <remote_spec>` rule."""
+        if not (0 <= int(local_port) <= 65535):
+            raise ValueError("local_port must be 0..65535")
+        if not re.fullmatch(r"[A-Za-z0-9:_./-]{2,128}", remote_spec or ""):
+            raise ValueError("Invalid adb forward remote specification.")
+        rc, out, err = self._run_adb("-s", self.serial, "forward", f"tcp:{int(local_port)}", remote_spec, timeout=10.0)
+        assigned = out.strip()
+        bound_port = int(assigned) if assigned.isdigit() else int(local_port)
+        return {"ok": rc == 0, "local_port": bound_port, "remote_spec": remote_spec, "message": (out + err).strip()}
+
+    def remove_forward(self, local_port: int) -> dict[str, Any]:
+        rc, out, err = self._run_adb("-s", self.serial, "forward", "--remove", f"tcp:{int(local_port)}", timeout=8.0)
+        return {"ok": rc == 0, "local_port": int(local_port), "message": (out + err).strip()}
 
 
 # ---------------------------------------------------------------------------

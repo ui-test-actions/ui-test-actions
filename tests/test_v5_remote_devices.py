@@ -289,7 +289,7 @@ class TestIosRemoteDirectPairing(unittest.TestCase):
             static_coredevice_port=51234,
             backend="pymobiledevice3",
         )
-        self.assertEqual(client.xctest_endpoint_url(), "http://100.90.10.20:8100")
+        self.assertEqual(client.xctest_endpoint_url(), "http://100.90.10.20:8199")
 
         with tempfile.TemporaryDirectory() as td:
             ipa = Path(td) / "SampleApp.ipa"
