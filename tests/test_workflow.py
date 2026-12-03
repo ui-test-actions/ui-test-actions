@@ -3,8 +3,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from agent import ClientError
 from contract import COMMANDS
-from workflow import compile_workflow, read_mapping, source_workflow
+from workflow import compile_workflow, read_mapping, replay, source_workflow
 
 
 def capabilities(target="linux"):
@@ -76,3 +77,94 @@ class WorkflowTest(unittest.TestCase):
             path.write_text(json.dumps({"steps": nested}), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "nested values"):
                 read_mapping(path)
+
+    def _run_timeout_replay(self, postcondition_outcome):
+        """Simulate an iOS alert confirmation returning 504 driver_timeout (#70) and verify postcondition reporting."""
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+        dispatched = []
+
+        class FakeClient:
+            def identify(self):
+                return {"target": "ios"}
+
+            def fetch(self, path, body=None, retries=2):
+                if path == "/v2/capabilities":
+                    return json.dumps(capabilities("ios")).encode("utf-8")
+                if path == "/v1/screenshot":
+                    return png
+                raise AssertionError(f"Unexpected fetch: {path}")
+
+            def command(self, name, params):
+                dispatched.append((name, params))
+                if name == "element.perform_action":
+                    return {"ok": False, "error": {"code": "driver_timeout", "message": "AXe timed out"}}
+                if name == "element.wait":
+                    if postcondition_outcome == "observed":
+                        return {"ok": True, "result": {"matched": 1}}
+                    if postcondition_outcome == "absent":
+                        raise ClientError(
+                            "Wait timed out",
+                            status=408,
+                            payload={"ok": False, "error": {"code": "wait_timeout"}},
+                        )
+                    if postcondition_outcome == "read_timeout":
+                        raise ClientError(
+                            "Driver timed out during read",
+                            status=504,
+                            payload={"ok": False, "error": {"code": "driver_timeout"}},
+                        )
+                raise AssertionError(f"Unexpected command: {name}")
+
+        wf = {
+            "version": 1,
+            "steps": [
+                {
+                    "summary": "Confirm native delete alert",
+                    "action": {
+                        "command": "element.perform_action",
+                        "params": {"selector": {"name": "Delete"}, "action": "click"},
+                    },
+                    "expect": {
+                        "element": {
+                            "selector": {"resource_id": "gallery.dialog.state", "text": "Dialog: confirmed"},
+                            "state": "present",
+                        },
+                        "timeout_ms": 5000,
+                    },
+                }
+            ],
+        }
+        with TemporaryDirectory() as td:
+            out = Path(td) / "replay-out"
+            report = replay(FakeClient(), wf, {}, out)
+            disk_report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        return report, disk_report, dispatched
+
+    def test_replay_records_observed_postcondition_after_504_driver_timeout_without_retrying_mutation(self):
+        report, disk_report, dispatched = self._run_timeout_replay("observed")
+        self.assertEqual(report["status"], "diverged")
+        self.assertEqual(report["driver_error"], "driver_timeout")
+        self.assertEqual(report["postcondition"]["status"], "observed")
+        self.assertEqual(report["steps"][0]["stage"], "action")
+        self.assertEqual(report["steps"][0]["postcondition"]["status"], "observed")
+        self.assertEqual(disk_report["postcondition"]["status"], "observed")
+        # Mutation was issued strictly ONCE (no retry!), followed by read-only element.wait capped at <=2500ms
+        mutations = [c for c in dispatched if c[0] == "element.perform_action"]
+        reads = [c for c in dispatched if c[0] == "element.wait"]
+        self.assertEqual(len(mutations), 1)
+        self.assertEqual(len(reads), 1)
+        self.assertLessEqual(reads[0][1]["timeout_ms"], 2500)
+
+    def test_replay_records_absent_and_read_timeout_postconditions_accurately(self):
+        rep_absent, _, disp_absent = self._run_timeout_replay("absent")
+        self.assertEqual(rep_absent["status"], "diverged")
+        self.assertEqual(rep_absent["driver_error"], "driver_timeout")
+        self.assertEqual(rep_absent["postcondition"]["status"], "absent")
+        self.assertEqual(sum(1 for c in disp_absent if c[0] == "element.perform_action"), 1)
+
+        rep_rto, _, disp_rto = self._run_timeout_replay("read_timeout")
+        self.assertEqual(rep_rto["status"], "diverged")
+        self.assertEqual(rep_rto["driver_error"], "driver_timeout")
+        self.assertEqual(rep_rto["postcondition"]["status"], "read_timeout")
+        self.assertEqual(rep_rto["postcondition"]["driver_error"], "driver_timeout")
+        self.assertEqual(sum(1 for c in disp_rto if c[0] == "element.perform_action"), 1)

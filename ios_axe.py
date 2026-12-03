@@ -1330,16 +1330,38 @@ class AxeSimulator:
         self._press_home_best_effort()
         time.sleep(0.2)
 
+    @staticmethod
+    def _sanitize_fallback_reason(exc):
+        raw = re.sub(r"[\r\n\t]+", " ", str(exc)).strip()
+        raw = re.sub(r"(?i)(token|secret|password|bearer)\s*[:=]?\s*\S+", r"\1=[REDACTED]", raw)
+        summary = f"{type(exc).__name__}: {raw}" if raw else type(exc).__name__
+        return summary[:160]
+
     def _double_tap(self, x, y, *, interval_ms=80, hold_ms=0):
-        """Synthesize a reliable iOS double-tap inside UIKit & Compose's [40ms, 300ms] window."""
+        """Synthesize a reliable iOS double-tap inside UIKit & Compose's [40ms, 300ms] window (#24, #77)."""
         gap_ms = max(50, min(200, int(interval_ms or 80)))
         gap_s = gap_ms / 1000.0
+        attempts = []
+        fallback_reason = None
+
         if getattr(self, "xctest", None) is not None and not hold_ms:
             try:
                 self.xctest.tap(x, y, duration=0.0, count=2)
-                return {"taps": 2, "x": int(x), "y": int(y), "method": "xctest_double_tap", "interval_ms": gap_ms}
-            except (OSError, RuntimeError, ValueError):
-                pass
+                attempts.append({"backend": "xctest", "accepted": True})
+                return {
+                    "taps": 2,
+                    "x": int(x),
+                    "y": int(y),
+                    "method": "xctest_double_tap",
+                    "interval_ms": gap_ms,
+                    "interval_applied": False,
+                    "attempts": attempts,
+                }
+            except (OSError, RuntimeError, ValueError) as exc:
+                reason = self._sanitize_fallback_reason(exc)
+                fallback_reason = f"xctest_failed:{reason}"
+                attempts.append({"backend": "xctest", "accepted": False, "reason": reason})
+
         sx, sy = str(x), str(y)
         tap_cmd = (
             ("touch", "-x", sx, "-y", sy, "--down", "--up", "--delay", f"{max(0.02, hold_ms / 1000.0):.3f}")
@@ -1356,12 +1378,41 @@ class AxeSimulator:
                     raise subprocess.TimeoutExpired([self.binary, *tap_cmd], 6.0)
                 if second is not None:
                     self._last_engine = "axe_serve"
-                    return {"taps": 2, "x": int(x), "y": int(y),
-                            "method": "axe_serve_double_tap", "interval_ms": gap_ms}
+                    attempts.append({"backend": "axe_serve", "accepted": True})
+                    res = {
+                        "taps": 2,
+                        "x": int(x),
+                        "y": int(y),
+                        "method": "axe_serve_double_tap",
+                        "interval_ms": gap_ms,
+                        "interval_applied": True,
+                        "attempts": attempts,
+                    }
+                    if fallback_reason:
+                        res["fallback_reason"] = fallback_reason
+                    return res
+            attempts.append({"backend": "axe_serve", "accepted": False, "reason": "axe_serve_unavailable"})
+            if not fallback_reason:
+                fallback_reason = "axe_serve_unavailable"
+
         hold_s = max(0.03, hold_ms / 1000.0)
         step = f"touch -x {sx} -y {sy} --down --up --delay {hold_s:.3f}"
         self._axe_oneshot("batch", "--step", step, "--step", step)
-        return {"taps": 2, "x": int(x), "y": int(y), "method": "axe_batch_double_tap", "interval_ms": gap_ms}
+        attempts.append({"backend": "axe_batch", "accepted": True})
+        res = {
+            "taps": 2,
+            "x": int(x),
+            "y": int(y),
+            "method": "axe_batch_double_tap",
+            "interval_ms": None,
+            "requested_interval_ms": gap_ms,
+            "interval_applied": False,
+            "timing_controlled": False,
+            "attempts": attempts,
+        }
+        if fallback_reason:
+            res["fallback_reason"] = fallback_reason
+        return res
 
     @staticmethod
     def _snapshot_budget_s(*, settle_poll=False):
