@@ -82,6 +82,21 @@ on:
         description: Uninstall fixture & runner apps after qualification (frees Free Apple account 3-app slots)
         type: boolean
         default: false
+      runner_os:
+        description: GitHub runner OS (macos-15 for signed builds/all stages; ubuntu-24.04 for zero-signing native stage)
+        type: choice
+        options:
+          - macos-15
+          - ubuntu-24.04
+        default: macos-15
+      tailscale_force_derp:
+        description: Force pure DERP relay (TS_DEBUG_ALWAYS_USE_DERP=1) for Direct vs DERP A/B benchmarking
+        type: boolean
+        default: false
+      tailscale_direct_warmup_s:
+        description: Seconds to probe DISCO direct upgrade via tailscale ping --until-direct=true (e.g. 60 for Direct A/B)
+        type: string
+        default: '10'
 
 permissions:
   contents: read
@@ -90,7 +105,7 @@ permissions:
 jobs:
   qualify-ios:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner_os || 'macos-15' }}
     environment: physical-devices
     timeout-minutes: 25
     steps:
@@ -128,6 +143,8 @@ jobs:
       - name: Join Tailscale tailnet (optional transport — v4.4.0 prebuilt binary, supports OIDC or OAuth)
         if: inputs.transport == 'tailscale'
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        env:
+          TS_DEBUG_ALWAYS_USE_DERP: ${{ inputs.tailscale_force_derp && '1' || '' }}
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID || vars.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
@@ -146,6 +163,8 @@ jobs:
         env:
           INPUT_TRANSPORT: ${{ inputs.transport }}
           INPUT_IOS_IP: ${{ inputs.ios_device_ip }}
+          INPUT_WARMUP_S: ${{ inputs.tailscale_direct_warmup_s }}
+          INPUT_FORCE_DERP: ${{ inputs.tailscale_force_derp }}
         run: |
           python3 - <<'EOF'
           import ipaddress, json, os, re, subprocess, sys
@@ -218,9 +237,11 @@ jobs:
               fh.write(f"RESOLVED_IOS_IP={ipv4}\n")
               fh.write(f"RESOLVED_IOS_IPV6={ipv6}\n")
 
-          # Warm up Tailscale path negotiation (up to 4 probes) & inspect Direct vs DERP status
+          # Warm up Tailscale path negotiation (--until-direct=true) & inspect Direct vs DERP status
           # Strictly sanitize output to path type + relay region + latency ONLY (never log peer public IP/port).
-          ping_proc = subprocess.run(["tailscale", "ping", "-c", "4", "--timeout=5s", ipv4], capture_output=True, text=True)
+          warmup_c = max(4, min(90, int(os.environ.get("INPUT_WARMUP_S") or "10")))
+          ping_cmd = ["tailscale", "ping", "-c", str(warmup_c), "--timeout=1s", "--until-direct=true", ipv4]
+          ping_proc = subprocess.run(ping_cmd, capture_output=True, text=True)
           ping_summary = []
           for line in (ping_proc.stdout + "\n" + ping_proc.stderr).splitlines():
               if m_derp := re.search(r"via\s+DERP\(([a-z0-9_-]{1,16})\)\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
@@ -231,6 +252,14 @@ jobs:
                   ping_summary.append("timed out")
               elif re.search(r"\berror\b", line, re.IGNORECASE):
                   ping_summary.append("error")
+          metrics_before = {}
+          m_proc = subprocess.run(["tailscale", "metrics", "print"], capture_output=True, text=True)
+          if m_proc.returncode == 0:
+              for ml in m_proc.stdout.splitlines():
+                  if any(k in ml for k in ("magicsock_send_data_network_udp", "magicsock_send_derp_queued", "magicsock_recv_data_ipv4", "magicsock_recv_data_derp")):
+                      parts = ml.strip().split()
+                      if len(parts) >= 2:
+                          metrics_before[parts[0]] = parts[-1]
           netcheck = {}
           nc_proc = subprocess.run(["tailscale", "netcheck", "--format=json"], capture_output=True, text=True)
           if nc_proc.returncode == 0:
@@ -249,12 +278,15 @@ jobs:
           peer_after = next((p for p in (status_after.get("Peer") or {}).values() if ipv4 in (p.get("TailscaleIPs") or [])), {})
           print(json.dumps({
               "transport": "tailscale",
+              "force_derp": os.environ.get("INPUT_FORCE_DERP") == "true",
+              "warmup_probes": warmup_c,
               "ios_peer_count": len(ios_peers),
               "chosen_online": bool(peer_after.get("Online")),
               "chosen_relay": peer_after.get("Relay"),
               "has_direct_cur_addr": bool(peer_after.get("CurAddr")),
               "netcheck": netcheck,
-              "ping_summary": ping_summary,
+              "ping_summary": ping_summary[-10:],
+              "metrics_snapshot": metrics_before,
           }, indent=2))
           EOF
 
@@ -442,7 +474,7 @@ jobs:
           PY
 
       - name: Clean up ephemeral signing keychain
-        if: always()
+        if: always() && runner.os == 'macOS'
         run: |
           security delete-keychain "$RUNNER_TEMP/ios-signing/uita-ci.keychain-db" 2>/dev/null || true
           python3 - "$RUNNER_TEMP/ios-signing" <<'PY'
