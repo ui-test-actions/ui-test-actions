@@ -1141,6 +1141,9 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 "BuildVersion": all_vals.get("BuildVersion") or peer_info.get("BuildVersion"),
                 "HardwareModel": all_vals.get("HardwareModel") or peer_info.get("HardwareModel"),
                 "EnableWifiConnections": all_vals.get("EnableWifiConnections"),
+                "PasswordProtected": all_vals.get("PasswordProtected")
+                if "PasswordProtected" in all_vals
+                else peer_info.get("PasswordProtected"),
             }
             report["stage_a"]["checks"]["device_info"] = {"ok": bool(dev_info.get("ProductVersion")), "info": dev_info}
 
@@ -1566,15 +1569,55 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                     }
                     cfg.tests_to_run = ["UitaXCTestRunner/testServeForever"]
                     errs: list[str] = []
+                    init_failed = asyncio.Event()
+
+                    def _format_ns_error(err: Any) -> str:
+                        domain = getattr(err, "domain", None)
+                        code = getattr(err, "code", None)
+                        info = getattr(err, "user_info", None)
+                        desc = ""
+                        if isinstance(info, dict):
+                            parts = [
+                                str(info.get(k))
+                                for k in ("NSLocalizedDescription", "NSLocalizedFailureReason", "NSDebugDescription")
+                                if info.get(k)
+                            ]
+                            desc = " — ".join(parts)
+                        base = f"NSError(domain={domain!r}, code={code!r})"
+                        return redact_remote_secrets(f"{base}: {desc}" if desc else f"{base}: {err}")
+
+                    listener: Any = None
+                    try:
+                        from pymobiledevice3.services.dvt.testmanaged.xcuitest import XCUITestListener
+
+                        class _UitaBootListener(XCUITestListener):
+                            async def initialization_for_ui_testing_did_fail(self, error: Any) -> None:
+                                msg = f"initializationForUITestingDidFailWithError: {_format_ns_error(error)}"
+                                if "lock" in msg.lower():
+                                    msg += " (Unlock the iPhone screen and disable Auto-Lock during active UI test runs.)"
+                                errs.append(msg)
+                                init_failed.set()
+
+                            async def did_fail_to_bootstrap(self, error: Any) -> None:
+                                errs.append(f"didFailToBootstrapWithError: {_format_ns_error(error)}")
+                                init_failed.set()
+
+                        listener = _UitaBootListener()
+                    except Exception:
+                        listener = None
 
                     async def _run_xcuitest():
                         try:
                             svc = XCUITestService(rsd)
-                            await svc.run(cfg, timeout=xcui_session_timeout_s)
+                            if listener is not None:
+                                await svc.run(cfg, timeout=xcui_session_timeout_s, listener=listener)
+                            else:
+                                await svc.run(cfg, timeout=xcui_session_timeout_s)
                         except asyncio.CancelledError:
                             pass
                         except Exception as exc:
                             errs.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
+                            init_failed.set()
 
                     task = asyncio.create_task(_run_xcuitest())
                     fwd: RsdLoopbackForwarder | None = None
@@ -1596,7 +1639,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                         chosen_transport = ""
                         health_payload: dict[str, Any] = {}
                         for poll_i in range(45):
-                            if task.done():
+                            if task.done() or init_failed.is_set():
                                 break
                             # Prefer encrypted in-tunnel loopback forwarder first!
                             if tunnel_client is not None:

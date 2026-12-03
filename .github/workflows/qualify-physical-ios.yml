@@ -427,10 +427,8 @@ jobs:
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
 
-      - name: Clean up ephemeral keychain & disconnect Tailscale
+      - name: Clean up ephemeral signing keychain
         if: always()
-        env:
-          INPUT_TRANSPORT: ${{ inputs.transport }}
         run: |
           security delete-keychain "$RUNNER_TEMP/ios-signing/uita-ci.keychain-db" 2>/dev/null || true
           python3 - "$RUNNER_TEMP/ios-signing" <<'PY'
@@ -447,9 +445,6 @@ jobs:
                           pass
           PY
           rm -rf "$RUNNER_TEMP/ios-signing"
-          if [[ "$INPUT_TRANSPORT" == "tailscale" ]]; then
-            sudo tailscale logout || true
-          fi
 
       - name: Upload sanitized iOS qualification evidence
         if: always()
@@ -465,3 +460,7 @@ jobs:
             ${{ runner.temp }}/ios-evidence/ios-syslog-sample.txt
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Disconnect Tailscale (if used)
+        if: always() && inputs.transport == 'tailscale'
+        run: sudo tailscale logout || true
