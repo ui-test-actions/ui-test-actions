@@ -226,13 +226,23 @@ async def generate_and_validate_dedicated_ci_credentials(
     from pymobiledevice3.service_connection import ServiceConnection
 
     class _IsolatedRemotePairingLockdownService(RemotePairingLockdownService):
-        def __init__(self, service, remote_identifier: str, record_path: Path):
+        def __init__(self, service, remote_identifier: str, record_path: Path, host_identifier: str | None = None):
             super().__init__(service, remote_identifier)
             self._isolated_record_path = record_path
+            if host_identifier:
+                self.identifier = host_identifier
 
         @property
         def pair_record_path(self) -> Path:
             return self._isolated_record_path
+
+        def save_pair_record(self) -> None:
+            super().save_pair_record()
+            # Persist `host_identifier` so ephemeral CI runners (different hostnames) present the
+            # exact same controller IDENTIFIER during RemotePairing pair-verify!
+            doc = plistlib.loads(self._isolated_record_path.read_bytes())
+            doc["host_identifier"] = self.identifier
+            self._isolated_record_path.write_bytes(plistlib.dumps(doc))
 
     mac_host_id, mac_host_cert = await _read_existing_usbmux_host_id(udid)
 
@@ -315,9 +325,12 @@ async def generate_and_validate_dedicated_ci_credentials(
         remote_verified = False
         remote_error: str | None = None
         rp_handshake_summary: dict[str, Any] = {}
+        ci_rp_host_id = str(uuid.uuid4()).upper()
         try:
             rp_raw_svc = await ld.start_lockdown_service(RemotePairingLockdownService.SERVICE_NAME)
-            rp_svc = _IsolatedRemotePairingLockdownService(rp_raw_svc, udid, remote_plist_path)
+            rp_svc = _IsolatedRemotePairingLockdownService(
+                rp_raw_svc, udid, remote_plist_path, host_identifier=ci_rp_host_id
+            )
             try:
                 try:
                     await rp_svc.connect(autopair=True)
@@ -330,18 +343,31 @@ async def generate_and_validate_dedicated_ci_credentials(
                 raise RuntimeError("Dedicated CI RemotePairing plist was not generated at isolated path.")
             os.chmod(remote_plist_path, 0o600)
             rp_bytes = remote_plist_path.read_bytes()
-            IosPairingRecordStore.validate_remote_pairing_plist(rp_bytes)
+            rp_doc = IosPairingRecordStore.validate_remote_pairing_plist(rp_bytes)
+            if rp_doc.get("host_identifier") != ci_rp_host_id:
+                raise RuntimeError("Dedicated CI RemotePairing plist missing portable host_identifier.")
 
-            # Live verify the newly created RemotePairing record (autopair=False)
+            # Live verify the newly created RemotePairing record (autopair=False) using a DIFFERENT
+            # initial dummy identifier — proves cross-host portability to ephemeral GitHub Actions runners!
             rp_verify_raw = await ld.start_lockdown_service(RemotePairingLockdownService.SERVICE_NAME)
-            rp_verify = _IsolatedRemotePairingLockdownService(rp_verify_raw, udid, remote_plist_path)
+            rp_verify = _IsolatedRemotePairingLockdownService(
+                rp_verify_raw,
+                udid,
+                remote_plist_path,
+                host_identifier="00000000-0000-0000-0000-000000000000",
+            )
             try:
                 await rp_verify.connect(autopair=False)
+                if getattr(rp_verify, "client_cip", None) is None:
+                    raise RuntimeError(
+                        "RemotePairing clean-session pair-verify did not establish encrypted session keys."
+                    )
                 hs = rp_verify.handshake_info or {}
                 peer_info = hs.get("peerDeviceInfo") if isinstance(hs, dict) else {}
                 rp_handshake_summary = {
                     "wire_protocol_version": hs.get("wireProtocolVersion") if isinstance(hs, dict) else None,
                     "peer_model": peer_info.get("model") if isinstance(peer_info, dict) else None,
+                    "cross_host_portability_verified": rp_verify.identifier == ci_rp_host_id,
                 }
                 remote_verified = True
             finally:

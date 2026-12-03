@@ -474,6 +474,109 @@ async def _connect_tcp_lockdown_resilient(
         raise primary_err from fallback_exc
 
 
+DEFAULT_REMOTE_PAIRING_PORT = 49152
+
+
+async def _probe_remotepairing_endpoint(
+    host: str,
+    udid: str,
+    ports: tuple[int, ...] = (49152, 49153, 49154, 49155),
+) -> dict[str, Any]:
+    """Non-destructive probe of iOS RemotePairing TCP ports (default 49152) over Tailscale.
+
+    Uses autopair=False (zero prompts on iPhone) to confirm whether RemotePairing answers and
+    inspect sanitized wire handshake metadata (wireProtocolVersion, allowsIncomingTunnelConnections, model).
+    """
+    from pymobiledevice3.remote.tunnel_service import RemotePairingTunnelService
+
+    result: dict[str, Any] = {
+        "family": _ip_family_label(host),
+        "ports_tested": list(ports),
+        "open_port": None,
+        "port_probes": {},
+    }
+
+    open_port: int | None = None
+    for port in ports:
+        t0 = time.monotonic()
+        writer: asyncio.StreamWriter | None = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5.0)
+            connect_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            t_idle = time.monotonic()
+            try:
+                data = await asyncio.wait_for(reader.read(64), timeout=0.6)
+                idle_ms = round((time.monotonic() - t_idle) * 1000.0, 1)
+                idle_state = "eof_before_any_write" if data == b"" else f"server_bytes:{len(data)}"
+            except asyncio.TimeoutError:
+                idle_ms = 600.0
+                idle_state = "open_after_600ms"
+            except OSError as exc:
+                idle_ms = round((time.monotonic() - t_idle) * 1000.0, 1)
+                idle_state = f"os_error:{type(exc).__name__}:{exc.errno}"
+            result["port_probes"][str(port)] = {
+                "connect_ok": True,
+                "connect_ms": connect_ms,
+                "idle_state": idle_state,
+                "idle_ms": idle_ms,
+            }
+            if idle_state == "open_after_600ms" and open_port is None:
+                open_port = port
+                break
+        except Exception as exc:
+            result["port_probes"][str(port)] = {
+                "connect_ok": False,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "error_type": type(exc).__name__,
+                "errno": getattr(exc, "errno", None),
+                "error": redact_remote_secrets(str(exc)),
+            }
+        finally:
+            if writer is not None:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+    result["open_port"] = open_port
+    if open_port is None:
+        return result
+
+    # Read-only RemotePairing handshake probe (autopair=False -> never prompts on device)
+    t_hs = time.monotonic()
+    svc = RemotePairingTunnelService(udid, host, open_port, connect_timeout=8.0)
+    try:
+        await asyncio.wait_for(svc.connect(autopair=False), timeout=12.0)
+        hs = svc.handshake_info if isinstance(svc.handshake_info, dict) else {}
+        peer = hs.get("peerDeviceInfo") if isinstance(hs.get("peerDeviceInfo"), dict) else {}
+        result["handshake_probe"] = {
+            "ok": bool(hs),
+            "port": open_port,
+            "elapsed_ms": round((time.monotonic() - t_hs) * 1000.0, 1),
+            "wire_protocol_version": hs.get("wireProtocolVersion"),
+            "allows_incoming_tunnel_connections": hs.get("allowsIncomingTunnelConnections"),
+            "peer_model": peer.get("model"),
+            "peer_has_device_kvs": bool(peer.get("deviceKVSData")),
+            "handshake_keys": sorted(str(k) for k in hs.keys()),
+            "authenticated": getattr(svc, "client_cip", None) is not None,
+        }
+    except Exception as exc:
+        hs = svc.handshake_info if isinstance(svc.handshake_info, dict) else {}
+        result["handshake_probe"] = {
+            "ok": bool(hs),
+            "port": open_port,
+            "elapsed_ms": round((time.monotonic() - t_hs) * 1000.0, 1),
+            "handshake_keys": sorted(str(k) for k in hs.keys()) if hs else [],
+            "allows_incoming_tunnel_connections": hs.get("allowsIncomingTunnelConnections") if hs else None,
+            "wire_protocol_version": hs.get("wireProtocolVersion") if hs else None,
+            "error_type": type(exc).__name__,
+            "error": redact_remote_secrets(str(exc)),
+        }
+    finally:
+        with suppress(Exception):
+            await svc.close()
+    return result
+
+
 def _stage_remote_pairing_for_pmd3(store: IosPairingRecordStore) -> Path | None:
     """Copy `remote_<UDID>.plist` into `~/.pymobiledevice3/` with 0600 permissions so
     pymobiledevice3's `UserspaceRsdTunnel(remotepairing=True)` locates it automatically."""
@@ -550,110 +653,174 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
         }
         staged_home_rp = _stage_remote_pairing_for_pmd3(store)
 
-        if not store.lockdown_plist_path:
-            raise RuntimeError("UITA_IOS_PAIRING_BUNDLE is missing the `<UDID>.plist` Lockdown record.")
-        pair_record_dict = plistlib.loads(store.lockdown_plist_path.read_bytes())
+        pair_record_dict: dict[str, Any] | None = None
+        if store.lockdown_plist_path and store.lockdown_plist_path.is_file():
+            pair_record_dict = plistlib.loads(store.lockdown_plist_path.read_bytes())
+        if pair_record_dict is None and staged_home_rp is None:
+            raise RuntimeError(
+                "UITA_IOS_PAIRING_BUNDLE contains neither `<UDID>.plist` nor `remote_<UDID>.plist`."
+            )
+
+        rp_port = int(args.remote_pairing_port) if int(args.remote_pairing_port or 0) > 0 else DEFAULT_REMOTE_PAIRING_PORT
 
         try:
             # =====================================================================
-            # STAGE A — Basic direct iPhone connectivity (Lockdown :62078 + IPA)
+            # STAGE A — Direct PC-Free iPhone Connectivity (RemotePairing :49152
+            #           preferred over VPN/Tailscale; Lockdown :62078 fallback)
             # =====================================================================
             report["stage_a"]["ran"] = True
             active_host = vpn_host
-            tcp_diag: dict[str, Any] = {
-                "pair_record_meta": _summarize_pair_record_metadata(pair_record_dict),
-            }
+            rsd: Any = None
+            service_provider: Any = None
+            tcp_diag: dict[str, Any] = {}
+            if pair_record_dict is not None:
+                tcp_diag["pair_record_meta"] = _summarize_pair_record_metadata(pair_record_dict)
             report["stage_a"]["tcp_diagnostics"] = tcp_diag
 
-            try:
-                tcp_lockdown = await _connect_tcp_lockdown_resilient(
-                    hostname=vpn_host,
-                    identifier=udid,
-                    pair_record=pair_record_dict,
-                    cache_dir=store.dir,
-                    port=IOS_LOCKDOWN_PORT,
-                    diag_out=tcp_diag,
-                )
-            except Exception as primary_exc:
-                # Run wire-level diagnostics on primary host
-                tcp_diag["ipv4_wire_probes"] = await _probe_raw_tcp_lockdown(
-                    vpn_host, IOS_LOCKDOWN_PORT, pair_record_dict
-                )
-                # If an IPv6 Tailscale address was also discovered, try it as well!
-                if vpn_host_v6:
-                    v6_diag: dict[str, Any] = {}
-                    tcp_diag["ipv6_attempt"] = v6_diag
-                    try:
-                        tcp_lockdown = await _connect_tcp_lockdown_resilient(
-                            hostname=vpn_host_v6,
-                            identifier=udid,
-                            pair_record=pair_record_dict,
-                            cache_dir=store.dir,
-                            port=IOS_LOCKDOWN_PORT,
-                            diag_out=v6_diag,
-                        )
-                        active_host = vpn_host_v6
-                        tcp_diag["active_family"] = "ipv6"
-                    except Exception:
-                        v6_diag["wire_probes"] = await _probe_raw_tcp_lockdown(
-                            vpn_host_v6, IOS_LOCKDOWN_PORT, pair_record_dict
-                        )
-                        raise primary_exc
-                else:
-                    raise
-
-            # Use TcpLockdownClient's built-in single heartbeat manager when available
-            # (starting a second concurrent HeartbeatService on the same host can cause iOS to drop services).
-            hb_error: list[str] = []
-            if hasattr(tcp_lockdown, "_ensure_heartbeat"):
+            # Path 1: RemotePairing over Tailscale (default port 49152) -> encrypted UserspaceRsdTunnel
+            # On iOS 27.0.1+, lockdownd (:62078) accepts and immediately closes connections over Tailscale utun,
+            # whereas RemotePairing (:49152) answers over Tailscale and exposes all RSD + Lockdown-over-RSD services.
+            if staged_home_rp is not None:
+                rp_attempt: dict[str, Any] = {"ok": False, "port": rp_port, "host_family": _ip_family_label(vpn_host)}
                 try:
-                    await asyncio.wait_for(tcp_lockdown._ensure_heartbeat(), timeout=10.0)
-                    await asyncio.sleep(0.5)
-                    hb_internal = getattr(tcp_lockdown, "_heartbeat", None)
-                    hb_ok = hb_internal is not None and not hb_internal.done()
-                    if not hb_ok:
-                        hb_error.append("TcpLockdownClient built-in heartbeat did not stay active")
-                except Exception as exc:
-                    hb_error.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
-            else:
-                hb_ready = asyncio.Event()
+                    rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
+                        serial=udid,
+                        autopair=False,
+                        remotepairing=True,
+                        remotepairing_address=(vpn_host, rp_port),
+                    )
+                    rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=30.0)
+                    rp_attempt["ok"] = True
+                    rp_attempt["rsd_udid"] = _mask_udid(str(getattr(rsd, "udid", udid)))
+                    rp_attempt["rsd_product_version"] = getattr(rsd, "product_version", None)
+                    service_provider = rsd
+                    tcp_diag["connect_method"] = "remotepairing_userspace_rsd"
+                except Exception as rp_exc:
+                    rp_attempt["error_type"] = type(rp_exc).__name__
+                    rp_attempt["error"] = redact_remote_secrets(str(rp_exc))
+                    rp_attempt["classification"] = classify_ios_remote_error(str(rp_exc))
+                    if rsd_tunnel is not None:
+                        with suppress(Exception):
+                            await rsd_tunnel.aclose()
+                        rsd_tunnel = None
+                tcp_diag["remotepairing_connect"] = rp_attempt
 
-                async def _heartbeat_loop():
+            # Path 2: Legacy direct TCP Lockdown (:62078) fallback (works on LAN / older iOS)
+            if service_provider is None:
+                if pair_record_dict is None:
+                    tcp_diag["remotepairing_probe"] = await _probe_remotepairing_endpoint(
+                        vpn_host, udid, ports=(rp_port, 49152, 49153, 49154, 49155)
+                    )
+                    raise RuntimeError(
+                        f"RemotePairing over Tailscale failed on port {rp_port} and no Lockdown plist fallback exists."
+                    )
+                try:
+                    tcp_lockdown = await _connect_tcp_lockdown_resilient(
+                        hostname=vpn_host,
+                        identifier=udid,
+                        pair_record=pair_record_dict,
+                        cache_dir=store.dir,
+                        port=IOS_LOCKDOWN_PORT,
+                        diag_out=tcp_diag,
+                    )
+                    service_provider = tcp_lockdown
+                except Exception as primary_exc:
+                    # Run wire-level diagnostics on primary host (:62078) AND probe RemotePairing (:49152)!
+                    tcp_diag["ipv4_wire_probes"] = await _probe_raw_tcp_lockdown(
+                        vpn_host, IOS_LOCKDOWN_PORT, pair_record_dict
+                    )
+                    probe_ports = tuple(dict.fromkeys((rp_port, 49152, 49153, 49154, 49155)))
+                    tcp_diag["remotepairing_probe"] = await _probe_remotepairing_endpoint(
+                        vpn_host, udid, ports=probe_ports
+                    )
+                    # If an IPv6 Tailscale address was also discovered, try it as well
+                    if vpn_host_v6:
+                        v6_diag: dict[str, Any] = {}
+                        tcp_diag["ipv6_attempt"] = v6_diag
+                        try:
+                            tcp_lockdown = await _connect_tcp_lockdown_resilient(
+                                hostname=vpn_host_v6,
+                                identifier=udid,
+                                pair_record=pair_record_dict,
+                                cache_dir=store.dir,
+                                port=IOS_LOCKDOWN_PORT,
+                                diag_out=v6_diag,
+                            )
+                            active_host = vpn_host_v6
+                            service_provider = tcp_lockdown
+                            tcp_diag["active_family"] = "ipv6"
+                        except Exception:
+                            v6_diag["wire_probes"] = await _probe_raw_tcp_lockdown(
+                                vpn_host_v6, IOS_LOCKDOWN_PORT, pair_record_dict
+                            )
+                            raise primary_exc
+                    else:
+                        raise
+
+            if rsd is not None:
+                report["stage_a"]["checks"]["lockdown_and_heartbeat"] = {
+                    "ok": True,
+                    "transport": "RemotePairing_over_Tailscale",
+                    "port": rp_port,
+                    "connect_method": "remotepairing_userspace_rsd",
+                    "active_family": _ip_family_label(active_host),
+                    "heartbeat_error": None,
+                }
+            else:
+                # Use TcpLockdownClient's built-in single heartbeat manager when available
+                # (starting a second concurrent HeartbeatService on the same host can cause iOS to drop services).
+                hb_error: list[str] = []
+                if hasattr(tcp_lockdown, "_ensure_heartbeat"):
                     try:
-                        hb = heartbeat.HeartbeatService(lockdown=tcp_lockdown)
-                        hb_ready.set()
-                        await hb.start()
-                    except asyncio.CancelledError:
-                        pass
+                        await asyncio.wait_for(tcp_lockdown._ensure_heartbeat(), timeout=10.0)
+                        await asyncio.sleep(0.5)
+                        hb_internal = getattr(tcp_lockdown, "_heartbeat", None)
+                        hb_ok = hb_internal is not None and not hb_internal.done()
+                        if not hb_ok:
+                            hb_error.append("TcpLockdownClient built-in heartbeat did not stay active")
                     except Exception as exc:
                         hb_error.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
-                        hb_ready.set()
+                else:
+                    hb_ready = asyncio.Event()
 
-                hb_task = asyncio.create_task(_heartbeat_loop())
-                await asyncio.wait_for(hb_ready.wait(), timeout=10.0)
-                await asyncio.sleep(0.5)
+                    async def _heartbeat_loop():
+                        try:
+                            hb = heartbeat.HeartbeatService(lockdown=tcp_lockdown)
+                            hb_ready.set()
+                            await hb.start()
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as exc:
+                            hb_error.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
+                            hb_ready.set()
 
-            report["stage_a"]["checks"]["lockdown_and_heartbeat"] = {
-                "ok": len(hb_error) == 0,
-                "port": IOS_LOCKDOWN_PORT,
-                "connect_method": tcp_diag.get("connect_method"),
-                "active_family": _ip_family_label(active_host),
-                "heartbeat_error": hb_error[0] if hb_error else None,
-            }
+                    hb_task = asyncio.create_task(_heartbeat_loop())
+                    await asyncio.wait_for(hb_ready.wait(), timeout=10.0)
+                    await asyncio.sleep(0.5)
+
+                report["stage_a"]["checks"]["lockdown_and_heartbeat"] = {
+                    "ok": len(hb_error) == 0,
+                    "transport": "Lockdown_TCP_62078",
+                    "port": IOS_LOCKDOWN_PORT,
+                    "connect_method": tcp_diag.get("connect_method"),
+                    "active_family": _ip_family_label(active_host),
+                    "heartbeat_error": hb_error[0] if hb_error else None,
+                }
 
             # Device info (non-secret hardware/OS metadata; omit personal DeviceName for privacy)
-            all_vals = getattr(tcp_lockdown, "all_values", {}) or {}
+            all_vals = getattr(service_provider, "all_values", {}) or {}
+            peer_info = getattr(service_provider, "peer_info", {}) or {}
             dev_info = {
-                "ProductType": all_vals.get("ProductType"),
-                "ProductVersion": all_vals.get("ProductVersion"),
-                "BuildVersion": all_vals.get("BuildVersion"),
-                "HardwareModel": all_vals.get("HardwareModel"),
+                "ProductType": all_vals.get("ProductType") or peer_info.get("ProductType"),
+                "ProductVersion": all_vals.get("ProductVersion") or getattr(service_provider, "product_version", None),
+                "BuildVersion": all_vals.get("BuildVersion") or peer_info.get("BuildVersion"),
+                "HardwareModel": all_vals.get("HardwareModel") or peer_info.get("HardwareModel"),
                 "EnableWifiConnections": all_vals.get("EnableWifiConnections"),
             }
             report["stage_a"]["checks"]["device_info"] = {"ok": bool(dev_info.get("ProductVersion")), "info": dev_info}
 
             # List installed apps + install signed IPA directly
-            async with installation_proxy.InstallationProxyService(lockdown=tcp_lockdown) as installer:
+            async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
                 apps_before = await installer.get_apps(application_type="User")
                 report["stage_a"]["checks"]["list_apps"] = {"ok": True, "user_app_count": len(apps_before)}
 
@@ -680,70 +847,78 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError("Stage A failed; stopping before Stage B.")
 
             # =====================================================================
-            # STAGE B — CoreDevice & RSD verification (Test 3B + Dynamic Fallback)
+            # STAGE B — CoreDevice & RSD verification (RemotePairing :49152 or Test 3B :62078)
             # =====================================================================
             if "B" in stages_requested:
                 report["stage_b"]["ran"] = True
-                rsd = None
 
-                # --- Test 3B: Direct CoreDeviceProxy over static TCP port 62078 ---
-                test3b_result: dict[str, Any] = {"ok": False, "method": "CoreDeviceProxy_over_TCP_62078"}
-                try:
-                    async def _coredevice_provider_factory():
-                        # Open dedicated TCP Lockdown socket for CoreDeviceTunnelProxy
-                        cd_ld = await _connect_tcp_lockdown_resilient(
-                            hostname=active_host,
-                            identifier=udid,
-                            pair_record=pair_record_dict,
-                            cache_dir=store.dir,
-                            port=IOS_LOCKDOWN_PORT,
-                        )
-                        proxy = await tunnel_service.CoreDeviceTunnelProxy.create(cd_ld)
-                        return userspace_tunnel.TunnelProvider(service=proxy, lockdown=cd_ld)
-
-                    rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
-                        serial=udid,
-                        autopair=False,
-                        provider_factory=_coredevice_provider_factory,
-                    )
-                    rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=25.0)
-                    test3b_result["ok"] = True
-                    test3b_result["rsd_udid"] = getattr(rsd, "udid", udid)
-                    test3b_result["rsd_product_version"] = getattr(rsd, "product_version", None)
-                except Exception as exc:
-                    test3b_result["error_type"] = type(exc).__name__
-                    test3b_result["error"] = redact_remote_secrets(str(exc))
-                    test3b_result["classification"] = classify_ios_remote_error(str(exc))
-                    if rsd_tunnel is not None:
-                        with suppress(Exception):
-                            await rsd_tunnel.aclose()
-                        rsd_tunnel = None
-                report["stage_b"]["checks"]["test_3b_coredevice_proxy_62078"] = test3b_result
-
-                # --- Fallback: Dynamic RemotePairing over Tailscale ---
-                if rsd is None:
-                    rp_result: dict[str, Any] = {"ok": False, "method": "RemotePairing_over_Tailscale"}
-                    if args.remote_pairing_port > 0 and staged_home_rp is not None:
-                        try:
-                            rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
-                                serial=udid,
-                                autopair=False,
-                                remotepairing=True,
-                                remotepairing_address=(vpn_host, int(args.remote_pairing_port)),
+                if rsd is not None:
+                    report["stage_b"]["checks"]["remotepairing_rsd_tunnel"] = {
+                        "ok": True,
+                        "method": "RemotePairing_over_Tailscale",
+                        "port": rp_port,
+                        "rsd_udid_masked": _mask_udid(str(getattr(rsd, "udid", udid))),
+                        "rsd_product_version": getattr(rsd, "product_version", None),
+                    }
+                else:
+                    # --- Test 3B: Direct CoreDeviceProxy over static TCP port 62078 ---
+                    test3b_result: dict[str, Any] = {"ok": False, "method": "CoreDeviceProxy_over_TCP_62078"}
+                    try:
+                        async def _coredevice_provider_factory():
+                            # Open dedicated TCP Lockdown socket for CoreDeviceTunnelProxy
+                            cd_ld = await _connect_tcp_lockdown_resilient(
+                                hostname=active_host,
+                                identifier=udid,
+                                pair_record=pair_record_dict,
+                                cache_dir=store.dir,
+                                port=IOS_LOCKDOWN_PORT,
                             )
-                            rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=25.0)
-                            rp_result["ok"] = True
-                            rp_result["port"] = int(args.remote_pairing_port)
-                        except Exception as exc:
-                            rp_result["error_type"] = type(exc).__name__
-                            rp_result["error"] = redact_remote_secrets(str(exc))
-                            rp_result["classification"] = classify_ios_remote_error(str(exc))
-                    else:
-                        rp_result["error"] = (
-                            "Test 3B failed and no --remote-pairing-port + remote_<UDID>.plist was provided "
-                            "for dynamic RemotePairing fallback."
+                            proxy = await tunnel_service.CoreDeviceTunnelProxy.create(cd_ld)
+                            return userspace_tunnel.TunnelProvider(service=proxy, lockdown=cd_ld)
+
+                        rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
+                            serial=udid,
+                            autopair=False,
+                            provider_factory=_coredevice_provider_factory,
                         )
-                    report["stage_b"]["checks"]["dynamic_remotepairing_fallback"] = rp_result
+                        rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=25.0)
+                        test3b_result["ok"] = True
+                        test3b_result["rsd_udid_masked"] = _mask_udid(str(getattr(rsd, "udid", udid)))
+                        test3b_result["rsd_product_version"] = getattr(rsd, "product_version", None)
+                    except Exception as exc:
+                        test3b_result["error_type"] = type(exc).__name__
+                        test3b_result["error"] = redact_remote_secrets(str(exc))
+                        test3b_result["classification"] = classify_ios_remote_error(str(exc))
+                        if rsd_tunnel is not None:
+                            with suppress(Exception):
+                                await rsd_tunnel.aclose()
+                            rsd_tunnel = None
+                    report["stage_b"]["checks"]["test_3b_coredevice_proxy_62078"] = test3b_result
+
+                    # --- Fallback: Dynamic RemotePairing over Tailscale ---
+                    if rsd is None:
+                        rp_result: dict[str, Any] = {"ok": False, "method": "RemotePairing_over_Tailscale"}
+                        if staged_home_rp is not None:
+                            try:
+                                rsd_tunnel = userspace_tunnel.UserspaceRsdTunnel(
+                                    serial=udid,
+                                    autopair=False,
+                                    remotepairing=True,
+                                    remotepairing_address=(vpn_host, rp_port),
+                                )
+                                rsd = await asyncio.wait_for(rsd_tunnel.aopen(), timeout=25.0)
+                                rp_result["ok"] = True
+                                rp_result["port"] = rp_port
+                            except Exception as exc:
+                                rp_result["error_type"] = type(exc).__name__
+                                rp_result["error"] = redact_remote_secrets(str(exc))
+                                rp_result["classification"] = classify_ios_remote_error(str(exc))
+                        else:
+                            rp_result["error"] = (
+                                "Test 3B failed and no `remote_<UDID>.plist` was present in UITA_IOS_PAIRING_BUNDLE "
+                                f"for RemotePairing on port {rp_port}."
+                            )
+                        report["stage_b"]["checks"]["dynamic_remotepairing_fallback"] = rp_result
 
                 if rsd is None:
                     if connectivity_only:
@@ -849,7 +1024,7 @@ async def _run_stages(args: argparse.Namespace) -> dict[str, Any]:
                 if not args.runner_ipa or not args.runner_bundle_id or not args.target_bundle_id:
                     raise ValueError("Stage C requires --runner-ipa, --runner-bundle-id, and --target-bundle-id.")
 
-                async with installation_proxy.InstallationProxyService(lockdown=tcp_lockdown) as installer:
+                async with installation_proxy.InstallationProxyService(lockdown=service_provider) as installer:
                     if args.host_ipa:
                         await installer.install_from_local(args.host_ipa)
                     await installer.install_from_local(args.runner_ipa)

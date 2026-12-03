@@ -215,10 +215,13 @@ class IosPairingRecordStore:
         if forbidden:
             raise ValueError(f"RemotePairing record contains Lockdown keys ({', '.join(forbidden)}); refusing Lockdown plist as RemotePairing.")
         # Schema 1: pymobiledevice3 11.x RemotePairing format (Ed25519 public/private + remote_unlock_host_key)
+        # Note: pymobiledevice3 stores `remote_unlock_host_key` as either base64 str, empty str "" (if unsupported),
+        # or raw bytes depending on transport framing. `host_identifier` (str) may also be stored for cross-host portability.
+        ru_key = doc.get("remote_unlock_host_key")
         is_pmd3_schema = (
             isinstance(doc.get("public_key"), (bytes, bytearray)) and len(doc["public_key"]) == 32
             and isinstance(doc.get("private_key"), (bytes, bytearray)) and len(doc["private_key"]) == 32
-            and isinstance(doc.get("remote_unlock_host_key"), (bytes, bytearray)) and len(doc["remote_unlock_host_key"]) >= 16
+            and (ru_key is None or isinstance(ru_key, (bytes, bytearray, str)))
         )
         # Schema 2: CoreDevice / idevice format (client_parameters dict or local_private_key bytes)
         is_coredevice_schema = (
