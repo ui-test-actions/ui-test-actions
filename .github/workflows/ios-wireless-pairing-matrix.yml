@@ -155,7 +155,13 @@ jobs:
                   assert "USERPROFILE" in env and "LOCALAPPDATA" in env
 
           # 3. Verify consumer workflow snippet uses official @v5 action ref
-          snippet = render_workflow_snippet(connectivity="tailscale-oidc", native_runner_free=True)
+          snippet = render_workflow_snippet(
+              connectivity="tailscale-oidc",
+              repo="org/private-ios-ci",
+              env_name="physical-devices",
+              use_signing_bundle=False,
+              native_runner_free=True,
+          )
           assert "uses: ui-test-actions/ui-test-actions@v5" in snippet
           print("Cross-platform wireless onboarding matrix check PASSED!")
           PY
