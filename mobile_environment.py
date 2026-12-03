@@ -16,6 +16,19 @@ ANDROID_PERMISSIONS = {
 IOS_PERMISSIONS = {"contacts", "microphone", "photos"}
 
 
+def is_android_emulator(driver):
+    serial = driver.legacy.adb[-1]
+    if serial.startswith("emulator-"):
+        return True
+    if ":" not in serial and "._adb-tls-" not in serial:
+        return False
+    try:
+        return any(driver.shell("getprop", key, timeout=3).strip() == b"1"
+                   for key in ("ro.kernel.qemu", "ro.boot.qemu"))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 class MobileEnvironment:
     def __init__(self, driver, configuration):
         self.driver = driver
@@ -28,7 +41,7 @@ class MobileEnvironment:
             for app, names in self.apps.items()
         ):
             raise ValueError("Configure mobile test environment entries for approved apps and supported permissions.")
-        if self.apps and self.android and not driver.legacy.adb[-1].startswith("emulator-"):
+        if self.apps and self.android and not is_android_emulator(driver):
             raise ValueError("App environment controls require an Android emulator.")
         self.previous_locales = {}
         self.previous_permissions = {}

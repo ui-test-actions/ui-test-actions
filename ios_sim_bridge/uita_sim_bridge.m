@@ -333,7 +333,10 @@ static NSArray<NSString *> *decodeTraitNames(uint64_t traits) {
     }
 
     NSString *role = automationTypeToRole(autoType, elType);
-    if ((traits & (1ULL << 24)) != 0) {
+    BOOL secure = (traits & (1ULL << 24)) != 0 || [role isEqualToString:@"AXSecureTextField"]
+        || [elType localizedCaseInsensitiveContainsString:@"secure"]
+        || [elType localizedCaseInsensitiveContainsString:@"password"];
+    if (secure) {
         role = @"AXSecureTextField";
     } else if ((traits & (1ULL << 18)) != 0 && [role isEqualToString:@"AXGroup"]) {
         role = (traits & (1ULL << 10)) != 0 ? @"AXSearchField" : @"AXTextField";
@@ -345,14 +348,18 @@ static NSArray<NSString *> *decodeTraitNames(uint64_t traits) {
     node[@"role"] = role;
     node[@"pid"] = @(pid);
     if (elType.length > 0) node[@"type"] = elType;
-    if (label.length > 0) node[@"AXLabel"] = label;
-    if (valueObj != nil) node[@"AXValue"] = valueObj;
-    if (placeholder.length > 0) node[@"placeholder"] = placeholder;
-    if (identifier.length > 0) node[@"AXUniqueId"] = identifier;
+    if (!secure) {
+        if (label.length > 0) node[@"AXLabel"] = label;
+        if (valueObj != nil) node[@"AXValue"] = valueObj;
+        if (placeholder.length > 0) node[@"placeholder"] = placeholder;
+        if (identifier.length > 0) node[@"AXUniqueId"] = identifier;
+    }
     if (frameDict != nil) node[@"frame"] = frameDict;
     node[@"enabled"] = @(enabled && (traits & (1ULL << 8)) == 0);
     NSArray<NSString *> *traitNames = decodeTraitNames(traits);
     if (traitNames.count > 0) node[@"traits"] = traitNames;
+
+    if (secure) return node;
 
     NSArray *rawChildren = ((NSDictionary *)snapshot)[kSnapChildren];
     NSMutableArray *childrenOut = [NSMutableArray array];

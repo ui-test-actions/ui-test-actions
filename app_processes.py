@@ -45,6 +45,12 @@ class DesktopApps:
             return fn(node, snapshot, force=force)
         return None
 
+    def try_semantic_focus(self, node, snapshot=None, *, force=False):
+        fn = getattr(self.driver, "try_semantic_focus", None)
+        if callable(fn):
+            return fn(node, snapshot, force=force)
+        return None
+
     def capabilities(self):
         commands = set(self.driver.capabilities())
         if self.apps:
@@ -108,5 +114,21 @@ class DesktopApps:
             process.wait(timeout=3)
 
     def close(self):
-        for process in self.running.values():
-            self.terminate(process)
+        first_error = None
+        try:
+            for process in list(self.running.values()):
+                try:
+                    self.terminate(process)
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        finally:
+            close_driver = getattr(self.driver, "close", None)
+            if callable(close_driver):
+                try:
+                    close_driver()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error

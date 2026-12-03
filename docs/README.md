@@ -1,6 +1,6 @@
 # Documentation Hub
 
-Welcome to the `ui-test-actions` documentation (`v4.2.0`). Use this map to jump directly to the guide that matches your workflow.
+Welcome to the `ui-test-actions` documentation (`v5.0.0`). Use this map to jump directly to the guide that matches your workflow.
 
 ---
 
@@ -26,6 +26,7 @@ Welcome to the `ui-test-actions` documentation (`v4.2.0`). Use this map to jump 
 
 | Guide | Summary |
 |---|---|
+| **[Remote Physical Device Connectivity](remote-physical-devices.md)** | PC-free direct VPN & E2EE WSS Android relay (`uita-phone-relay`), portable iOS pairing records (`pymobiledevice3`/`idevice`/`go-ios`), and Architecture E local connector fallback |
 | **[Physical Android & iOS Devices](physical-devices.md)** | USB & wireless ADB, iOS `devicectl` / signing / Developer Mode, self-hosted runners, and hardware acceptance checklist |
 | **[Multi-Device Orchestration](multi-device.md)** | Synchronized 2–8 device scenarios (`coordinate.py`), cross-device value captures, and staged assertions |
 | **[Record & Replay](record-replay.md)** | Recording live interactions (`trace.start`/`trace.stop`), parameterized YAML/Python export, and deterministic replay |

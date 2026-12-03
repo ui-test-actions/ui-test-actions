@@ -3,7 +3,7 @@ import { createInterface } from "node:readline"
 
 export type Json = null | boolean | number | string | Json[] | { [name: string]: Json }
 export type Params = { [name: string]: Json }
-export type UiAction = { command: string; params?: Params }
+export type UiAction = { command: string; params?: Params; step_id?: string }
 export type Target = "linux" | "windows" | "macos" | "android" | "ios"
 export type LiveDevice =
   | { device: string; available: true; target: Target; seconds_remaining: number }
@@ -156,6 +156,13 @@ export class UiTestClient {
     limitOrOptions:
       | number
       | {
+          window_id?: string
+          scope?: "active" | "all" | "app" | "system"
+          include_hidden?: boolean
+          scope_selector?: Params
+          properties?: string[]
+          max_text_len?: number
+          wait_idle_ms?: number
           limit?: number
           format?: "full" | "compact" | "summary"
           interactive_only?: boolean
@@ -173,6 +180,11 @@ export class UiTestClient {
   async diff(
     device: string,
     options: {
+      window_id?: string
+      scope?: "active" | "all" | "app" | "system"
+      include_hidden?: boolean
+      bounds_tolerance?: number
+      full_recovery_ratio?: number
       from_generation?: number
       from_snapshot_id?: string
       format?: "full" | "compact" | "summary"
@@ -186,6 +198,7 @@ export class UiTestClient {
     device: string,
     options: {
       mode?: "off" | "fast" | "normal" | "strict" | "target"
+      target_selector?: Params
       quiet_ms?: number
       timeout_ms?: number
       return_format?: "none" | "compact" | "summary" | "diff" | "full"

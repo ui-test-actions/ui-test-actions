@@ -11,7 +11,7 @@ import sys
 def linux_process(pid):
     path = Path("/proc") / str(pid) / "stat"
     try:
-        fields = path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        fields = path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
     except FileNotFoundError:
         return None
     ticks = int(fields[11]) + int(fields[12])
@@ -143,7 +143,8 @@ def simulator_metrics(simctl, identifier):
         try:
             sample = mac_process(pid)
         except (OSError, subprocess.SubprocessError):
-            sample = {"pid": pid, "source": "simulator:launchctl"}
+            result["pid"] = pid
+            return result
         if sample is None:
             result["running"] = False
         else:

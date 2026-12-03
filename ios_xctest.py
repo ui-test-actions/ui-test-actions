@@ -10,6 +10,7 @@ Enables:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -126,18 +127,39 @@ def _allocate_port() -> int:
         return s.getsockname()[1]
 
 
-class XCTestClient:
-    """Loopback HTTP client for `UitaXCTestRunner`."""
+_PRIVATE_RUNNER_NETWORKS = tuple(map(ipaddress.ip_network, (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
+)))
 
-    def __init__(self, endpoint: str, *, token: str = ""):
+
+def _allowed_runner_host(host, allow_private_network):
+    if host in ("127.0.0.1", "::1", "localhost"):
+        return True
+    if allow_private_network is not True or not host or "%" in host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in _PRIVATE_RUNNER_NETWORKS)
+
+
+class XCTestClient:
+    """HTTP client for a local runner or an explicitly enabled private IP endpoint."""
+
+    def __init__(self, endpoint: str, *, token: str = "", allow_private_network: bool | None = None):
+        if allow_private_network is None:
+            allow_private_network = os.environ.get("UI_TEST_IOS_XCTEST_ALLOW_PRIVATE_NETWORK") == "1"
         parsed = urlsplit(endpoint)
         if (
             parsed.scheme != "http"
-            or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+            or not _allowed_runner_host(parsed.hostname, allow_private_network)
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment
             or parsed.port is None
             or not 1024 <= parsed.port <= 65535
         ):
-            raise ValueError("ios-xctest-url must be an explicit loopback HTTP URL with a port.")
+            raise ValueError("ios-xctest-url must be an allowed HTTP host with an explicit port (loopback by default).")
         self.host = parsed.hostname
         self.port = parsed.port
         self.token = token
@@ -160,7 +182,9 @@ class XCTestClient:
             raise RuntimeError(f"XCTest runner request failed: {exc}") from None
         finally:
             conn.close()
-        if len(raw) > MAX_XCTEST_RESPONSE or resp.status >= 300:
+        if len(raw) > MAX_XCTEST_RESPONSE:
+            raise RuntimeError("XCTest runner response exceeded the size limit.")
+        if resp.status >= 300:
             raise RuntimeError(f"XCTest runner returned HTTP {resp.status}")
         return resp.getheader("Content-Type", ""), raw
 
@@ -416,8 +440,8 @@ class IosXCTestDriver:
 
     supports_semantic_click_target = True
 
-    def __init__(self, endpoint: str, mobile, *, token: str = ""):
-        self.client = XCTestClient(endpoint, token=token)
+    def __init__(self, endpoint: str, mobile, *, token: str = "", allow_private_network: bool | None = None):
+        self.client = XCTestClient(endpoint, token=token, allow_private_network=allow_private_network)
         self.mobile = mobile
         self.viewport = None
         self.capture_size = None

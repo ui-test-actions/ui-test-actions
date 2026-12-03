@@ -9,7 +9,7 @@ import sys
 from tempfile import mkdtemp
 
 from agent import ClientError
-from contract import BATCH_REQUEST, BOOLEAN, OBSERVATION_FORMAT, OPERATION_REQUEST, SETTLE_MODE, choice, integer, obj, string, validate
+from contract import BATCH_REQUEST, COMMANDS, OPERATION_REQUEST, choice, integer, obj, string, validate
 from explore import ASSERTION
 from ui_sdk import SessionGroup
 
@@ -27,34 +27,27 @@ TOOLS = {
     "ui_capabilities": ("Read the live device's supported commands and argument schemas.", obj(("device",), device=DEVICE)),
     "ui_inspect": (
         "Observe the device's native accessibility tree in full, compact, or summary token-optimized format.",
-        obj(("device",), device=DEVICE, limit=integer(1, 1200), format=OBSERVATION_FORMAT,
-            interactive_only=BOOLEAN, visible_only=BOOLEAN, max_depth=integer(1, 64),
-            force_refresh=BOOLEAN, ref_all=BOOLEAN),
+        obj(("device",), device=DEVICE, **COMMANDS["tree.snapshot"]["properties"]),
     ),
     "ui_diff": (
         "Compute a token-efficient structural diff against a previous snapshot generation.",
-        obj(("device",), device=DEVICE, from_generation=integer(1, 2147483647),
-            from_snapshot_id=string(128), format=OBSERVATION_FORMAT, force_refresh=BOOLEAN),
+        obj(("device",), device=DEVICE, **COMMANDS["tree.diff"]["properties"]),
     ),
     "ui_settle": (
         "Wait for the UI to settle automatically with volatile-widget quarantine.",
-        obj(("device",), device=DEVICE, mode=SETTLE_MODE, quiet_ms=integer(50, 5000),
-            timeout_ms=integer(100, 30000),
-            return_format=choice("none", "compact", "summary", "diff", "full")),
+        obj(("device",), device=DEVICE, **COMMANDS["ui.settle"]["properties"]),
     ),
     "ui_devices": (
         "List discovered physical devices, emulators, and simulators with readiness metadata.",
-        obj(("device",), device=DEVICE, platform=choice("all", "android", "ios"), probe=BOOLEAN),
+        obj(("device",), device=DEVICE, **COMMANDS["device.list"]["properties"]),
     ),
     "ui_reserve_device": (
         "Acquire or renew an exclusive decentralized device lease.",
-        obj(("device",), device=DEVICE, device_key=string(256), agent_id=string(128),
-            ttl_ms=integer(5000, 3600000), wait_ms=integer(0, 60000)),
+        obj(("device",), device=DEVICE, **COMMANDS["device.reserve"]["properties"]),
     ),
     "ui_release_device": (
         "Release a decentralized device lease.",
-        obj(("device",), device=DEVICE, device_key=string(256), lease_id=string(128),
-            fence_token=integer(1, 2147483647)),
+        obj(("device",), device=DEVICE, **COMMANDS["device.release"]["properties"]),
     ),
     "ui_takeover": (
         "Start, release, or inspect Human Takeover pause on the device.",
@@ -110,6 +103,7 @@ class MCP:
                 return tool_result({"report": report, "evidence": str(output)}, error=report["status"] != "passed")
 
             device = self.sessions.device(params["device"])
+            options = {key: value for key, value in params.items() if key != "device"}
             if name == "ui_screenshot":
                 image = device.screenshot()
                 return tool_result({"device": params["device"], "bytes": len(image)},
@@ -125,44 +119,17 @@ class MCP:
             if name == "ui_capabilities":
                 result = device.capabilities()
             elif name == "ui_inspect":
-                result = device.inspect(
-                    params.get("limit", 200),
-                    format=params.get("format", "full"),
-                    interactive_only=params.get("interactive_only", False),
-                    visible_only=params.get("visible_only", False),
-                    max_depth=params.get("max_depth"),
-                    force_refresh=params.get("force_refresh", False),
-                    ref_all=params.get("ref_all", False),
-                )
+                result = device.inspect(**options)
             elif name == "ui_diff":
-                result = device.diff(
-                    from_generation=params.get("from_generation"),
-                    from_snapshot_id=params.get("from_snapshot_id"),
-                    format=params.get("format", "compact"),
-                    force_refresh=params.get("force_refresh", False),
-                )
+                result = device.diff(**options)
             elif name == "ui_settle":
-                result = device.settle(
-                    mode=params.get("mode", "normal"),
-                    quiet_ms=params.get("quiet_ms"),
-                    timeout_ms=params.get("timeout_ms"),
-                    return_format=params.get("return_format", "none"),
-                )
+                result = device.settle(**options)
             elif name == "ui_devices":
-                result = device.devices(platform=params.get("platform", "all"), probe=params.get("probe", True))
+                result = device.devices(**options)
             elif name == "ui_reserve_device":
-                result = device.reserve_device(
-                    device_key=params.get("device_key"),
-                    agent_id=params.get("agent_id"),
-                    ttl_ms=params.get("ttl_ms", 60000),
-                    wait_ms=params.get("wait_ms", 0),
-                )
+                result = device.reserve_device(**options)
             elif name == "ui_release_device":
-                result = device.release_device(
-                    device_key=params.get("device_key"),
-                    lease_id=params.get("lease_id"),
-                    fence_token=params.get("fence_token"),
-                )
+                result = device.release_device(**options)
             elif name == "ui_takeover":
                 act = params["action"]
                 if act == "start":

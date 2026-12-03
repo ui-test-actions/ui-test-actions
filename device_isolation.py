@@ -13,9 +13,11 @@ import subprocess
 import threading
 import time
 import uuid
+import weakref
 
 if os.name == "nt":
     import ctypes
+    from ctypes import wintypes
     import msvcrt
 else:
     import fcntl
@@ -48,9 +50,34 @@ def _host_boot_id() -> str:
     return f"{platform.node()}:{os.name}"
 
 
+def _windows_process_identity(pid: int) -> tuple[bool, str]:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5, ""  # Access denied is consistent with a live owner.
+    try:
+        code = wintypes.DWORD()
+        if kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:
+            return False, ""
+        timestamps = [wintypes.FILETIME() for _ in range(4)]
+        if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in timestamps)):
+            created = timestamps[0]
+            return True, f"win:{(created.dwHighDateTime << 32) | created.dwLowDateTime}"
+        return True, ""
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _process_start_time(pid: int) -> str:
     if pid <= 0:
         return ""
+    if os.name == "nt":
+        return _windows_process_identity(pid)[1]
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.is_file():
         try:
@@ -79,23 +106,8 @@ def _is_process_alive(pid: int, expected_start_time: str = "", expected_boot_id:
     if expected_boot_id and expected_boot_id != _host_boot_id():
         return False
     if os.name == "nt":
-        # On Windows, os.kill(pid, 0) sends CTRL_C_EVENT to the console group!
-        # Use OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetExitCodeProcess instead.
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not handle:
-            err = ctypes.get_last_error()
-            # ERROR_ACCESS_DENIED (5) means the process exists under another user
-            return err == 5
-        try:
-            code = ctypes.c_ulong()
-            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return code.value == STILL_ACTIVE
-            return True
-        finally:
-            kernel32.CloseHandle(handle)
+        alive, actual = _windows_process_identity(pid)
+        return alive and not (expected_start_time and actual and actual != expected_start_time)
     # Check zombie on Linux /proc
     status_path = Path(f"/proc/{pid}/status")
     if status_path.is_file():
@@ -135,7 +147,7 @@ class DeviceLockStore:
     """Zero-daemon decentralized device reservation store using short-lived kernel file locks."""
 
     _THREAD_LOCKS_GUARD = threading.Lock()
-    _THREAD_LOCKS: dict[str, threading.Lock] = {}
+    _THREAD_LOCKS = weakref.WeakValueDictionary()
 
     def __init__(self, state_dir: Path | str | None = None):
         self.root = Path(state_dir).resolve() if state_dir is not None else _default_state_dir()
@@ -183,24 +195,22 @@ class DeviceLockStore:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
                 yield d / "state.json"
             finally:
-                try:
-                    if os.name == "nt":
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                finally:
-                    fh.close()
+                # Closing the descriptor releases any acquired kernel lock, including
+                # when acquisition was interrupted before the context was entered.
+                fh.close()
 
     @staticmethod
     def _load_state(state_path: Path, device_key: str) -> dict:
-        if state_path.is_file():
-            try:
-                data = json.loads(state_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and "fence_token" in data:
-                    return data
-            except (OSError, ValueError):
-                pass
+        try:
+            raw = state_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
+        else:
+            data = json.loads(raw)
+            if (not isinstance(data, dict) or data.get("device_key") != device_key
+                    or type(data.get("fence_token")) is not int):
+                raise ValueError("Invalid device reservation state")
+            return data
         return {
             "schema_version": 1,
             "device_key": device_key,
@@ -223,15 +233,18 @@ class DeviceLockStore:
     def _save_state(state_path: Path, state: dict):
         tmp = state_path.parent / f".state.{secrets.token_hex(6)}.tmp"
         payload = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, state_path)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, state_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @staticmethod
     def _reconcile_expired(state: dict, now: int) -> None:
@@ -288,8 +301,8 @@ class DeviceLockStore:
         }
         deadline = time.monotonic() + max(0, wait_ms) / 1000.0
         while True:
-            now = _now_ms()
             with self._mutex(device_key) as state_path:
+                now = _now_ms()
                 state = self._load_state(state_path, device_key)
                 self._reconcile_expired(state, now)
                 ht = state["human_takeover"]
@@ -358,8 +371,8 @@ class DeviceLockStore:
             time.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
 
     def heartbeat(self, device_key: str, *, lease_id: str, fence_token: int) -> dict:
-        now = _now_ms()
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             self._reconcile_expired(state, now)
             lease = state.get("lease")
@@ -377,8 +390,8 @@ class DeviceLockStore:
             }
 
     def release(self, device_key: str, *, lease_id: str, fence_token: int | None = None) -> dict:
-        now = _now_ms()
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             self._reconcile_expired(state, now)
             lease = state.get("lease")
@@ -387,10 +400,17 @@ class DeviceLockStore:
                 return {"device_key": device_key, "released": False, "reason": "not_owned"}
             if lease["lease_id"] != lease_id or (fence_token is not None and lease["fence_token"] != fence_token):
                 raise IsolationError("fence_token_stale", "Cannot release a lease owned by another agent.", 409)
+            self._require_drained(lease, now)
             state["lease"] = None
             state["fence_token"] += 1
             self._save_state(state_path, state)
             return {"device_key": device_key, "released": True, "fence_token": state["fence_token"]}
+
+    @staticmethod
+    def _require_drained(lease, now):
+        active = lease["in_flight"]
+        if active["count"] and now <= active["deadline_at_ms"]:
+            raise IsolationError("device_in_use", "A device mutation is still running.", 409)
 
     def transfer(
         self,
@@ -403,9 +423,9 @@ class DeviceLockStore:
         ttl_ms: int = DEFAULT_LEASE_TTL_MS,
     ) -> dict:
         """Atomically transfer exclusive ownership from one agent to another, invalidating the old fence token."""
-        now = _now_ms()
         new_pid = os.getpid() if to_pid is None else int(to_pid)
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             self._reconcile_expired(state, now)
             lease = state.get("lease")
@@ -414,6 +434,7 @@ class DeviceLockStore:
             if state["human_takeover"].get("active"):
                 raise IsolationError("human_takeover_active", "Cannot transfer ownership during Human Takeover.", 423)
             state["fence_token"] += 1
+            self._require_drained(lease, now)
             new_token = state["fence_token"]
             new_lease_id = uuid.uuid4().hex
             state["lease"] = {
@@ -453,8 +474,8 @@ class DeviceLockStore:
         op_timeout_ms: int = DEFAULT_INFLIGHT_TIMEOUT_MS,
     ):
         """Pre-dispatch and post-dispatch monotonic fencing gate + in-flight lease protection."""
-        now = _now_ms()
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             self._reconcile_expired(state, now)
             ht = state["human_takeover"]
@@ -486,8 +507,8 @@ class DeviceLockStore:
         try:
             yield fence_token
         finally:
-            end_now = _now_ms()
             with self._mutex(device_key) as state_path:
+                end_now = _now_ms()
                 state = self._load_state(state_path, device_key)
                 lease = state.get("lease")
                 if lease and lease["lease_id"] == lease_id and lease["fence_token"] == fence_token:
@@ -545,9 +566,13 @@ class DeviceLockStore:
 
         with self._mutex(device_key) as state_path:
             state = self._load_state(state_path, device_key)
-            if state["human_takeover"].get("hold_id") == hold_id:
-                state["human_takeover"]["state"] = "active"
+            self._reconcile_expired(state, _now_ms())
+            hold = state["human_takeover"]
+            if not hold.get("active") or hold.get("hold_id") != hold_id:
                 self._save_state(state_path, state)
+                raise IsolationError("hold_mismatch", "Human Takeover ended during activation.", 409)
+            hold["state"] = "active"
+            self._save_state(state_path, state)
             return {
                 "device_key": device_key,
                 "hold_id": hold_id,
@@ -560,8 +585,8 @@ class DeviceLockStore:
 
     def human_takeover_release(self, device_key: str, *, hold_id: str | None = None) -> dict:
         """Release Human Takeover and refresh the paused agent's lease TTL for seamless resumption."""
-        now = _now_ms()
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             ht = state["human_takeover"]
             if hold_id and ht.get("hold_id") and ht["hold_id"] != hold_id:
@@ -589,8 +614,8 @@ class DeviceLockStore:
             }
 
     def inspect(self, device_key: str) -> dict:
-        now = _now_ms()
         with self._mutex(device_key) as state_path:
+            now = _now_ms()
             state = self._load_state(state_path, device_key)
             self._reconcile_expired(state, now)
             self._save_state(state_path, state)

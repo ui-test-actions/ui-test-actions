@@ -868,7 +868,9 @@ public final class DaemonInstrumentation extends Instrumentation {
             out.add(cn);
         }
 
-        // Always traverse children even when an ancestor container reports !visible (e.g. Compose
+        if (password) return;
+
+        // Traverse children even when an ancestor container reports !visible (e.g. Compose
         // AlertDialog / DialogLayout / AndroidComposeView wrappers whose descendants are visible).
         int childCount = node.getChildCount();
         if (childCount <= 0 && activeWindow && depth <= 6

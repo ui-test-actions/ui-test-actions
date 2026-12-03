@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from agent import ClientError
+from contract import BATCH_REQUEST, public_error_code, validate
 from ui_sdk import SessionGroup
 from workflow import read_mapping
 
@@ -57,7 +58,9 @@ def main():
                                       request_id=args.request_id)
             elif args.command == "batch":
                 data = read_mapping(args.operations)
-                value = device.batch(data["steps"], request_id=args.request_id)
+                validate(data, BATCH_REQUEST, "batch")
+                value = device.batch(data["steps"], request_id=args.request_id or data.get("request_id"),
+                                     policy=data.get("policy"), timeout_ms=data.get("timeout_ms"))
             elif args.command == "assert":
                 value = device.expect(read_mapping(args.expectation))
             else:
@@ -67,8 +70,8 @@ def main():
         print(json.dumps(value, ensure_ascii=False))
         return 1 if outcome != "passed" or value.get("ok") is False or value.get("satisfied") is False else 0
     except ClientError as error:
-        print(json.dumps({"ok": False, "http_status": error.status, "error": (error.payload or {}).get("error")
-                          or {"message": str(error)}}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"ok": False, "http_status": error.status, "error": {"code": public_error_code(error.code),
+                          "message": "The session could not complete the request."}}, ensure_ascii=False), file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         print(json.dumps({"ok": False, "error": {"message": str(error)}}, ensure_ascii=False), file=sys.stderr)

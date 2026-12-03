@@ -1,6 +1,7 @@
 """Publish the connection file, then hold the GitHub job open for the UI server."""
 
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -47,6 +48,15 @@ def start():
             output.write(f"session-id={session_id}\n")
     except BaseException:
         (work / "stop").touch()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=5)
         raise
 
 
@@ -70,16 +80,20 @@ def hold():
         heartbeat.touch()
         renew = time.monotonic() + 2
         deadline = time.monotonic() + int(os.environ["UI_TEST_DURATION"]) * 60 + 45
+        previous_expiry = None
         while not outcome.exists():
             now = time.monotonic()
             if deadline_file.exists():
                 try:
-                    ext = json.loads(deadline_file.read_text(encoding="utf-8")).get("expires_unix")
-                    if isinstance(ext, (int, float)):
-                        extended_mono = now + max(0.0, ext - time.time()) + 45
+                    ext = json.loads(deadline_file.read_text(encoding="utf-8"))
+                    ext = ext.get("expires_unix") if isinstance(ext, dict) else None
+                    if (type(ext) in (int, float) and math.isfinite(ext)
+                            and (previous_expiry is None or ext > previous_expiry)):
+                        previous_expiry = ext
+                        extended_mono = now + (ext - time.time()) + 45
                         if extended_mono > deadline:
                             deadline = extended_mono
-                except (OSError, ValueError):
+                except (OSError, ValueError, OverflowError):
                     pass
             if now >= deadline:
                 raise RuntimeError("UI server did not report completion")

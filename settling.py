@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import time
 
 from semantics import is_actionable, match_node, build_index, unified_label
@@ -37,12 +38,12 @@ def _is_inherently_volatile(node: dict) -> bool:
 def _node_stability_fp(node: dict) -> tuple:
     """Quantized stability fingerprint for a visible node (tolerance ±2px)."""
     b = node.get("bounds") or {}
-    q = (
-        round(b.get("x", 0) / 2),
-        round(b.get("y", 0) / 2),
-        round(b.get("width", 0) / 2),
-        round(b.get("height", 0) / 2),
-    ) if b else None
+    q = None
+    if isinstance(b, dict) and b:
+        values = tuple(b.get(key, 0) for key in ("x", "y", "width", "height"))
+        if (all(type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max for v in values)
+                and values[2] > 0 and values[3] > 0):
+            q = tuple(round(v / 2) for v in values)
     props = node.get("properties") or {}
     return (
         node.get("role") or "view",
@@ -67,12 +68,17 @@ def _node_identity_key(node: dict, idx: int) -> str:
 
 def _tree_map(snapshot: dict, ignore_keys: set[str]) -> dict[str, tuple]:
     out = {}
+    occurrences = {}
     for idx, n in enumerate(snapshot.get("nodes") or ()):
         if not n.get("visible", True):
             continue
         if _is_inherently_volatile(n):
             continue
         key = _node_identity_key(n, idx)
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        if occurrence:
+            key = f"{key}#{occurrence}"
         if key in ignore_keys:
             continue
         out[key] = _node_stability_fp(n)
@@ -115,37 +121,45 @@ def settle_ui(
 
     # Phase 1: Fast native event-sequence idle wait (e.g. Android AccessibilityDaemon event_seq)
     if native_status_fn is not None:
-        try:
-            native_cap = min(deadline, started + min(req_quiet * 2.5, 1200) / 1000.0)
-            st0 = native_status_fn()
-            if isinstance(st0, dict) and "event_seq" in st0:
-                last_seq = st0["event_seq"]
-                quiet_since = time.monotonic()
-                while time.monotonic() < native_cap:
-                    if check_live_fn:
-                        check_live_fn()
-                    st = native_status_fn()
-                    if not isinstance(st, dict) or "event_seq" not in st:
-                        break
-                    if st["event_seq"] != last_seq:
-                        last_seq = st["event_seq"]
-                        quiet_since = time.monotonic()
-                    else:
-                        if st.get("quiet_ms", 0) >= req_quiet or (time.monotonic() - quiet_since) * 1000 >= req_quiet:
-                            snap = capture_fn()
-                            return {
-                                "settled": True,
-                                "mode": mode,
-                                "reason": "native_idle",
-                                "waited_ms": round((time.monotonic() - started) * 1000, 1),
-                                "polls": 1,
-                                "event_seq": last_seq,
-                                "ignored_volatile_nodes": [],
-                                "snapshot": snap,
-                            }
-                    time.sleep(min(0.06, max(0.015, native_cap - time.monotonic())))
-        except Exception:
-            pass
+        native_cap = min(deadline, started + min(req_quiet * 2.5, 1200) / 1000.0)
+
+        def read_status():
+            try:
+                return native_status_fn()
+            except Exception:
+                return None
+
+        st0 = read_status()
+        if isinstance(st0, dict) and "event_seq" in st0:
+            last_seq = st0["event_seq"]
+            quiet_since = time.monotonic()
+            while time.monotonic() < native_cap:
+                if check_live_fn:
+                    check_live_fn()
+                st = read_status()
+                if not isinstance(st, dict) or "event_seq" not in st:
+                    break
+                if st["event_seq"] != last_seq:
+                    last_seq = st["event_seq"]
+                    quiet_since = time.monotonic()
+                else:
+                    if st.get("quiet_ms", 0) >= req_quiet or (time.monotonic() - quiet_since) * 1000 >= req_quiet:
+                        snap = capture_fn()
+                        if time.monotonic() >= deadline:
+                            return {"settled": False, "mode": mode, "reason": "timeout",
+                                    "waited_ms": round((time.monotonic() - started) * 1000, 1),
+                                    "polls": 1, "ignored_volatile_nodes": [], "snapshot": snap}
+                        return {
+                            "settled": True,
+                            "mode": mode,
+                            "reason": "native_idle",
+                            "waited_ms": round((time.monotonic() - started) * 1000, 1),
+                            "polls": 1,
+                            "event_seq": last_seq,
+                            "ignored_volatile_nodes": [],
+                            "snapshot": snap,
+                        }
+                time.sleep(min(0.06, max(0.0, native_cap - time.monotonic())))
 
     # Phase 2: Adaptive tree-stability loop with volatile-widget quarantine
     quarantined: set[str] = set()
@@ -158,7 +172,7 @@ def settle_ui(
     target_stable_hits = 0
     visual_prev = None
 
-    while True:
+    while polls == 0 or time.monotonic() < deadline:
         if check_live_fn:
             check_live_fn()
         snap = capture_fn()
@@ -166,11 +180,17 @@ def settle_ui(
         last_snap = snap
         now = time.monotonic()
 
+        if now >= deadline:
+            break
+
         # Target-scoped fast settling
         if mode == "target" and target_selector:
             by_id, children_by_id = build_index(snap.get("nodes") or [])
             matches = [n for n in (snap.get("nodes") or []) if match_node(n, target_selector, by_id, children_by_id)]
             actionable = [n for n in matches if not viewport or is_actionable(n, viewport)]
+            if not actionable:
+                target_prev_bounds = None
+                target_stable_hits = 0
             if actionable:
                 b = actionable[0].get("bounds")
                 if target_prev_bounds is not None and b == target_prev_bounds:
@@ -194,6 +214,9 @@ def settle_ui(
         if visual_sample_fn is not None and len(cur_map) < 5 and mode == "strict":
             try:
                 cur_vis = visual_sample_fn()
+                now = time.monotonic()
+                if now >= deadline:
+                    break
                 if visual_prev is not None and cur_vis == visual_prev:
                     if quiet_since is None:
                         quiet_since = now
@@ -263,15 +286,7 @@ def settle_ui(
         prev_map = cur_map
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {
-                "settled": False,
-                "mode": mode,
-                "reason": "timeout",
-                "waited_ms": round((time.monotonic() - started) * 1000, 1),
-                "polls": polls,
-                "ignored_volatile_nodes": sorted(quarantined),
-                "snapshot": last_snap,
-            }
+            break
 
         # Deadline-exact adaptive sleep
         poll_cap = max(0.025, min(0.25, req_quiet / 1000.0))
@@ -280,4 +295,14 @@ def settle_ui(
             sleep_s = min(poll_cap, rem_quiet, remaining)
         else:
             sleep_s = min(poll_cap, remaining)
-        time.sleep(max(0.01, sleep_s))
+        time.sleep(sleep_s)
+
+    return {
+        "settled": False,
+        "mode": mode,
+        "reason": "timeout",
+        "waited_ms": round((time.monotonic() - started) * 1000, 1),
+        "polls": polls,
+        "ignored_volatile_nodes": sorted(quarantined),
+        "snapshot": last_snap,
+    }

@@ -82,6 +82,7 @@ _IOS_ROLE_MAP = {
     "AXTab": "tab",
     "Tab": "tab",
     "XCUIElementTypeTab": "tab",
+    "AXTabBar": "tablist",
     "AXTabGroup": "tablist",
     "TabGroup": "tablist",
     "TabBar": "tablist",
@@ -95,9 +96,12 @@ _IOS_ROLE_MAP = {
     "AXSearchField": "textbox",
     "SearchField": "textbox",
     "XCUIElementTypeSearchField": "textbox",
+    "AXTextView": "textbox",
+    "TextView": "textbox",
     "AXTextArea": "textbox",
     "TextArea": "textbox",
     "XCUIElementTypeTextView": "textbox",
+    "AXScrollView": "scrollarea",
     "AXScrollArea": "scrollarea",
     "ScrollArea": "scrollarea",
     "ScrollView": "scrollarea",
@@ -367,6 +371,8 @@ def normalize_desktop_role(raw_role):
     lower = raw.lower()
     if lower in _DESKTOP_ROLE_MAP:
         return _DESKTOP_ROLE_MAP[lower]
+    if raw.startswith("AX") and raw in _IOS_ROLE_MAP:
+        return _IOS_ROLE_MAP[raw]
     cleaned = raw.removeprefix("AX").lower()
     return _DESKTOP_ROLE_MAP.get(cleaned, cleaned or "view")
 

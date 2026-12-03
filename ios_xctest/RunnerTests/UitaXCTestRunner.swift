@@ -63,6 +63,9 @@ final class UitaXCTestRunner: XCTestCase {
             XCTFail("Invalid port \(portNum)")
             return
         }
+        if authToken.isEmpty {
+            params.requiredInterfaceType = .loopback
+        }
         let listener = try NWListener(using: params, on: nwPort)
         self.listener = listener
 
@@ -106,6 +109,10 @@ final class UitaXCTestRunner: XCTestCase {
             if let chunk = chunk {
                 data.append(chunk)
             }
+            guard data.count <= 1_048_576 else {
+                conn.cancel()
+                return
+            }
             if let headerRange = data.range(of: Data("\r\n\r\n".utf8)) {
                 let headerData = data.subdata(in: 0..<headerRange.lowerBound)
                 let bodyStart = headerRange.upperBound
@@ -117,10 +124,14 @@ final class UitaXCTestRunner: XCTestCase {
                     if let idx = line.firstIndex(of: ":") {
                         let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
                         let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                        headers[k] = v
-                        if k == "content-length", let n = Int(v) {
+                        if k == "content-length" {
+                            guard headers[k] == nil, let n = Int(v), n >= 0, n <= 1_048_576 - bodyStart else {
+                                conn.cancel()
+                                return
+                            }
                             contentLength = n
                         }
+                        headers[k] = v
                     }
                 }
                 if data.count - bodyStart >= contentLength {
@@ -143,7 +154,7 @@ final class UitaXCTestRunner: XCTestCase {
 
     private func verifyToken(_ headers: [String: String]) -> Bool {
         if authToken.isEmpty { return true }
-        guard let provided = headers["x-uita-token"], provided.count == authToken.count else {
+        guard let provided = headers["x-uita-token"], provided.utf8.count == authToken.utf8.count else {
             return false
         }
         var diff: UInt8 = 0

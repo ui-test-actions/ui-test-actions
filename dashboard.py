@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
-                         "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'")
+                         "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -131,8 +131,8 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, mutate=False):
         state = self.server.dashboard
         host = f"127.0.0.1:{self.server.server_port}"
-        origin = self.headers.get("Origin")
-        if self.headers.get("Host") != host or (origin and origin != f"http://{host}"):
+        origins = self.headers.get_all("Origin", [])
+        if self.headers.get_all("Host") != [host] or (origins and origins != [f"http://{host}"]):
             return self.error(403, "origin_rejected", "Use the dashboard's exact loopback address.")
         parsed = urlsplit(self.path)
         path = parsed.path
@@ -142,9 +142,10 @@ class Handler(BaseHTTPRequestHandler):
             filename, kind = ASSETS[path]
             return self.reply(200, (Path(__file__).with_name("dashboard_assets") / filename).read_bytes(), kind)
         bearer = self.headers.get("Authorization", "")
-        if len(bearer) != 71 or not bearer.isascii() or not compare_digest(bearer, "Bearer " + state.token):
+        if (len(self.headers.get_all("Authorization", [])) != 1 or len(bearer) != 71
+                or not bearer.isascii() or not compare_digest(bearer, "Bearer " + state.token)):
             return self.error(401, "unauthorized", "Open the private dashboard link from its local process.")
-        if mutate and origin != f"http://{host}":
+        if mutate and not origins:
             return self.error(403, "origin_required", "Send browser mutations from the dashboard origin.")
         segments = path.split("/")[1:]
         try:
@@ -210,10 +211,17 @@ class Handler(BaseHTTPRequestHandler):
         raise LookupError
 
     def write_api(self, state, segments):
-        size = int(self.headers.get("Content-Length", "0"))
+        lengths = self.headers.get_all("Content-Length", [])
+        if (self.headers.get_all("Transfer-Encoding") or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,20}", lengths[0])):
+            raise ValueError("Invalid request framing.")
+        size = int(lengths[0])
         if self.headers.get_content_type() != "application/json" or not 1 <= size <= MAX_INPUT:
             raise ValueError("Invalid request body.")
-        body = json.loads(self.rfile.read(size))
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise ValueError("Incomplete request body.")
+        body = json.loads(data.decode("utf-8"))
         if segments == ["api", "run"]:
             started = state.start(body)
             if started:

@@ -537,6 +537,16 @@ class Automation:
                     details={"hold_id": self.local_takeover.get("hold_id"),
                              "reason": self.local_takeover.get("reason"), "dispatched": "no"},
                 )
+            isolated_key = getattr(self.session, "isolated_device_key", None)
+            if isinstance(isolated_key, str) and isolated_key:
+                lease = self.isolation_lease
+                if not isinstance(lease, dict) or lease.get("device_key") != isolated_key:
+                    raise CommandError(
+                        "fence_token_stale",
+                        "Refused mutation: session no longer holds the active device lease.",
+                        409,
+                        details={"device_key": isolated_key, "dispatched": "no"},
+                    )
             if self.isolation_lease is not None:
                 store = self._get_isolation_store()
                 try:
@@ -1617,60 +1627,171 @@ class Automation:
             "snapshot_id": after_tree["snapshot_id"],
         }
 
-    def focus_element(self, params):
-        node, _ = self._resolve_target_node(params, require_actionable=True)
-        x, y, _ = self._clipped_center(node)
+    _PASSWORD_PASTE_SETTLE_MAX_S = 0.45
+    _PASSWORD_PASTE_FLOOR_S = 0.25
+    _PASSWORD_PASTE_POLL_S = 0.04
+
+    def _activate_for_focus(self, params, *, force_semantic=False, resolved=None):
+        """Resolve a target element once and focus/activate it, preferring toolkit-native
+        semantic focus/click when coordinates are unreliable (e.g. Linux Java ATK Wrapper #68)."""
+        try_focus_fn = getattr(self.driver, "try_semantic_focus", None)
+        try_click_fn = getattr(self.driver, "try_semantic_click", None)
+        if resolved is not None:
+            node, current = resolved
+        else:
+            node, current = self._resolve_target_node(params, require_actionable=False, _for_action=True)
+        state = self._classify_target_state(node, current)
+
+        def _try_semantic():
+            for fn in (try_focus_fn, try_click_fn):
+                if callable(fn):
+                    res = fn(node, current, force=force_semantic)
+                    if isinstance(res, dict) and res.get("ok"):
+                        self.snapshot = None
+                        self.history.expire_refs()
+                        return res
+            return None
+
+        if state != "actionable":
+            if (
+                state != "hidden"
+                and (callable(try_focus_fn) or callable(try_click_fn))
+                and node.get("enabled", True)
+                and node.get("visible", True)
+                and not node.get("occluded")
+            ):
+                self.check_live()
+                sem = _try_semantic()
+                if sem is not None:
+                    return node, current, sem
+            self._raise_for_node_state(node, state, current)
+
+        if callable(try_focus_fn) or callable(try_click_fn):
+            self.check_live()
+            sem = _try_semantic()
+            if sem is not None:
+                return node, current, sem
+
+        x, y, _ = self._clipped_center(node, current)
         self.check_live()
         self.dispatch("pointer.click", {"x": x, "y": y})
+        return node, current, None
+
+    @staticmethod
+    def _observable_node_text_signature(node):
+        if not isinstance(node, dict):
+            return (0, 0)
+        text_val = node.get("text")
+        val_val = node.get("value")
+        t_len = len(str(text_val)) if text_val not in (None, "") else 0
+        v_len = len(str(val_val)) if val_val not in (None, "") else 0
+        return (t_len, v_len)
+
+    def _clear_password_clipboard_after_paste(self, node, pasted_text, *, paste_consumed=False):
+        """Wait only as long as needed for an async desktop Ctrl+V/Cmd+V paste into a
+        password field to be consumed before wiping the session clipboard (#69).
+        Fail-closed: always clears the clipboard in finally."""
+        if "clipboard.set" not in self.capabilities():
+            return
+        try:
+            if pasted_text and not paste_consumed:
+                before_sig = self._observable_node_text_signature(node)
+                node_id = node.get("id")
+                started = time.monotonic()
+                has_tree = "tree.snapshot" in self.capabilities()
+                while True:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= self._PASSWORD_PASTE_SETTLE_MAX_S:
+                        break
+                    time.sleep(min(self._PASSWORD_PASTE_POLL_S, self._PASSWORD_PASTE_SETTLE_MAX_S - elapsed))
+                    elapsed = time.monotonic() - started
+                    if has_tree and node_id is not None:
+                        try:
+                            after_tree = self.capture_tree()
+                            after_node = next((n for n in after_tree["nodes"] if n.get("id") == node_id), None)
+                            if after_node is not None:
+                                after_sig = self._observable_node_text_signature(after_node)
+                                # Exit immediately if the toolkit exposes bullet/value length change.
+                                if after_sig != before_sig and (after_sig[0] > 0 or after_sig[1] > 0):
+                                    break
+                        except (OSError, RuntimeError, CommandError):
+                            has_tree = False
+                    # When the accessibility tree strictly redacts password text to "", wait up to
+                    # the bounded delivery floor so async EDT/AppKit/Win32 paste handlers read it.
+                    if elapsed >= self._PASSWORD_PASTE_FLOOR_S:
+                        break
+        finally:
+            try:
+                self.driver.execute("clipboard.set", {"text": ""})
+            except (OSError, RuntimeError):
+                pass
+
+    def focus_element(self, params):
+        node, _current, sem = self._activate_for_focus(params)
         time.sleep(0.1)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         focused = after_node.get("properties", {}).get("focused") if after_node else None
-        return {"focused": focused, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        result = {"focused": focused, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if sem is not None:
+            result["method"] = sem.get("method")
+        return result
 
     def set_element_value(self, params):
-        node, _ = self._resolve_target_node(params, require_actionable=True)
+        node, current = self._resolve_target_node(params, require_actionable=False, _for_action=True)
         if node.get("role") == "slider" or node.get("properties", {}).get("adjustable"):
             num = parse_numeric_value(params["value"])
             if num is None:
                 raise CommandError("invalid_arguments", "Slider value must be numeric or percentage.")
             return self.adjust_element({**{k: params[k] for k in ("id", "snapshot_id", "selector", "index") if k in params},
                                         "value": num})
-        x, y, _ = self._clipped_center(node)
-        self.dispatch("pointer.click", {"x": x, "y": y})
+        node, _current, _sem = self._activate_for_focus(params, resolved=(node, current))
         time.sleep(0.1)
         replace = params.get("replace", True)
         text = str(params["value"])
-        self.dispatch("text.insert", {"text": text, "replace": replace})
-        if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():
-            try:
-                self.driver.execute("clipboard.set", {"text": ""})
-            except (OSError, RuntimeError):
-                pass
+        is_password = bool(node.get("properties", {}).get("password"))
+        insert_params = {"text": text, "replace": replace}
+        if is_password:
+            insert_params["_sensitive"] = True
+        paste_consumed = False
+        try:
+            res = self.dispatch("text.insert", insert_params)
+            if isinstance(res, dict):
+                paste_consumed = bool(res.pop("_paste_consumed", False))
+        finally:
+            if is_password:
+                self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         return {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
 
     def _scoped_text(self, name, params):
-        node, _ = self._resolve_target_node(params, require_actionable=True)
-        x, y, _ = self._clipped_center(node)
-        self.dispatch("pointer.click", {"x": x, "y": y})
+        node, _current, _sem = self._activate_for_focus(params)
         time.sleep(0.18)
         if params.get("verify_focus"):
             tree = self.capture_tree()
             refreshed = next((n for n in tree["nodes"] if n.get("id") == node["id"]), None)
-            if refreshed and refreshed.get("properties", {}).get("focused") is False:
+            if refreshed is None:
+                raise CommandError("element_not_actionable", "Target element disappeared before focus could be verified.", 422,
+                                   details={"element_id": node["id"], "reason": "target_missing"})
+            if refreshed.get("properties", {}).get("focused") is False:
                 raise CommandError("element_not_actionable", "Target element did not accept focus.", 422,
                                    details={"element_id": node["id"], "reason": "not_focused"})
         clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "ref", "index", "verify_focus")}
         if node.get("resource_id") and getattr(self.driver, "accepts_text_target", False):
             clean["_target_resource_id"] = node["resource_id"]
-        res = self.driver.execute(name, clean)
-        if node.get("properties", {}).get("password") and "clipboard.set" in self.capabilities():
-            try:
-                self.driver.execute("clipboard.set", {"text": ""})
-            except (OSError, RuntimeError):
-                pass
+        is_password = bool(node.get("properties", {}).get("password"))
+        pasted_text = str(clean.get("text", "")) if name in ("text.insert", "text.replace") else ""
+        if is_password and pasted_text:
+            clean["_sensitive"] = True
+        paste_consumed = False
+        try:
+            res = self.driver.execute(name, clean)
+            if isinstance(res, dict):
+                paste_consumed = bool(res.pop("_paste_consumed", False))
+        finally:
+            if is_password:
+                self._clear_password_clipboard_after_paste(node, pasted_text, paste_consumed=paste_consumed)
         return res
 
     def perform_element_action(self, params):

@@ -24,7 +24,7 @@ python3 ui.py --sessions sessions.json workflow android journey.yaml --output re
 python3 ui.py --sessions sessions.json coordinate pair.json --output pair-results
 ```
 
-Commands emit JSON and return a nonzero code for failed actions or assertions. Use `--request-id` on a retried action or batch to preserve its replay identity. Batch input is a JSON object with a `steps` array. The assert command accepts an [element or pixel expectation](record-replay.md). The coordinated workflow format and capture types remain the same as in [multi-device orchestration](multi-device.md).
+Commands emit JSON and return a nonzero code for failed actions or assertions. Use `--request-id` on a retried action or batch to preserve its replay identity. Batch input accepts the HTTP batch fields `steps`, `policy`, `timeout_ms`, and `request_id`. An explicit CLI `--request-id` takes precedence over the file. Each step may carry a `step_id`. The assert command accepts an [element or pixel expectation](record-replay.md). The coordinated workflow format and capture types remain the same as in [multi-device orchestration](multi-device.md).
 
 ## Python SDK
 
@@ -63,7 +63,7 @@ This adapter negotiates the 2025-11-25, 2025-06-18, and 2025-03-26 MCP revisions
 
 ## TypeScript SDK
 
-Use Node 24 with the same Python runtime and paths. The TypeScript SDK launches the same stdio backend so command semantics, assertions, and multi-device coordination all use the shared engine.
+Use Node 24 with the same Python runtime and paths. A TypeScript client timeout ends the local wait. A queued or running command can still complete. Supply a request ID for mutations and check its action status before deciding whether to retry. The TypeScript SDK launches the same stdio backend so command semantics, assertions, and multi-device coordination all use the shared engine.
 
 ```bash
 node examples/sdk.ts sessions.json android screen.png

@@ -177,11 +177,11 @@ class DesktopDriver:
             case "clipboard.set":
                 self.clipboard_write(params["text"])
             case "text.insert":
-                self.insert(params["text"], params.get("replace", False))
+                return self.insert(params["text"], params.get("replace", False), sensitive=bool(params.get("_sensitive"))) or {}
             case "text.replace":
-                self.insert(params["text"], True)
+                return self.insert(params["text"], True, sensitive=bool(params.get("_sensitive"))) or {}
             case "text.clear":
-                self.insert("", True)
+                return self.insert("", True, sensitive=bool(params.get("_sensitive"))) or {}
             case "tree.snapshot":
                 return self.tree(params)
             case "windows.list":
@@ -409,14 +409,63 @@ class DesktopDriver:
                 post(held.pop(), False)
                 time.sleep(0.015)
 
-    def insert(self, text, replace):
+    def _linux_x11_paste_once(self, text, *, timeout=0.6):
+        """Serve a single X11 CLIPBOARD paste via `xclip -loops 1` so password text is
+        held only until the target app consumes Ctrl+V, then exits without leaking (#69).
+        """
+        if "\x00" in text:
+            raise ValueError("Clipboard text cannot contain NUL")
+        encoded = text.encode("utf-8")
+        if len(encoded) > MAX_CLIPBOARD_BYTES:
+            raise ValueError("Clipboard text exceeds the session size limit")
+        proc = subprocess.Popen(
+            ["xclip", "-selection", "clipboard", "-i", "-t", "UTF8_STRING", "-loops", "1"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        consumed = False
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(encoded)
+            proc.stdin.close()
+            # Give xclip a short moment to acquire selection ownership before Ctrl+V.
+            time.sleep(0.02)
+            self.press(["ctrl", "v"])
+            try:
+                rc = proc.wait(timeout=timeout)
+                consumed = (rc == 0)
+            except subprocess.TimeoutExpired:
+                consumed = False
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=0.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+        return {"_paste_consumed": consumed}
+
+    def insert(self, text, replace, *, sensitive=False):
         if replace:
             self.press(["meta" if self.target == "macos" else "ctrl", "a"])
         if text:
+            if sensitive and self.target == "linux" and not self.win and not self.ax and getattr(self, "x11_clipboard", False):
+                try:
+                    return self._linux_x11_paste_once(text)
+                except OSError:
+                    pass
             self.clipboard_write(text)
             self.press(["meta" if self.target == "macos" else "ctrl", "v"])
+            if sensitive:
+                return {"_paste_consumed": False}
         elif replace:
             self.press(["backspace"])
+        return {}
 
     def clipboard_read(self):
         if self.win:
@@ -485,6 +534,86 @@ class DesktopDriver:
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
         return {}
 
+    @staticmethod
+    def _reap_worker(proc):
+        if proc is None:
+            return
+        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        else:
+            try:
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    @staticmethod
+    def _read_line_with_deadline(proc, timeout):
+        """Read one complete newline-terminated line within `timeout` seconds on POSIX and Windows."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        if platform.system() != "Windows":
+            import select
+            buf = getattr(proc, "_uita_read_buf", None)
+            if buf is None:
+                buf = bytearray()
+                setattr(proc, "_uita_read_buf", buf)
+            fd = proc.stdout.fileno()
+            while True:
+                nl = buf.find(b"\n")
+                if nl != -1:
+                    line_bytes = bytes(buf[:nl + 1])
+                    del buf[:nl + 1]
+                    return line_bytes.decode("utf-8", errors="replace")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Desktop accessibility worker timed out")
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    raise TimeoutError("Desktop accessibility worker timed out")
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if buf:
+                        line_bytes = bytes(buf)
+                        buf.clear()
+                        return line_bytes.decode("utf-8", errors="replace")
+                    raise ConnectionResetError("Desktop accessibility worker closed stdout")
+                buf.extend(chunk)
+        else:
+            import threading
+            result = []
+            err = []
+
+            def _reader():
+                try:
+                    result.append(proc.stdout.readline())
+                except Exception as exc:
+                    err.append(exc)
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+            t.join(max(0.05, deadline - time.monotonic()))
+            if t.is_alive():
+                raise TimeoutError("Desktop accessibility worker timed out")
+            if err:
+                raise err[0]
+            line = result[0] if result else ""
+            if not line:
+                raise ConnectionResetError("Desktop accessibility worker closed stdout")
+            return line
+
     def _start_line_worker(self, argv, *, ready_timeout=12.0):
         proc = subprocess.Popen(
             argv,
@@ -496,27 +625,21 @@ class DesktopDriver:
             errors="replace",
             bufsize=1,
         )
-        # Wait for the worker's single-line READY handshake.
-        deadline = time.monotonic() + ready_timeout
-        line = ""
-        if platform.system() != "Windows":
-            import select
-            rem = max(0.1, deadline - time.monotonic())
-            if select.select([proc.stdout], [], [], rem)[0]:
-                line = proc.stdout.readline().strip()
-        else:
-            line = proc.stdout.readline().strip()
+        # Wait for the worker's single-line READY handshake within the full deadline.
+        try:
+            line = self._read_line_with_deadline(proc, ready_timeout).strip()
+        except (OSError, TimeoutError, ConnectionResetError):
+            line = ""
         if line != "READY":
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+            self._reap_worker(proc)
             return None
         return proc
 
     def _query_line_worker(self, attr, argv, limit, *, timeout=10.0):
         proc = getattr(self, attr, None)
         if proc is None or proc.poll() is not None:
+            if proc is not None:
+                self._reap_worker(proc)
             proc = self._start_line_worker(argv, ready_timeout=12.0)
             setattr(self, attr, proc)
         if proc is None:
@@ -524,19 +647,10 @@ class DesktopDriver:
         try:
             proc.stdin.write(f"SNAPSHOT {int(limit)}\n")
             proc.stdin.flush()
-            if platform.system() != "Windows":
-                import select
-                if not select.select([proc.stdout], [], [], timeout)[0]:
-                    raise TimeoutError("Desktop accessibility worker timed out")
-            reply = proc.stdout.readline()
-            if not reply:
-                raise ConnectionResetError("Desktop accessibility worker closed stdout")
+            reply = self._read_line_with_deadline(proc, timeout)
             return json.loads(reply.lstrip("\ufeff"))
-        except (OSError, ValueError, TimeoutError):
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        except (OSError, ValueError, TimeoutError, ConnectionResetError):
+            self._reap_worker(proc)
             setattr(self, attr, None)
             return None
 
@@ -546,6 +660,8 @@ class DesktopDriver:
             return None
         proc = getattr(self, "_linux_worker", None)
         if proc is None or proc.poll() is not None:
+            if proc is not None:
+                self._reap_worker(proc)
             proc = self._start_line_worker(
                 ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
                 ready_timeout=10.0,
@@ -558,13 +674,7 @@ class DesktopDriver:
         try:
             proc.stdin.write(f"DO_ACTION {safe_id} {safe_act}\n")
             proc.stdin.flush()
-            if platform.system() != "Windows":
-                import select
-                if not select.select([proc.stdout], [], [], timeout)[0]:
-                    raise TimeoutError("Linux AT-SPI DO_ACTION timed out")
-            reply = proc.stdout.readline()
-            if not reply:
-                raise ConnectionResetError("Linux AT-SPI worker closed stdout")
+            reply = self._read_line_with_deadline(proc, timeout)
             parsed = json.loads(reply.lstrip("\ufeff"))
             if isinstance(parsed, dict) and parsed.get("ok"):
                 return {
@@ -574,16 +684,61 @@ class DesktopDriver:
                     "node_id": safe_id,
                 }
             return None
-        except (OSError, ValueError, TimeoutError):
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        except (OSError, ValueError, TimeoutError, ConnectionResetError):
+            self._reap_worker(proc)
             self._linux_worker = None
             return None
 
     @staticmethod
-    def _should_use_linux_atspi_action_click(node, snapshot=None, *, force=False):
+    def _is_linux_jaw_toolkit(node):
+        if not isinstance(node, dict):
+            return False
+        native = node.get("native") if isinstance(node.get("native"), dict) else {}
+        toolkit = str(native.get("toolkit") or "").lower()
+        owner = str(node.get("owner_app") or "").lower()
+        # Java ATK Wrapper (libatk-wrapper-java, including 0.40's "J2SE-access-bridge") shifts
+        # DESKTOP_COORDS/WINDOW_COORDS for nested Swing/AWT/Compose panes (#68).
+        if any(tok in toolkit for tok in ("jaw", "java", "swing", "awt", "compose", "j2se", "access-bridge")):
+            return True
+        if any(tok in owner for tok in ("java", "swing", "awt")):
+            return True
+        return False
+
+    @staticmethod
+    def _is_bounds_outside_window_or_viewport(node, snapshot=None, viewport=None):
+        if not isinstance(node, dict):
+            return False
+        if node.get("offscreen") is True:
+            return True
+        nb = node.get("bounds")
+        if not isinstance(nb, dict):
+            return False
+        cx = nb["x"] + nb["width"] // 2
+        cy = nb["y"] + nb["height"] // 2
+        if cx < 0 or cy < 0:
+            return True
+        if isinstance(snapshot, dict):
+            roots = [
+                n for n in (snapshot.get("nodes") or ())
+                if n.get("parent_id") is None and isinstance(n.get("bounds"), dict)
+            ]
+            if roots:
+                rb = roots[0]["bounds"]
+                if not (rb["x"] <= cx <= rb["x"] + rb["width"] and rb["y"] <= cy <= rb["y"] + rb["height"]):
+                    return True
+                return False
+            snap_vp = snapshot.get("viewport")
+            if isinstance(snap_vp, (list, tuple)) and len(snap_vp) == 2 and snap_vp[0] > 0 and snap_vp[1] > 0:
+                if not (0 <= cx < snap_vp[0] and 0 <= cy < snap_vp[1]):
+                    return True
+                return False
+        if isinstance(viewport, (list, tuple)) and len(viewport) == 2 and viewport[0] > 0 and viewport[1] > 0:
+            if not (0 <= cx < viewport[0] and 0 <= cy < viewport[1]):
+                return True
+        return False
+
+    @classmethod
+    def _should_use_linux_atspi_action_click(cls, node, snapshot=None, *, force=False, viewport=None):
         if not isinstance(node, dict) or not str(node.get("id") or "").startswith("atspi:"):
             return False
         native = node.get("native") if isinstance(node.get("native"), dict) else {}
@@ -593,25 +748,29 @@ class DesktopDriver:
             return False
         if force or os.environ.get("UI_TEST_LINUX_ATSPI_ACTION_CLICK") == "1":
             return True
-        toolkit = str(native.get("toolkit") or "").lower()
-        owner = str(node.get("owner_app") or "").lower()
-        # Java ATK Wrapper (libatk-wrapper-java) shifts DESKTOP_COORDS/WINDOW_COORDS for nested
-        # Compose/Swing panes; always prefer AT-SPI Action.doAction("click") for Java/JAW toolkits.
-        if any(tok in toolkit for tok in ("jaw", "java", "swing", "awt", "compose")):
+        if cls._is_linux_jaw_toolkit(node):
             return True
-        if any(tok in owner for tok in ("java", "swing", "awt")):
+        if cls._is_bounds_outside_window_or_viewport(node, snapshot, viewport=viewport):
             return True
-        # Also use AT-SPI Action when a child node's reported bounds extend outside its root window bounds.
-        nb = node.get("bounds")
-        if isinstance(nb, dict) and isinstance(snapshot, dict):
-            roots = [n for n in (snapshot.get("nodes") or ()) if n.get("parent_id") is None and isinstance(n.get("bounds"), dict)]
-            if roots:
-                rb = roots[0]["bounds"]
-                cx = nb["x"] + nb["width"] // 2
-                cy = nb["y"] + nb["height"] // 2
-                if not (rb["x"] <= cx <= rb["x"] + rb["width"] and rb["y"] <= cy <= rb["y"] + rb["height"]):
-                    return True
         return False
+
+    @classmethod
+    def _should_use_linux_atspi_focus(cls, node, snapshot=None, *, force=False, viewport=None):
+        if not isinstance(node, dict) or not str(node.get("id") or "").startswith("atspi:"):
+            return False
+        if force or os.environ.get("UI_TEST_LINUX_ATSPI_ACTION_CLICK") == "1":
+            return True
+        if cls._is_linux_jaw_toolkit(node):
+            return True
+        if cls._is_bounds_outside_window_or_viewport(node, snapshot, viewport=viewport):
+            return True
+        return False
+
+    def _driver_viewport(self):
+        sz = getattr(getattr(self, "legacy", None), "size", None)
+        if isinstance(sz, (list, tuple)) and len(sz) == 2 and sz[0] > 0 and sz[1] > 0:
+            return (int(sz[0]), int(sz[1]))
+        return None
 
     def try_semantic_click(self, node, snapshot=None, *, force=False):
         """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper).
@@ -625,8 +784,15 @@ class DesktopDriver:
                 return press(node)
             return None
         if not self.win and not self.ax:
-            if self._should_use_linux_atspi_action_click(node, snapshot, force=force):
+            if self._should_use_linux_atspi_action_click(node, snapshot, force=force, viewport=self._driver_viewport()):
                 return self._linux_atspi_do_action(node["id"], "click")
+        return None
+
+    def try_semantic_focus(self, node, snapshot=None, *, force=False):
+        """Focus a node via toolkit-native accessibility (e.g. Linux AT-SPI Component.grabFocus for JAW #68)."""
+        if not self.win and not self.ax:
+            if self._should_use_linux_atspi_focus(node, snapshot, force=force, viewport=self._driver_viewport()):
+                return self._linux_atspi_do_action(node["id"], "focus")
         return None
 
     def tree(self, params=None):
@@ -948,10 +1114,12 @@ while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
         if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
         $identity = $element.GetRuntimeId() -join '.'
         $nodeId = "win:$($current.ProcessId):$identity"
-        $nodes.Add(@{
+        $node = @{
             id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
             enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
-        })
+        }
+        if ($current.IsPassword) { $node.properties = @{ password = $true } }
+        $nodes.Add($node)
         if (-not $current.IsPassword) {
             $child = $walker.GetFirstChild($element)
             while ($child -and $nodes.Count + $queue.Count -lt $limit) {
@@ -1026,10 +1194,12 @@ while ($true) {
                 if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
                 $identity = $element.GetRuntimeId() -join '.'
                 $nodeId = "win:$($current.ProcessId):$identity"
-                $nodes.Add(@{
+                $node = @{
                     id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
                     enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
-                })
+                }
+                if ($current.IsPassword) { $node.properties = @{ password = $true } }
+                $nodes.Add($node)
                 if (-not $current.IsPassword) {
                     $child = $walker.GetFirstChild($element)
                     while ($child -and $nodes.Count + $queue.Count -lt $limit) {
@@ -1307,7 +1477,9 @@ class MacAccessibility:
                         if aid:
                             node["resource_id"] = aid
                             node["accessibility_id"] = aid
-                    if role in MAC_CHECKABLE_ROLES and not secure:
+                    if secure:
+                        node["properties"] = {"password": True}
+                    elif role in MAC_CHECKABLE_ROLES:
                         node["properties"] = {"checkable": True}
                         checked = parse_checked_value(text)
                         if checked is not None:
@@ -1790,7 +1962,13 @@ def linux_tree(limit=300, *, ref_store=None):
                     roots.append((window, app_name, toolkit_name))
     except Exception:
         raise RuntimeError("Could not query the Linux accessibility bus") from None
-    active = [entry for entry in roots if entry[0].getState().contains(pyatspi.STATE_ACTIVE)]
+    active = []
+    for entry in roots:
+        try:
+            if entry[0].getState().contains(pyatspi.STATE_ACTIVE):
+                active.append(entry)
+        except Exception:
+            continue
     if active:
         roots = active
     queue = deque((str(i), item, app_name, toolkit_name) for i, (item, app_name, toolkit_name) in enumerate(roots))
@@ -1806,16 +1984,17 @@ def linux_tree(limit=300, *, ref_store=None):
             protected = item.getRole() == pyatspi.ROLE_PASSWORD_TEXT
             node_id = "atspi:" + path
             atspi_actions = []
-            if not protected:
-                try:
-                    act_iface = item.queryAction()
-                    n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
-                    for ai in range(n_act):
-                        aname = act_iface.getName(ai)
-                        if aname:
-                            atspi_actions.append(str(aname))
-                except Exception:
-                    pass
+            # Action names (e.g. "click", "activate") contain no secret text; collect them
+            # even on ROLE_PASSWORD_TEXT so semantic focus/click works for JAW password fields (#68).
+            try:
+                act_iface = item.queryAction()
+                n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
+                for ai in range(n_act):
+                    aname = act_iface.getName(ai)
+                    if aname:
+                        atspi_actions.append(str(aname))
+            except Exception:
+                pass
             values = {
                 "id": node_id, "role": role, "name": "" if protected else (item.name or "")[:512],
                 "parent_id": "atspi:" + path.rsplit(".", 1)[0] if "." in path else None,
@@ -1870,12 +2049,19 @@ def linux_tree(limit=300, *, ref_store=None):
 def _linux_atspi_perform_action(item, action_name="click"):
     if item is None:
         return {"ok": False, "error": "node_not_found"}
+    want = str(action_name or "click").strip().lower()
+    if want == "focus":
+        try:
+            comp = item.queryComponent()
+            if comp is not None and bool(comp.grabFocus()):
+                return {"ok": True, "action": "focus"}
+        except Exception:
+            pass
     try:
         act = item.queryAction()
         n = min(int(getattr(act, "nActions", 0) or 0), 32)
     except Exception:
         return {"ok": False, "error": "no_action_interface"}
-    want = str(action_name or "click").strip().lower()
     fallback_order = ("click", "press", "activate", "toggle", "jump")
     chosen_idx = None
     chosen_name = None

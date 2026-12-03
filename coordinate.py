@@ -51,7 +51,8 @@ def validate_capture(capture):
 
 
 def validate_scenario(scenario, clients, initial):
-    if scenario.get("version") != 1 or set(scenario) - {"version", "inputs", "stages", "cleanup"}:
+    if (not isinstance(scenario, dict) or scenario.get("version") != 1
+            or set(scenario) - {"version", "inputs", "stages", "cleanup"}):
         raise ValueError("Expected a version 1 multi-device scenario.")
     names = scenario.get("inputs", [])
     if (not isinstance(names, list) or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in names)
@@ -212,6 +213,9 @@ def run_scenario(scenario, clients, initial, output):
         report.update(status="failed", error=str(error))
     except KeyboardInterrupt:
         report["status"] = "interrupted"
+        raise
+    except Exception as error:
+        report.update(status="failed", error=type(error).__name__)
         raise
     finally:
         if acquired and scenario.get("cleanup"):

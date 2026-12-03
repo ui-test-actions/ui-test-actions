@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 
 from contract import CommandError
 from mobile import select_device
-from mobile_environment import MobileEnvironment
+from mobile_environment import MobileEnvironment, is_android_emulator
 from physical_devices import (
     android_wireless_connect,
     android_wireless_pair,
@@ -235,12 +235,14 @@ def parse_android_tree(data, *, windows=None, window_filter=None, include_hidden
         active_win = next((w for w in reversed(windows) if w.get("active")), windows[-1])
     result = []
     focused_id = None
+    visited = 0
     stack = [(child, None) for child in reversed(list(root))]
     while stack:
         node, parent = stack.pop()
         if node.tag != "node":
             continue
-        if len(result) == 4000:
+        visited += 1
+        if visited > 4000:
             raise RuntimeError("Android UI hierarchy exceeds 4000 nodes")
         attrs = node.attrib
         class_name = attrs.get("class", "")
@@ -251,7 +253,7 @@ def parse_android_tree(data, *, windows=None, window_filter=None, include_hidden
         if geometry:
             x, y, right, bottom = map(int, geometry.groups())
             bounds = {"x": x, "y": y, "width": max(0, right - x), "height": max(0, bottom - y)}
-        identifier = str(len(result) + 1)
+        identifier = str(visited)
         role = normalize_android_role(class_name, attrs)
         name = "" if secret else attrs.get("content-desc", "")[:1024]
         text = "" if secret else attrs.get("text", "")[:4096]
@@ -275,9 +277,6 @@ def parse_android_tree(data, *, windows=None, window_filter=None, include_hidden
             props["adjustable"] = True
         if role in ("alert", "dialog"):
             props["modal"] = True
-        if props.get("focused"):
-            focused_id = identifier
-
         label = "" if secret else unified_label(name, text, attrs.get("hint", ""))
         entry = {
             "id": identifier,
@@ -317,7 +316,11 @@ def parse_android_tree(data, *, windows=None, window_filter=None, include_hidden
         if include_hidden or visible:
             if not window_filter or pkg == window_filter or entry.get("window_id") == window_filter:
                 result.append(entry)
-        stack.extend((child, identifier) for child in reversed(list(node)))
+                parent = identifier
+                if props.get("focused"):
+                    focused_id = identifier
+        if not secret:
+            stack.extend((child, parent) for child in reversed(list(node)))
     annotate_modal_occlusion(result, windows)
     out = {"nodes": result}
     if windows is not None:
@@ -613,12 +616,15 @@ class AndroidAccessibilityDaemon:
         self._rfile = self._wfile = self._sock = None
 
     def _send(self, command_line: str, timeout: float = 10.0) -> dict:
+        mutates_input = command_line.partition(" ")[0] in ("tap", "swipe", "key")
         last_err = None
         for attempt in range(2):
+            sent = False
             try:
                 self._connect(timeout=min(timeout, 4.0))
                 self._sock.settimeout(timeout)
                 wire = f"{self.token} {command_line}\n".encode("utf-8")
+                sent = True
                 self._wfile.write(wire)
                 self._wfile.flush()
                 raw = self._rfile.readline(4 * 1024 * 1024)
@@ -631,6 +637,11 @@ class AndroidAccessibilityDaemon:
             except (OSError, ValueError, RuntimeError) as exc:
                 last_err = exc
                 self._disconnect()
+                if mutates_input and sent:
+                    raise CommandError(
+                        "action_outcome_unknown", "Android input was sent but its outcome could not be confirmed.",
+                        503, retryable=False,
+                    ) from None
                 if attempt == 0 and self.proc and self.proc.poll() is None:
                     continue
                 raise
@@ -909,7 +920,7 @@ class MobileDriver:
                 ime = AndroidIme(self)
                 try:
                     allow_physical_ime = os.environ.get("UI_TEST_ANDROID_IME_PHYSICAL", "0") == "1"
-                    if not allow_physical_ime and not legacy.adb[-1].startswith("emulator-"):
+                    if not allow_physical_ime and not is_android_emulator(self):
                         raise RuntimeError("The temporary test input method requires an Android emulator")
                     ime.install()
                 except subprocess.TimeoutExpired:
@@ -941,6 +952,9 @@ class MobileDriver:
             requested = os.environ.get("UI_TEST_DEVICE", "")
             if checked_ios_device:
                 self.device = checked_ios_device
+            elif requested and os.environ.get("UI_TEST_IOS_PHYSICAL") == "1":
+                self.device = requested
+                self.is_physical_ios = True
             elif self.legacy is None and requested:
                 try:
                     from uuid import UUID
@@ -949,26 +963,22 @@ class MobileDriver:
                     self.device = requested
                     self.is_physical_ios = True
             else:
-                if os.environ.get("UI_TEST_IOS_PHYSICAL") == "1" and requested:
-                    self.device = requested
-                    self.is_physical_ios = True
-                else:
-                    booted = json.loads(_run("xcrun", "simctl", "list", "devices", "booted", "-j", timeout=40))
-                    available = [
-                        item["udid"] for runtime, devices in booted["devices"].items()
-                        if ".iOS-" in runtime for item in devices if item["state"] == "Booted"
-                    ]
-                    if requested and requested not in available:
-                        # Check whether requested matches a connected physical iOS device
-                        phys = [d for d in discover_ios_devices(include_simulators=False)
-                                if d["id"].lower() == requested.lower() or str(d.get("coredevice_id") or "").lower() == requested.lower()]
-                        if phys:
-                            self.device = phys[0]["id"]
-                            self.is_physical_ios = True
-                        else:
-                            self.device = select_device(requested, available, "booted iOS simulator")
+                booted = json.loads(_run("xcrun", "simctl", "list", "devices", "booted", "-j", timeout=40))
+                available = [
+                    item["udid"] for runtime, devices in booted["devices"].items()
+                    if ".iOS-" in runtime for item in devices if item["state"] == "Booted"
+                ]
+                if requested and requested not in available:
+                    # Check whether requested matches a connected physical iOS device
+                    phys = [d for d in discover_ios_devices(include_simulators=False)
+                            if d["id"].lower() == requested.lower() or str(d.get("coredevice_id") or "").lower() == requested.lower()]
+                    if phys:
+                        self.device = phys[0]["id"]
+                        self.is_physical_ios = True
                     else:
                         self.device = select_device(requested, available, "booted iOS simulator")
+                else:
+                    self.device = select_device(requested, available, "booted iOS simulator")
 
     def capabilities(self):
         commands = list(self.environment.capabilities())
@@ -1100,7 +1110,8 @@ class MobileDriver:
             after = self._android_field_values()
             if after is not None and target in after:
                 value, prior = after[target], (before or {}).get(target)
-                if (replace and value == text) or (text in value and value != prior):
+                matches = value == text if replace else text in value and value != prior
+                if matches:
                     return "verified"
             if time.monotonic() >= deadline:
                 break
@@ -1126,7 +1137,7 @@ class MobileDriver:
         replace = True if force_replace else bool(params.get("replace"))
         if self.ime:
             target = params.get("_target_resource_id") if self.target == "android" else None
-            verify = target is not None and params.get("verify_text", True) is not False
+            verify = target is not None and not params.get("_sensitive") and params.get("verify_text", True) is not False
             before = self._android_field_values() if verify else None
             self.ime.execute("text.replace" if replace else "text.insert", entry)
             if not verify:
@@ -1204,6 +1215,8 @@ class MobileDriver:
         if self.a11y_daemon is not None:
             try:
                 return self.a11y_daemon.tap(x, y, hold_ms=hold, count=count, interval_ms=interval)
+            except CommandError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 pass
         if self.touch and (count > 1 or hold > 0):
@@ -1235,6 +1248,8 @@ class MobileDriver:
                     params["x"], params["y"], params["end_x"], params["end_y"],
                     duration_ms=duration_ms, steps=steps, hold_ms=hold_ms, end_hold_ms=end_hold_ms,
                 )
+            except CommandError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 pass
         if self.touch:
@@ -1260,6 +1275,8 @@ class MobileDriver:
                     params["x"], params["y"], params["end_x"], params["end_y"],
                     duration_ms=duration_ms, steps=params.get("steps", 16),
                 )
+            except CommandError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 pass
         if self.touch:
@@ -1287,6 +1304,8 @@ class MobileDriver:
             try:
                 self.a11y_daemon.swipe(x, y, end_x, end_y, duration_ms=300, steps=16)
                 return {"end_x": end_x, "end_y": end_y, "method": "daemon_inject"}
+            except CommandError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 pass
         self.shell("input", "swipe", str(x), str(y), str(end_x), str(end_y), "330")
@@ -1301,6 +1320,8 @@ class MobileDriver:
         if self.a11y_daemon is not None and len(keys) == 1:
             try:
                 return self.a11y_daemon.key(keys[0])
+            except CommandError:
+                raise
             except (OSError, RuntimeError, ValueError):
                 pass
         self.shell("input", "keyevent" if len(keys) == 1 else "keycombination", *keys)
@@ -1445,13 +1466,30 @@ class MobileDriver:
                     "cache_hit": False,
                 }
                 return parsed
-            except RuntimeError as error:
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
                 last_error = error
                 if attempt == 0:
                     time.sleep(0.35)
         raise CommandError("driver_not_ready", str(last_error), 503, retryable=True, retry_after_ms=400) from None
 
+    def _android_display_rotation(self):
+        try:
+            raw = self.shell("dumpsys", "input", timeout=4).decode("utf-8", errors="replace")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None
+        viewport = re.search(r"Viewport INTERNAL:[^\n]*?\bdisplayId=0\b[^\n]*?\borientation=([0-3])\b", raw)
+        if viewport:
+            return _ROTATION_NAMES[viewport[1]]
+        rotations = set(re.findall(r"^\s*SurfaceOrientation:\s*([0-3])\s*$", raw, re.M))
+        return _ROTATION_NAMES[rotations.pop()] if len(rotations) == 1 else None
+
     def _android_current_rotation(self):
+        observed = self._android_display_rotation()
+        if observed is not None:
+            return observed
+        return self._android_configured_rotation()
+
+    def _android_configured_rotation(self):
         try:
             val = self.shell("settings", "get", "system", "user_rotation", timeout=4).decode().strip()
             if val in _ROTATION_NAMES:
@@ -1463,7 +1501,8 @@ class MobileDriver:
     def _orientation(self, params):
         orientation = params["orientation"]
         if orientation == "current":
-            return {"orientation": self._android_current_rotation(), "verified": True}
+            actual = self._android_display_rotation()
+            return {"orientation": actual or self._android_configured_rotation(), "verified": actual is not None}
         if orientation not in _ANDROID_ROTATIONS and orientation != "auto":
             raise ValueError("Android orientation requires a portrait or landscape direction, or auto")
         if self.previous_rotation is None:
@@ -1478,13 +1517,12 @@ class MobileDriver:
             self.shell("settings", "put", "system", "user_rotation", _ANDROID_ROTATIONS[orientation])
         wait_ms = params.get("wait_settled_ms", 0)
         if wait_ms > 0 and orientation != "auto" and self.legacy:
-            target_landscape = "landscape" in orientation
             deadline = time.monotonic() + wait_ms / 1000.0
             while time.monotonic() < deadline:
                 try:
                     png = self.legacy.capture()
                     w, h = struct.unpack_from(">II", png, 16)
-                    if (w > h) == target_landscape:
+                    if self._android_display_rotation() == orientation:
                         return {"orientation": orientation, "viewport": [w, h], "verified": True}
                 except (OSError, RuntimeError, struct.error, subprocess.SubprocessError):
                     break
@@ -1529,8 +1567,11 @@ class MobileDriver:
             or hw in _EMULATOR_HW
             or "emulator" in hw
         )
-        is_tcp = bool(re.match(r"^(?:\d{1,3}\.){3}\d{1,3}:\d+$", serial)) or "._adb-tls-" in serial
-        transport = "emulator" if is_emu else ("wireless" if is_tcp else "usb")
+        transport = getattr(self.legacy, "transport", None)
+        if is_emu:
+            transport = "emulator"
+        elif transport not in ("usb", "wireless", "loopback"):
+            transport = "wireless" if ":" in serial or "._adb-tls-" in serial else "usb"
         avd_name = props.get("ro.boot.qemu.avd_name") or props.get("persist.sys.avd_name") or ""
 
         phys_w = phys_h = vp_w = vp_h = 0
@@ -1561,6 +1602,9 @@ class MobileDriver:
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass
 
+        orientation = self._android_current_rotation()
+        if orientation in ("landscape", "reverse_landscape"):
+            vp_w, vp_h = vp_h, vp_w
         scale = round(density / 160.0, 2) if density else 1.0
         dp_w = round(vp_w / scale) if scale else 0
         dp_h = round(vp_h / scale) if scale else 0
@@ -1582,7 +1626,7 @@ class MobileDriver:
             "logical_dp": {"width": dp_w, "height": dp_h},
             "density_dpi": density,
             "scale": scale,
-            "orientation": self._android_current_rotation(),
+            "orientation": orientation,
             "window_size_class": {
                 "width": width_class, "height": height_class, "layout_class": layout_class,
             },

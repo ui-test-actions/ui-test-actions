@@ -89,7 +89,7 @@ def parse_source(source, scale, *, viewport=None):
         attr = item.attrib
         raw_role = attr.get("type") or attr.get("class") or item.tag
         is_ios = raw_role.startswith("XCUIElementType") or "accessible" in attr
-        secure = "SecureTextField" in raw_role or attr.get("password") == "true"
+        secure = "SecureTextField" in raw_role or _bool_attr(attr, "password") is True
 
         raw_name = attr.get("label") or attr.get("content-desc") or attr.get("name") or ""
         raw_text = attr.get("value") or attr.get("text") or ""
@@ -110,7 +110,7 @@ def parse_source(source, scale, *, viewport=None):
             parsed_flag = _bool_attr(attr, flag)
             if parsed_flag is not None:
                 properties[flag] = parsed_flag
-        if role == "textbox" or "EditText" in raw_role or "TextField" in raw_role or "TextView" in raw_role:
+        if role == "textbox" or "EditText" in raw_role or "TextField" in raw_role:
             properties["editable"] = True
         if role == "slider":
             properties["adjustable"] = True
@@ -181,8 +181,9 @@ def parse_source(source, scale, *, viewport=None):
             if visible:
                 node["bounds"] = scaled_bounds
         flat.append(node)
-        pending.extend((child, f"{identifier}.{index}", identifier)
-                       for index, child in reversed(list(enumerate(item))))
+        if not secure:
+            pending.extend((child, f"{identifier}.{index}", identifier)
+                           for index, child in reversed(list(enumerate(item))))
     annotate_modal_occlusion(flat)
     return {"nodes": flat, "truncated": bool(pending)}
 
@@ -239,7 +240,7 @@ class WebDriverMobile:
         try:
             return base64.b64decode(self.call("GET", "/screenshot"), validate=True)
         except TimeoutError:
-            if self.target != "ios":
+            if self.target != "ios" or getattr(getattr(self, "mobile", None), "is_physical_ios", False):
                 raise
             self.native_capture = True
             print("The Appium screenshot timed out. Using the iOS Simulator framebuffer.", flush=True)
