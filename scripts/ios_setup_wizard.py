@@ -231,7 +231,8 @@ async def pair_ios27_wireless_six_digit(
                 orig_mdns_init = _bj.MDNSResponder.__init__
 
                 def _pinned_mdns_init(self_m: Any, *a: Any, **kw: Any) -> None:
-                    kw["addresses"] = [str(ip_obj)]
+                    import socket as _sock
+                    kw["addresses"] = [(_sock.AF_INET, str(ip_obj))]
                     return orig_mdns_init(self_m, *a, **kw)
 
                 _bj.MDNSResponder.__init__ = _pinned_mdns_init  # type: ignore[method-assign]
