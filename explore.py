@@ -157,6 +157,8 @@ class UI:
             time.sleep(.2)
 
     def act(self, parameters):
+        # What a selector click last aimed at, so a rejected click can be correlated in a report (#84).
+        self.attempted = None
         if "selector" not in parameters:
             return self.call(parameters["command"], parameters.get("params", {}))
         raw_selector = dict(parameters["selector"])
@@ -174,6 +176,7 @@ class UI:
             if seen["matched"] != 1:
                 raise ExplorationError(f"The click selector resolved to {seen['matched']} actionable elements.")
             target = nodes[0]
+        self.attempted = {"command": "element.click", "element_id": target["id"], "snapshot_id": seen["snapshot_id"]}
         return self.call("element.click", {"id": target["id"], "snapshot_id": seen["snapshot_id"]})
 
 

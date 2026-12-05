@@ -10,7 +10,7 @@ import sys
 import time
 
 from agent import Client, ClientError
-from contract import COORD, SELECTOR, choice, integer, obj, string, validate, validate_operation
+from contract import COORD, REQUEST_ID, SELECTOR, choice, integer, obj, string, validate, validate_operation
 from explore import ASSERTION, UI, validate_assertion, validate_selector
 from interaction_trace import INPUT_LIMIT, RECORDABLE
 
@@ -181,10 +181,18 @@ def replay(client, workflow, inputs, output, screenshots=False):
                     if action.get("command") == "visual.wait":
                         params = action["params"]
                         action = {**action, "params": {**params, "baseline": baselines[params["baseline"]]}}
-                    observed = ui.act(action)
+                    try:
+                        observed = ui.act(action)
+                    finally:
+                        # A rejected action keeps its duration and what it aimed at (#84).
+                        result["client_action_ms"] = round((time.monotonic() - started) * 1000, 3)
+                        attempted = safe_ids(getattr(ui, "attempted", None))
+                        if attempted:
+                            result["attempted"] = attempted
                     if "save_as" in step:
                         baselines[step["save_as"]] = observed["baseline"]
-                result["client_action_ms"] = round((time.monotonic() - started) * 1000, 3)
+                if "legacy" in action:
+                    result["client_action_ms"] = round((time.monotonic() - started) * 1000, 3)
             if "expect" in step:
                 result["stage"] = "assertion"
                 waiting = time.monotonic()
@@ -202,6 +210,16 @@ def replay(client, workflow, inputs, output, screenshots=False):
         report.update(status="diverged", error=str(error))
         if isinstance(error, ClientError) and error.payload and isinstance(error.payload.get("error"), dict):
             report["driver_error"] = error.payload["error"].get("code")
+            request_id = error.payload.get("request_id")
+            if isinstance(request_id, str):
+                try:
+                    validate(request_id, REQUEST_ID, "request_id")
+                    report["driver_request_id"] = request_id
+                except ValueError:
+                    pass
+            details = safe_ids(error.payload["error"].get("details"))
+            if details:
+                report["driver_error_details"] = details
             if report["driver_error"] == "action_outcome_unknown" and isinstance(error.payload.get("request_id"), str):
                 ledger = settled_ledger(client, error.payload["request_id"])
                 if ledger is not None:
@@ -212,6 +230,27 @@ def replay(client, workflow, inputs, output, screenshots=False):
             pass
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+# Identifiers a driver error may carry. Anything else (field values, typed text, labels, messages) stays out of the
+# report's error details, and so does a value that does not look like an identifier.
+REPORTED_IDS = ("command", "reason", "element_id", "snapshot_id", "live_snapshot_id", "ref",
+                "expected_window_id", "observed_window_id", "expected_owner_app", "observed_owner_app")
+SAFE_ID = re.compile(r"[A-Za-z0-9_.:#@/-]{1,128}")
+
+
+def safe_ids(values):
+    """The identifier fields of a driver error's details or an attempted click, for a failed step's report (#84)."""
+    if not isinstance(values, dict):
+        return {}
+    kept = {}
+    for key in REPORTED_IDS:
+        value = values.get(key)
+        if type(value) is int:
+            value = str(value)
+        if isinstance(value, str) and SAFE_ID.fullmatch(value):
+            kept[key] = value
+    return kept
 
 
 def settled_ledger(client, request_id, budget_s=120.0):
