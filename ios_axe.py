@@ -1768,7 +1768,7 @@ class AxeSimulator:
                     # `different` instead of `unchanged` (verify run 46891339358). Try once more, one-shot.
                     before = self._editable_values(fresh=True)
                 try:
-                    self.axe("type", "--stdin", stdin=text.encode("utf-8"))
+                    self.axe("type", "--stdin", stdin=text.encode("utf-8"), timeout=35)
                 except (RuntimeError, subprocess.SubprocessError):
                     if method == "native":
                         raise
