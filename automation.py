@@ -929,6 +929,8 @@ class Automation:
         }
         if "windows" in data:
             snapshot["windows"] = data["windows"]
+        if data.get("foreground_app"):
+            snapshot["foreground_app"] = data["foreground_app"]
         if "focused_element_id" in data:
             snapshot["focused_element_id"] = data["focused_element_id"]
         if perf:
@@ -1539,8 +1541,12 @@ class Automation:
                     "snapshot_id": current["snapshot_id"]}
         x, y, _ = self._clipped_center(node)
         self.check_live()
-        try_semantic_fn = getattr(self.driver, "try_semantic_click", None)
-        sem = try_semantic_fn(node, current) if callable(try_semantic_fn) else None
+        try_toggle_fn = getattr(self.driver, "try_semantic_toggle", None)
+        sem = try_toggle_fn(node, current) if callable(try_toggle_fn) else None
+        native_source = sem.get("source") if isinstance(sem, dict) and sem.get("ok") else None
+        if not native_source:
+            try_semantic_fn = getattr(self.driver, "try_semantic_click", None)
+            sem = try_semantic_fn(node, current) if callable(try_semantic_fn) else None
         if isinstance(sem, dict) and sem.get("ok"):
             self.snapshot = None
             self.history.expire_refs()
@@ -1548,9 +1554,30 @@ class Automation:
             self.dispatch("pointer.click", {"x": x, "y": y})
         self.trace.click(node, current["nodes"], x, y)
         time.sleep(0.15)
-        after_tree = self.capture_tree()
-        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
-        if after_node is None and "selector" in params:
+        if native_source:
+            identity = {key: node[key] for key in ("accessibility_id", "owner_app", "role")}
+            expected = want if want is not None else not before
+            deadline = time.monotonic() + 5
+            after_node = None
+            while True:
+                self.check_live()
+                after_tree = self.capture_tree(scope="active", force_refresh=True)
+                matches = [candidate for candidate in after_tree["nodes"]
+                           if all(candidate.get(key) == value for key, value in identity.items())
+                           and candidate.get("visible") and candidate.get("enabled", True)]
+                if after_tree.get("foreground_app") == identity["owner_app"] and len(matches) == 1:
+                    after_node = matches[0]
+                    if after_node.get("properties", {}).get("checked") is expected:
+                        break
+                else:
+                    after_node = None
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.15)
+        else:
+            after_tree = self.capture_tree()
+            after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        if not native_source and after_node is None and "selector" in params:
             # Re-find by non-state part of selector
             base_sel = {k: v for k, v in params["selector"].items() if k != "properties"}
             if base_sel:
@@ -1568,6 +1595,7 @@ class Automation:
             "changed": (before is not None and after is not None and before != after) or None,
             "node": after_node,
             "snapshot_id": after_tree["snapshot_id"],
+            **({"source": native_source} if native_source else {}),
         }
 
     def adjust_element(self, params):
@@ -1766,6 +1794,18 @@ class Automation:
         return {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
 
     def _scoped_text(self, name, params):
+        verified_replace = getattr(self.driver, "replace_text", None)
+        if name == "text.replace" and callable(verified_replace):
+            if ("id" in params) != ("snapshot_id" in params):
+                raise CommandError("invalid_arguments", "Provide both id and snapshot_id for the replacement target.")
+            try:
+                node, _current = self._resolve_target_node(params, require_actionable=False, _for_action=True)
+            except CommandError as err:
+                raise CommandError(err.code, "The replacement target could not be resolved.", err.status) from None
+            self.check_live()
+            self.snapshot = None
+            self.history.expire_refs()
+            return verified_replace(params, target=node)
         node, _current, _sem = self._activate_for_focus(params)
         time.sleep(0.18)
         if params.get("verify_focus"):

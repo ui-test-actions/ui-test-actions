@@ -417,12 +417,22 @@ class LiveSessionV4Tests(unittest.TestCase):
         self.assertEqual(self.server.size, (402, 874))
 
     def test_l8_json_decode_error_is_503_not_400_and_100_restarts_zero_400s(self):
+        # Verify raw server contract (HTTP 503 driver_not_ready, retryable=True) with retries disabled
+        orig_retries = self.ui.client.default_retries
+        try:
+            self.ui.client.default_retries = 0
+            self.driver.fail_next_with = json.JSONDecodeError("truncated", "", 0)
+            with self.assertRaises(ClientError) as err:
+                self.ui.inspect()
+            self.assertEqual(err.exception.status, 503)
+            self.assertEqual(err.exception.code, "driver_not_ready")
+            self.assertTrue(err.exception.retryable)
+        finally:
+            self.ui.client.default_retries = orig_retries
+        # With default retries enabled (#87), a single transient 503 driver_not_ready transparently recovers
         self.driver.fail_next_with = json.JSONDecodeError("truncated", "", 0)
-        with self.assertRaises(ClientError) as err:
-            self.ui.inspect()
-        self.assertEqual(err.exception.status, 503)
-        self.assertEqual(err.exception.code, "driver_not_ready")
-        self.assertTrue(err.exception.retryable)
+        recovered = self.ui.inspect()
+        self.assertTrue(recovered["ok"])
         # 100 consecutive restart + query cycles -> 0 invalid_arguments
         for _ in range(100):
             self.ui.action("app.restart", {"id": "io.test.showcase"})

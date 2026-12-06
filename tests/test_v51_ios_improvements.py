@@ -239,7 +239,8 @@ class TestV51IosImprovements(unittest.TestCase):
         self.assertNotIn("Password", cert_payload)
         vpn_payload = doc["PayloadContent"][1]
         self.assertEqual(vpn_payload["VPNType"], "IKEv2")
-        self.assertEqual(vpn_payload["OnDemandEnabled"], 1)
+        self.assertEqual(vpn_payload["IKEv2"]["OnDemandEnabled"], 1)
+        self.assertNotIn("OnDemandEnabled", vpn_payload)
         self.assertEqual(vpn_payload["IKEv2"]["RemoteAddress"], "vpn.example.internal")
         self.assertEqual(vpn_payload["IKEv2"]["EnablePFS"], 1)
         self.assertEqual(vpn_payload["IKEv2"]["PayloadCertificateUUID"], cert_payload["PayloadUUID"])

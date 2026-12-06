@@ -165,6 +165,7 @@ async def pair_ios27_wireless_six_digit(
     host_name: str | None = None,
     port: int = 0,
     timeout_s: float = 300.0,
+    bind_ip: str = "",
     pin_callback: Any = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -213,17 +214,41 @@ async def pair_ios27_wireless_six_digit(
     isolated_files: list[Path] = []
     try:
         # Isolate pymobiledevice3 home BEFORE calling serve_pairable_host so personal records are untouched!
+        orig_mdns_init: Any = None
+        bonjour_mod: Any = None
+        clean_bind_ip = (bind_ip or "").strip()
         with isolated_pmd3_home_folder(tmp_dir):
             from pymobiledevice3.remote.tunnel_service import PairableHostInfo, serve_pairable_host
 
-            host_info = PairableHostInfo(name=display_name, model="Mac17,7", identifier=ci_host_id)
-            result = await serve_pairable_host(
-                host_info,
-                port=int(port or 0),
-                pin_callback=pin_callback or _default_pin_cb,
-                timeout=float(timeout_s) if timeout_s else None,
-                waiting_callback=_waiting_cb,
-            )
+            if clean_bind_ip:
+                import ipaddress
+                ip_obj = ipaddress.ip_address(clean_bind_ip)
+                if ip_obj.version != 4 or ip_obj.is_loopback:
+                    raise ValueError(f"--bind-ip must be a non-loopback LAN IPv4 address (got {clean_bind_ip!r}).")
+                from pymobiledevice3 import bonjour as _bj
+
+                bonjour_mod = _bj
+                orig_mdns_init = _bj.MDNSResponder.__init__
+
+                def _pinned_mdns_init(self_m: Any, *a: Any, **kw: Any) -> None:
+                    import socket as _sock
+                    kw["addresses"] = [(_sock.AF_INET, str(ip_obj))]
+                    return orig_mdns_init(self_m, *a, **kw)
+
+                _bj.MDNSResponder.__init__ = _pinned_mdns_init  # type: ignore[method-assign]
+
+            try:
+                host_info = PairableHostInfo(name=display_name, model="Mac17,7", identifier=ci_host_id)
+                result = await serve_pairable_host(
+                    host_info,
+                    port=int(port or 0),
+                    pin_callback=pin_callback or _default_pin_cb,
+                    timeout=float(timeout_s) if timeout_s else None,
+                    waiting_callback=_waiting_cb,
+                )
+            finally:
+                if bonjour_mod is not None and orig_mdns_init is not None:
+                    bonjour_mod.MDNSResponder.__init__ = orig_mdns_init  # type: ignore[method-assign]
 
         peer = result.peer_device
         udid = validate_udid(str(peer.udid))
@@ -328,69 +353,63 @@ def render_workflow_snippet(
     elif connectivity == "wireguard":
         lines.append("      # Pre-routed WireGuard runner/gateway — ZERO Tailscale account!")
 
-    stage = "native" if native_runner_free else "all"
+    backend = "native" if native_runner_free else "hybrid"
     transport = "tailscale" if connectivity == "tailscale-oidc" else connectivity
-    if native_runner_free:
+    lines.extend([
+        f"      - name: Open physical iPhone UI session ({backend} backend, {transport} transport)",
+        "        uses: ui-test-actions/ui-test-actions@v5",
+        "        env:",
+        "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
+        "        with:",
+        "          target: ios",
+        f"          ios-backend: {backend}",
+        f"          ios-device-transport: {transport}",
+        "          remote-ios-host: ${{ vars.IOS_DEVICE_IP }}",
+        "          ios-target-app: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
+        "          app-ids: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
+        "          ios-wan-tuning: '1'",
+        "          transport: local",
+        "          token-sha256: ${{ inputs.token_sha256 }}",
+    ])
+    if not native_runner_free:
         lines.extend([
-            "      - name: Run runner-free native iOS 27 automation",
-            "        env:",
-            "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
-            "          IOS_DEVICE_IP: ${{ vars.IOS_DEVICE_IP }}",
-            "          TARGET_BUNDLE_ID: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
-            "        run: |",
-            f"          python3 scripts/qualify_physical_ios.py --stage {stage} \\",
-            f"            --transport {transport} \\",
-            "            --vpn-host \"$IOS_DEVICE_IP\" \\",
-            "            --target-bundle-id \"$TARGET_BUNDLE_ID\" \\",
-            "            --wan-pytcp-tuning --output-dir \"$RUNNER_TEMP/ios-evidence\"",
-        ])
-    else:
-        lines.extend([
-            "      # For full Stage C (XCTestRunner) with automatic signing-bundle import & runner build,",
-            "      # prefer `.github/workflows/qualify-physical-ios.yml`, or build the runner IPA first:",
-            "      - name: Run physical iPhone hybrid XCTest automation",
-            "        env:",
-            "          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}",
-            "          IOS_DEVICE_IP: ${{ vars.IOS_DEVICE_IP }}",
-            "          TARGET_BUNDLE_ID: ${{ vars.IOS_TARGET_BUNDLE_ID }}",
-            "          RUNNER_IPA: ${{ env.RUNNER_IPA }} # path to signed UitaRunnerUITests-Runner.ipa from scripts/build_ios_xctest_device.sh",
+            "          ios-runner-ipa: ${{ env.RUNNER_IPA }} # signed UitaRunnerUITests-Runner.ipa (--runner-ipa)",
+            "          ios-xctest-in-tunnel: always",
+            "          ios-reuse-runner: '1'",
         ])
         if use_signing_bundle:
-            lines.append("          UITA_IOS_SIGNING_BUNDLE: ${{ secrets.UITA_IOS_SIGNING_BUNDLE }}")
-        lines.extend([
-            "        run: |",
-            f"          python3 scripts/qualify_physical_ios.py --stage {stage} \\",
-            f"            --transport {transport} \\",
-            "            --vpn-host \"$IOS_DEVICE_IP\" \\",
-            "            --target-bundle-id \"$TARGET_BUNDLE_ID\" \\",
-            "            --runner-ipa \"$RUNNER_IPA\" \\",
-            "            --reuse-runner --wan-pytcp-tuning --output-dir \"$RUNNER_TEMP/ios-evidence\"",
-        ])
+            lines.append("          # Import UITA_IOS_SIGNING_BUNDLE before building RUNNER_IPA")
+    lines.extend([
+        "      # Standalone qualification CLI equivalent:",
+        f"      # python3 scripts/qualify_physical_ios.py --stage {'native' if native_runner_free else 'all'} --transport {transport} --vpn-host \"$IOS_DEVICE_IP\" --target-bundle-id \"$TARGET_BUNDLE_ID\""
+        + ("" if native_runner_free else " --runner-ipa \"$RUNNER_IPA\" --reuse-runner"),
+    ])
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified Physical iOS Setup Wizard — iOS 27+ Wireless 6-Digit Pairing, Cross-Platform USB Pairing, Signing Bundle & Tailscale-Free Profiles"
+        description="Unified Physical iOS Setup Wizard — iOS 27+ Wireless 6-Digit Pairing, Cross-Platform USB Pairing, and Tailscale CI Onboarding"
     )
     parser.add_argument(
         "--mode",
         choices=("auto", "wireless", "usb", "preflight", "ikev2-profile"),
         default="auto",
-        help="Onboarding mode: wireless (iOS 27+ 6-digit PIN, zero USB), usb (iOS 17.4–26 macOS/Win/Linux), preflight, or ikev2-profile",
+        help="Onboarding mode: wireless (iOS 27+ 6-digit PIN, zero USB), usb (iOS 17.4–26 macOS/Win/Linux), or preflight",
     )
     parser.add_argument(
         "--connectivity",
         "--transport",
         dest="connectivity",
-        choices=("direct", "ikev2", "wireguard", "ssh-tunnel", "tailscale-oidc"),
-        default="direct",
-        help="Target connectivity mode for generated CI guidance (default: direct — zero Tailscale)",
+        choices=("tailscale-oidc", "direct", "ikev2", "wireguard", "ssh-tunnel"),
+        default="tailscale-oidc",
+        help="Target connectivity mode for generated CI guidance (default: tailscale-oidc — officially supported)",
     )
     parser.add_argument("--repo", default=DEFAULT_PRIVATE_REPO, help="Target GitHub repository (owner/name)")
     parser.add_argument("--env", default=DEFAULT_ENV, help="Target GitHub Environment name")
     parser.add_argument("--udid", default="", help="Optional iPhone UDID (required if >1 USB device connected)")
     parser.add_argument("--host-name", default="", help="Display name advertised on iPhone under Paired Macs (wireless mode)")
+    parser.add_argument("--bind-ip", default="", help="Optional LAN IPv4 address to advertise via mDNS (avoids Docker/VPN NICs)")
     parser.add_argument("--timeout", type=float, default=300.0, help="Wireless pairing wait timeout in seconds")
     parser.add_argument("--with-signing", action="store_true", help="Also run setup_ios_signing_creds.py --upload --single-secret (macOS)")
     parser.add_argument("--native-runner-free", action="store_true", help="Print runner-free iOS 27 native workflow snippet (zero signing secrets)")
@@ -474,12 +493,26 @@ def main(argv: list[str] | None = None) -> int:
         chosen_mode = "wireless" if env_info["wireless_ios27_supported"] else "usb"
 
     if chosen_mode == "wireless":
-        res = asyncio.run(
-            pair_ios27_wireless_six_digit(
-                host_name=args.host_name or None,
-                timeout_s=args.timeout,
+        try:
+            res = asyncio.run(
+                pair_ios27_wireless_six_digit(
+                    host_name=args.host_name or None,
+                    timeout_s=args.timeout,
+                    bind_ip=args.bind_ip or "",
+                )
             )
-        )
+        except asyncio.TimeoutError:
+            print(
+                f"\nERROR: Timed out after {int(args.timeout)}s waiting for iPhone wireless pairing.\n"
+                "Troubleshooting checklist:\n"
+                "  1. Ensure the iPhone and this computer are on the same non-isolated Wi-Fi LAN.\n"
+                "  2. On iPhone: Settings -> Developer -> Paired Macs -> Other Devices -> tap this host.\n"
+                "  3. If Docker/VPN/Hyper-V adapters are active, re-run with --bind-ip <your-wifi-lan-ipv4>.\n"
+                "  4. Verify UDP 5353 (mDNS) and inbound Python TCP are allowed by your host firewall.\n"
+                "  5. On macOS 15+, grant Terminal/Python Local Network access under System Settings -> Privacy & Security -> Local Network.",
+                file=sys.stderr,
+            )
+            return 3
         bundle_b64 = res.pop("_bundle_b64")
         udid_suffix = res["udid_suffix"]
     else:

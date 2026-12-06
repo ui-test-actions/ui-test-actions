@@ -507,8 +507,9 @@ class AxeSimulator:
         self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=max(0.5, float(timeout)))
 
-    def axe(self, *args, timeout=16, stdin=None):
-        total = max(1.0, float(timeout))
+    def axe(self, *args, timeout=None, stdin=None):
+        default_timeout = 35 if (args and args[0] == "type") else 16
+        total = max(1.0, float(default_timeout if timeout is None else timeout))
         deadline = time.monotonic() + total
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
             # Give axe serve enough room for heavy UIKit menus/keyboards while reserving time for a one-shot fallback.
@@ -1751,6 +1752,8 @@ class AxeSimulator:
             return self.device_info()
         if command == "device.configure":
             return self.configure_device(params)
+        if command == "device.biometric":
+            return self.mobile.execute("device.biometric", params)
         if command in ("text.insert", "text.replace"):
             text = params["text"]
             replace = True if command == "text.replace" else bool(params.get("replace"))

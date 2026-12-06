@@ -67,6 +67,10 @@ class LiveUI:
     def device_info(self):
         return self.action("device.info", {})
 
+    def biometric(self, action, *, biometry="face"):
+        """Control simulator-only Face ID / Touch ID enrollment, match, or reject (#89)."""
+        return self.action("device.biometric", {"action": action, "biometry": biometry})
+
     def screenshot(self, *, wait_stable_ms: int = 0, bind_snapshot: bool = False,
                    region: dict | None = None, timeout_ms: int = 4000):
         self.identify()

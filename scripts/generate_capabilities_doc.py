@@ -13,6 +13,8 @@ from automation import Automation
 from contract import COMMANDS
 from desktop_driver import DesktopDriver
 from ios_axe import AxeSimulator
+from ios_physical_driver import RemotePhysicalIosDriver
+from ios_x86sim import X86Sim
 from ios_xctest import IosXCTestDriver
 from mobile_driver import MobileDriver
 from webdriver_driver import WebDriverMobile
@@ -69,6 +71,22 @@ def _driver_caps():
     ios_xctest = object.__new__(IosXCTestDriver)
     ios_xctest.mobile = ios_phys_mobile
 
+    # iOS Physical Remote Native (iOS 27+ CoreDevice + remoteAXService, zero signing / Linux-compatible)
+    ios_remote_native = object.__new__(RemotePhysicalIosDriver)
+    ios_remote_native.mode = "native"
+    ios_remote_native.rsd_capabilities = {
+        "native_runner_free_screenshot_supported": True,
+        "native_bulk_ax_tree_supported": True,
+        "native_runner_free_touch_supported": True,
+        "coredevice_pasteboard": True,
+    }
+    ios_remote_native.app_ids = {"dev.example.app"}
+    ios_remote_native.app_installs = {"dev.example.app": "/tmp/App.ipa"}
+
+    # Linux x86Sim iOS Simulator
+    ios_x86sim = object.__new__(X86Sim)
+    ios_x86sim.install_paths = {"dev.example.app": "/tmp/App.app"}
+
     # iOS Appium
     ios_wd = object.__new__(WebDriverMobile)
     ios_wd.mobile = ios_mobile
@@ -92,6 +110,8 @@ def _driver_caps():
         "Android (ADB/Daemon)": android_adb,
         "Android (Appium)": android_wd,
         "iOS Sim (AXe)": ios_axe,
+        "iOS Sim (Linux x86Sim)": ios_x86sim,
+        "iOS Phys (Remote Native)": ios_remote_native,
         "iOS Phys (XCTest)": ios_xctest,
         "iOS (Appium)": ios_wd,
         "Linux": desktop_caps("linux"),

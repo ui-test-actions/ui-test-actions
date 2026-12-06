@@ -1000,6 +1000,8 @@ class MobileDriver:
             commands.extend(("clipboard.get", "clipboard.set"))
             if self.legacy is not None:
                 commands.extend(("text.insert", "text.replace", "text.clear"))
+        if self.target == "ios" and not self.is_physical_ios:
+            commands.append("device.biometric")
         if self.target == "ios" and self.legacy is not None and not self.is_physical_ios:
             commands.extend(("pointer.pinch", "device.rotate"))
         if self.app_ids:
@@ -1038,6 +1040,36 @@ class MobileDriver:
 
     def simctl(self, command, *args, stdin=None, timeout=20):
         return _run("xcrun", "simctl", command, self.device, *args, stdin=stdin, timeout=timeout)
+
+    def _ios_simulator_biometric(self, params):
+        """Control macOS iOS Simulator Face ID / Touch ID via notifyutil (simulator-only, #89)."""
+        if self.target != "ios" or self.is_physical_ios:
+            raise CommandError(
+                "unsupported_command",
+                "Simulated biometric control is simulator-only and unavailable on physical Secure Enclave devices.",
+                422,
+            )
+        raw_action = str(params["action"]).strip().lower()
+        biometry = str(params.get("biometry") or "face").strip().lower()
+        if raw_action not in ("enroll", "unenroll", "match", "reject", "non_match"):
+            raise CommandError("invalid_arguments", f"Unsupported biometric action: {raw_action!r}.")
+        if biometry not in ("face", "touch"):
+            raise CommandError("invalid_arguments", f"Unsupported biometry type: {biometry!r}.")
+        sensor = "pearl" if biometry == "face" else "fingerTouch"
+        if raw_action in ("enroll", "unenroll"):
+            state = "1" if raw_action == "enroll" else "0"
+            note = "com.apple.BiometricKit.enrollmentChanged"
+            self.simctl("spawn", "notifyutil", "-s", note, state, "-p", note, timeout=20)
+        elif raw_action == "match":
+            self.simctl("spawn", "notifyutil", "-p", f"com.apple.BiometricKit_Sim.{sensor}.match", timeout=20)
+        else:
+            self.simctl("spawn", "notifyutil", "-p", f"com.apple.BiometricKit_Sim.{sensor}.nomatch", timeout=20)
+        return {
+            "ok": True,
+            "action": "reject" if raw_action in ("reject", "non_match") else raw_action,
+            "biometry": biometry,
+            "simulator_only": True,
+        }
 
     def _require_simulator_focus(self):
         from AppKit import NSRunningApplication, NSWorkspace
@@ -1991,6 +2023,8 @@ class MobileDriver:
             return self._android_device_info()
         if command == "device.configure":
             return self._android_configure(params)
+        if command == "device.biometric":
+            return self._ios_simulator_biometric(params)
         if command == "ui.windows":
             return {"windows": self._android_windows()}
         if command == "ui.target":

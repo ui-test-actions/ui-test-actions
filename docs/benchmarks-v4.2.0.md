@@ -2,7 +2,7 @@
 
 This report documents genuine, reproducible benchmarks and 7-target live qualification results for **`ui-test-actions v4.2.0`**, comparing **`v4.2.0`** against **`v4.1.1`**, **`agent-device` v0.21.44**, **`Appium` 4.0.2** (`uiautomator2` 10.4.1 / `xcuitest` 13.8.4), and **`Maestro` 2.13.0**.
 
-- **Raw Phase 2 Baseline Data (`v4.1.1` + Competitors):** [`benchmarks/results/v4.1.1-baseline/`](../benchmarks/results/v4.1.1-baseline/) (see [`docs/benchmarks-v4.1.1-baseline.md`](benchmarks-v4.1.1-baseline.md))
+- **Raw Phase 2 Baseline Data (`v4.1.1` + Competitors):** [`benchmarks/results/v4.1.1-baseline/`](../benchmarks/results/v4.1.1-baseline/)
 - **Raw Phase 4 Final Data (`v4.2.0` Local Benchmarks + 7-Target Remote Qualification):** [`benchmarks/results/v4.2.0/`](../benchmarks/results/v4.2.0/)
 - **Reproducible Harness:** [`benchmarks/`](../benchmarks/) (`bench_android.py`, `bench_ios.py`, `bench_desktop.py`, `bench_remote_overhead.py`, `stats_util.py`)
 

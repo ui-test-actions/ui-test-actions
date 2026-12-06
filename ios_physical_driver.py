@@ -1,0 +1,978 @@
+"""Public remote physical iOS driver (`RemotePhysicalIosDriver`) for `ui-test-actions`.
+
+Integrates physical iOS 17.4–27+ remote automation directly into `session.py`, `action.yml`,
+the HTTP `/v2` API, Python/TypeScript SDKs, CLI (`ui.py`), and MCP (`mcp_server.py`)—working
+PC-free over Tailscale (officially supported) or pre-routed private networks on macOS, Linux,
+and Windows.
+
+Supported modes (`ios-backend`):
+- `native`: 100% runner-free, zero-signing iOS 27+ CoreDevice backend (`ScreenCaptureService`,
+  `UniversalHIDServiceService` persistent `touch_session`, fast bulk `RemoteAXServiceClient`
+  accessibility trees, `PasteboardService`, DVT `ProcessControl`, `InstallationProxy`, and
+  `DiagnosticsService` battery telemetry).
+- `hybrid`: Hash-verified cached `UitaXCTestRunner` forwarded inside Apple's encrypted
+  `UserspaceRsdTunnel` (`RsdLoopbackForwarder`), combined with native CoreDevice clipboard,
+  RSD app lifecycle, and battery telemetry.
+- `auto`: Selects `hybrid` when a runner IPA is configured, otherwise `native`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+from io import BytesIO
+import json
+from pathlib import Path
+import secrets
+import threading
+import time
+from typing import Any
+
+from contract import CommandError
+from ios_native_driver import (
+    NativeHidController,
+    NativeIos27Session,
+    RsdLoopbackForwarder,
+    apply_wan_pytcp_tuning,
+    png_dimensions,
+)
+from ios_remote import (
+    DEFAULT_REMOTE_PAIRING_PORT,
+    DEFAULT_XCTEST_PORT,
+    IosPairingRecordStore,
+    decide_runner_reuse,
+    isolated_pmd3_home_folder,
+    validate_ipa_archive,
+    validate_udid,
+)
+from ios_xctest import XCTestClient
+from remote_device import is_private_or_vpn_host, redact_remote_secrets
+
+
+SUPPORTED_IOS_BACKENDS = ("auto", "native", "hybrid", "xctest")
+
+
+def _format_http_host(host: str) -> str:
+    h = (host or "").strip().strip("[]")
+    return f"[{h}]" if ":" in h else h
+
+
+class _AsyncLoopThread:
+    """Dedicated background `asyncio` event loop for bridging sync HTTP workers to async RSD/DTX."""
+
+    def __init__(self, name: str = "uita-ios-rsd-loop"):
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+        if self._loop is None:
+            raise RuntimeError("Failed to start background asyncio event loop for physical iOS driver.")
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            pending = asyncio.all_tasks(loop)
+            for t in pending:
+                t.cancel()
+            if pending:
+                with suppress(Exception):
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            loop.close()
+
+    def run(self, coro: Any, *, timeout: float = 60.0) -> Any:
+        if self._loop is None or self._loop.is_closed():
+            raise RuntimeError("Physical iOS background event loop is closed.")
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return fut.result(timeout=timeout)
+
+    def stop(self) -> None:
+        loop, self._loop = self._loop, None
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(loop.stop)
+            self._thread.join(timeout=5.0)
+
+
+class RemotePhysicalIosDriver:
+    """First-class public `ui-test-actions` driver for remote physical iOS devices."""
+
+    supports_semantic_click_target = True
+
+    def __init__(
+        self,
+        *,
+        remote_host: str,
+        pairing_bundle: str,
+        backend_mode: str = "auto",
+        expected_udid: str = "",
+        target_bundle_id: str = "",
+        app_ids: set[str] | None = None,
+        app_installs: dict[str, str] | None = None,
+        runner_ipa: str = "",
+        runner_host_ipa: str = "",
+        remote_pairing_port: int = DEFAULT_REMOTE_PAIRING_PORT,
+        xctest_port: int = DEFAULT_XCTEST_PORT,
+        xctest_in_tunnel: str = "always",
+        transport_label: str = "auto",
+        reuse_runner: bool = True,
+        wan_tuning: bool = True,
+        session_duration_minutes: int = 15,
+        allow_non_private_host: bool = False,
+    ):
+        self.remote_host = (remote_host or "").strip().strip("[]")
+        if not self.remote_host:
+            raise ValueError("remote-ios-host is required for RemotePhysicalIosDriver.")
+        if not allow_non_private_host and not is_private_or_vpn_host(self.remote_host):
+            raise ValueError(
+                f"Refusing remote physical iOS connection to public IP {self.remote_host!r}; "
+                "use a Tailscale IP (officially supported) or a private/routed LAN IP."
+            )
+        if not (pairing_bundle or "").strip():
+            raise ValueError("A non-empty iOS pairing bundle (UITA_IOS_PAIRING_BUNDLE) is required.")
+
+        mode = (backend_mode or "auto").strip().lower()
+        if mode not in ("auto", "native", "hybrid"):
+            raise ValueError(f"Unsupported remote physical iOS backend mode: {backend_mode!r}")
+        if mode == "auto":
+            mode = "hybrid" if (runner_ipa or "").strip() else "native"
+        if mode == "hybrid" and not (runner_ipa or "").strip():
+            raise ValueError("ios-backend=hybrid requires ios-runner-ipa (signed UitaRunnerUITests-Runner.ipa).")
+
+        self.mode = mode
+        self.expected_udid = validate_udid(expected_udid) if (expected_udid or "").strip() else ""
+        self.app_ids: set[str] = set(app_ids or set())
+        self.app_installs: dict[str, str] = dict(app_installs or {})
+        if target_bundle_id:
+            self.app_ids.add(target_bundle_id)
+        for bid in self.app_installs:
+            self.app_ids.add(bid)
+
+        self.active_bundle_id: str = target_bundle_id or (next(iter(sorted(self.app_ids)), ""))
+        self.active_pid: int | None = None
+        self.runner_ipa = (runner_ipa or "").strip()
+        self.runner_host_ipa = (runner_host_ipa or "").strip()
+        self.remote_pairing_port = int(remote_pairing_port or DEFAULT_REMOTE_PAIRING_PORT)
+        self.xctest_port = int(xctest_port or DEFAULT_XCTEST_PORT)
+        self.xctest_in_tunnel = (xctest_in_tunnel or "always").strip().lower()
+        if self.xctest_in_tunnel not in ("always", "auto", "never"):
+            raise ValueError(f"Invalid ios-xctest-in-tunnel mode: {xctest_in_tunnel!r}")
+        self.transport_label = (transport_label or "auto").strip().lower()
+        self.reuse_runner = bool(reuse_runner)
+        self.wan_tuning = bool(wan_tuning)
+        self.session_duration_minutes = max(1, min(360, int(session_duration_minutes or 15)))
+        self.xcui_session_timeout_s = max(900.0, float(self.session_duration_minutes * 60 + 600))
+
+        self.is_physical_ios = True
+        self.viewport: tuple[int, int] | None = None
+        self.capture_size: tuple[int, int] | None = None
+        self.generation: int = 0
+        self.recovery_events: list[dict[str, Any]] = []
+        self.runner_install_outcome: str | None = None
+        self.runner_verified_hash: str | None = None
+        self.xctest_transport_used: str | None = None
+        self.rsd_capabilities: dict[str, Any] = {}
+        self.device_metadata: dict[str, Any] = {}
+
+        # State owned across lifecycle
+        self._lock = threading.RLock()
+        self._recover_lock = threading.Lock()
+        self._closed = False
+        self._store = IosPairingRecordStore()
+        self._wan_ctx: Any = None
+        self._pmd3_home_ctx: Any = None
+        self._loop_thread: _AsyncLoopThread | None = None
+        self._rsd_tunnel: Any = None
+        self._rsd: Any = None
+        self._native: NativeIos27Session | None = None
+        self._hid_cm: Any = None
+        self._hid: NativeHidController | None = None
+        self._forwarder: RsdLoopbackForwarder | None = None
+        self._xcui_task: Any = None
+        self._xcui_errs: list[str] = []
+        self._xctest_client: XCTestClient | None = None
+        self._xctest_token: str = ""
+        self._xctest_url: str = ""
+        self._runner_meta: dict[str, Any] | None = None
+        self._runner_bid: str = ""
+
+        # Restore pairing bundle immediately so `self.device` (UDID) is known before device-isolation lease!
+        try:
+            self._store.__enter__()
+            info = self._store.restore_bundle(pairing_bundle)
+            if not info.get("has_remote_pairing_record"):
+                raise RuntimeError(
+                    "RemotePhysicalIosDriver requires a RemotePairing record (`remote_<UDID>.plist`) "
+                    "in the pairing bundle."
+                )
+            bundle_udid = str(info["udid"])
+            if self.expected_udid and bundle_udid != self.expected_udid:
+                raise RuntimeError(
+                    f"Configured UDID does not match pairing bundle UDID ({self.expected_udid[:4]}... vs {bundle_udid[:4]}...)."
+                )
+            self.device = bundle_udid
+            self.udid = bundle_udid
+            self.has_lockdown_record = bool(info.get("has_lockdown_record"))
+            self.has_remote_pairing_record = bool(info.get("has_remote_pairing_record"))
+        except Exception:
+            self._store.__exit__(None, None, None)
+            raise
+
+    # ------------------------------------------------------------------
+    # Lifecycle: startup, tunnel, XCTest boot, and recovery
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        """Establish the encrypted RSD tunnel, verify device identity, and initialize the backend."""
+        with self._lock:
+            if self._rsd is not None:
+                return
+            if self.mode == "hybrid":
+                self._runner_meta = validate_ipa_archive(self.runner_ipa)
+                self._runner_bid = str(self._runner_meta.get("bundle_id") or "")
+                if not self._runner_bid:
+                    raise ValueError("Signed ios-runner-ipa is missing CFBundleIdentifier.")
+
+            # Stage isolated pymobiledevice3 home folder & WAN PyTCP tuning around tunnel lifetime
+            self._pmd3_home_ctx = isolated_pmd3_home_folder(self._store.dir)
+            self._pmd3_home_ctx.__enter__()
+            self._stage_remote_pairing_file()
+
+            self._wan_ctx = apply_wan_pytcp_tuning(enabled=self.wan_tuning)
+            self._wan_ctx.__enter__()
+            self._loop_thread = _AsyncLoopThread()
+
+            try:
+                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
+                if self.active_bundle_id:
+                    with suppress(Exception):
+                        self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
+                if self.mode == "hybrid":
+                    self._boot_hybrid_xctest(allow_install=True)
+                self.generation = 1
+            except Exception:
+                self.close()
+                raise
+
+    def _stage_remote_pairing_file(self) -> Path:
+        src = self._store.remote_pairing_plist_path
+        if not src or not src.is_file():
+            raise RuntimeError("Missing remote_<UDID>.plist in pairing store.")
+        try:
+            from pymobiledevice3.pair_records import PAIRING_RECORD_EXT, get_remote_pairing_record_filename
+
+            fname = f"{get_remote_pairing_record_filename(self.udid)}.{PAIRING_RECORD_EXT}"
+        except Exception:
+            fname = f"remote_{self.udid}.plist"
+        dest = self._store.dir / fname
+        if dest.resolve() != src.resolve():
+            dest.write_bytes(src.read_bytes())
+        return dest
+
+    async def _async_open_tunnel_and_probe(self) -> None:
+        from pymobiledevice3.remote import userspace_tunnel
+
+        last_exc: Exception | None = None
+        tunnel: Any = None
+        rsd: Any = None
+        for attempt in range(3):
+            candidate = userspace_tunnel.UserspaceRsdTunnel(
+                serial=self.udid,
+                autopair=False,
+                remotepairing=True,
+                remotepairing_address=(self.remote_host, self.remote_pairing_port),
+            )
+            try:
+                rsd = await asyncio.wait_for(candidate.aopen(), timeout=35.0)
+                tunnel = candidate
+                break
+            except Exception as exc:
+                last_exc = exc
+                with suppress(Exception):
+                    await candidate.aclose()
+                if attempt < 2:
+                    await asyncio.sleep(2.0 * (attempt + 1))
+        if rsd is None or tunnel is None:
+            raise last_exc or RuntimeError("Failed to establish RemotePairing RSD tunnel.")
+        connected_udid = str(getattr(rsd, "udid", "") or "")
+        if connected_udid and connected_udid != self.udid:
+            with suppress(Exception):
+                await tunnel.aclose()
+            raise RuntimeError("Connected iPhone UDID does not match the pairing bundle UDID.")
+
+        self._rsd_tunnel = tunnel
+        self._rsd = rsd
+        self._native = NativeIos27Session(rsd)
+        self.rsd_capabilities = dict(self._native.capabilities)
+
+        all_vals = getattr(rsd, "all_values", {}) or {}
+        peer_info = getattr(rsd, "peer_info", {}) or {}
+        self.device_metadata = {
+            "product_type": all_vals.get("ProductType") or peer_info.get("ProductType") or "iPhone",
+            "os_version": str(all_vals.get("ProductVersion") or getattr(rsd, "product_version", "") or ""),
+            "build_version": str(all_vals.get("BuildVersion") or peer_info.get("BuildVersion") or ""),
+        }
+
+        # Populate logical viewport from CoreDevice DeviceInfoService if available
+        if self.rsd_capabilities.get("coredevice_device_info"):
+            with suppress(Exception):
+                disp = await self._native.display_info(timeout_s=12.0)
+                d = disp.get("display") if isinstance(disp, dict) else None
+                if isinstance(d, dict):
+                    bounds = d.get("bounds")
+                    scale = float(d.get("pointScale") or d.get("scale") or 3.0)
+                    if (
+                        isinstance(bounds, list)
+                        and len(bounds) == 2
+                        and isinstance(bounds[1], list)
+                        and len(bounds[1]) == 2
+                        and scale > 0
+                    ):
+                        self.viewport = (round(float(bounds[1][0]) / scale), round(float(bounds[1][1]) / scale))
+
+    async def _async_ensure_hid(self) -> NativeHidController:
+        if self._native is None:
+            raise RuntimeError("Native iOS session is not connected.")
+        if self._hid is not None:
+            return self._hid
+        cm = self._native.hid_session()
+        hid = await asyncio.wait_for(cm.__aenter__(), timeout=30.0)
+        self._hid_cm = cm
+        self._hid = hid
+        return hid
+
+    async def _async_close_hid(self) -> None:
+        cm, self._hid_cm = self._hid_cm, None
+        self._hid = None
+        if cm is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5.0)
+
+    def _boot_hybrid_xctest(self, *, allow_install: bool = True) -> None:
+        assert self._loop_thread is not None
+        assert self._runner_meta is not None
+
+        # 1. Check runner reuse via filtered InstallationProxy lookup
+        installed_info = self._loop_thread.run(
+            self._async_lookup_app(self._runner_bid), timeout=20.0
+        )
+        decision = decide_runner_reuse(
+            installed_info,
+            self._runner_meta,
+            force_reinstall=(not self.reuse_runner),
+        )
+        if decision["can_reuse"]:
+            self.runner_install_outcome = "reused"
+        elif allow_install:
+            self._loop_thread.run(self._async_install_runner(), timeout=180.0)
+            self.runner_install_outcome = "installed"
+        else:
+            self.runner_install_outcome = "reused"
+
+        # 2. Boot XCUITestService + RsdLoopbackForwarder and verify /health identity off-loop
+        try:
+            self._start_and_verify_xctest_once()
+        except Exception:
+            if allow_install and self.runner_install_outcome == "reused":
+                # Single bounded recovery: reinstall fresh runner and re-verify!
+                self._teardown_xctest_only()
+                self._loop_thread.run(self._async_install_runner(), timeout=180.0)
+                self.runner_install_outcome = "reinstalled_after_validation_failure"
+                self._start_and_verify_xctest_once()
+            else:
+                raise
+
+    def _start_and_verify_xctest_once(self) -> None:
+        assert self._loop_thread is not None
+        assert self._runner_meta is not None
+        token = secrets.token_hex(32)
+        target_bid = self.active_bundle_id or self._runner_bid
+        start_info = self._loop_thread.run(
+            self._async_start_xctest_and_forwarder(token=token, target_bid=target_bid),
+            timeout=45.0,
+        )
+        tunnel_url: str | None = start_info.get("tunnel_url")
+        direct_url = f"http://{_format_http_host(self.remote_host)}:{self.xctest_port}"
+        encrypted_vpn = self.transport_label in ("tailscale", "wireguard", "ikev2")
+        allow_direct = self.xctest_in_tunnel == "never" or (self.xctest_in_tunnel == "auto" and encrypted_vpn)
+
+        tunnel_client = XCTestClient(tunnel_url, token=token, allow_private_network=False) if tunnel_url else None
+        direct_client: XCTestClient | None = None
+        if allow_direct:
+            with suppress(ValueError):
+                direct_client = XCTestClient(direct_url, token=token, allow_private_network=True)
+
+        chosen: XCTestClient | None = None
+        chosen_url = ""
+        chosen_transport = ""
+        health: dict[str, Any] = {}
+        deadline = time.monotonic() + 30.0
+        poll_i = 0
+        try:
+            while time.monotonic() < deadline:
+                if self._xcui_task is not None and self._xcui_task.done():
+                    break
+                if tunnel_client is not None:
+                    try:
+                        res = tunnel_client.health(timeout=2.5)
+                        if isinstance(res, dict) and res.get("ok"):
+                            chosen = tunnel_client
+                            chosen_url = tunnel_url or ""
+                            chosen_transport = "rsd_encrypted_in_tunnel_loopback"
+                            health = res
+                            break
+                    except Exception:
+                        pass
+                if direct_client is not None and (self.xctest_in_tunnel == "never" or poll_i >= 3):
+                    try:
+                        res = direct_client.health(timeout=2.5)
+                        if isinstance(res, dict) and res.get("ok"):
+                            chosen = direct_client
+                            chosen_url = direct_url
+                            chosen_transport = "direct_encrypted_vpn_http"
+                            health = res
+                            break
+                    except Exception:
+                        pass
+                poll_i += 1
+                time.sleep(0.5)
+
+            if chosen is None:
+                raise RuntimeError(
+                    f"UitaXCTestRunner failed to become healthy on port {self.xctest_port}: {self._xcui_errs}"
+                )
+
+            want_hash = str(self._runner_meta.get("runner_hash") or "").strip()
+            got_hash = str(health.get("runner_hash") or "").strip()
+            if want_hash and got_hash != want_hash:
+                raise RuntimeError(f"Installed runner hash mismatch on /health (expected {want_hash!r}, got {got_hash!r})")
+
+            if chosen is tunnel_client and direct_client is not None:
+                direct_client.close()
+            elif chosen is direct_client:
+                if tunnel_client is not None:
+                    tunnel_client.close()
+                if self._forwarder is not None:
+                    self._loop_thread.run(self._forwarder.close(), timeout=5.0)
+                    self._forwarder = None
+
+            self._xctest_client = chosen
+            self._xctest_token = token
+            self._xctest_url = chosen_url
+            self.xctest_transport_used = chosen_transport
+            self.runner_verified_hash = got_hash or None
+        except Exception:
+            if tunnel_client is not None and tunnel_client is not chosen:
+                with suppress(Exception):
+                    tunnel_client.close()
+            if direct_client is not None and direct_client is not chosen:
+                with suppress(Exception):
+                    direct_client.close()
+            if chosen is not None:
+                with suppress(Exception):
+                    chosen.close()
+            self._teardown_xctest_only()
+            raise
+
+    async def _async_start_xctest_and_forwarder(self, *, token: str, target_bid: str) -> dict[str, Any]:
+        from pymobiledevice3.services.dvt.testmanaged.xcuitest import TestConfig, XCUITestService
+
+        cfg = await asyncio.wait_for(
+            TestConfig.create_for(
+                self._rsd,
+                runner_bundle_id=self._runner_bid,
+                target_bundle_id=target_bid,
+            ),
+            timeout=30.0,
+        )
+        cfg.runner_app_env = {
+            "UITA_XCTEST_TOKEN": token,
+            "UITA_XCTEST_PORT": str(self.xctest_port),
+            "UITA_TARGET_BUNDLE_ID": target_bid,
+        }
+        cfg.tests_to_run = ["UitaXCTestRunner/testServeForever"]
+        self._xcui_errs = []
+
+        async def _runner_loop() -> None:
+            try:
+                svc = XCUITestService(self._rsd)
+                await svc.run(cfg, timeout=self.xcui_session_timeout_s)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self._xcui_errs.append(redact_remote_secrets(f"{type(exc).__name__}: {exc}"))
+
+        self._xcui_task = asyncio.create_task(_runner_loop())
+        tunnel_url: str | None = None
+        if self.xctest_in_tunnel in ("always", "auto"):
+            fwd = RsdLoopbackForwarder(self._rsd, self.xctest_port)
+            await fwd.start()
+            self._forwarder = fwd
+            tunnel_url = fwd.local_url
+        return {"tunnel_url": tunnel_url}
+
+    async def _async_lookup_app(self, bundle_id: str) -> dict[str, Any] | None:
+        from pymobiledevice3.services import installation_proxy
+
+        try:
+            async with installation_proxy.InstallationProxyService(lockdown=self._rsd) as installer:
+                looked = await installer.lookup(
+                    {
+                        "BundleIDs": [bundle_id],
+                        "ApplicationType": "User",
+                        "ReturnAttributes": [
+                            "CFBundleIdentifier",
+                            "CFBundleVersion",
+                            "CFBundleShortVersionString",
+                            "UitaRunnerHash",
+                        ],
+                    }
+                )
+                if isinstance(looked, dict) and bundle_id in looked:
+                    return looked[bundle_id]
+        except Exception:
+            return None
+        return None
+
+    async def _async_install_ipa(self, ipa_path: Path) -> None:
+        from pymobiledevice3.services import installation_proxy
+
+        async with installation_proxy.InstallationProxyService(lockdown=self._rsd) as installer:
+            await installer.install_from_local(ipa_path)
+
+    async def _async_install_runner(self) -> None:
+        if self.runner_host_ipa:
+            await self._async_install_ipa(Path(self.runner_host_ipa))
+        await self._async_install_ipa(Path(self.runner_ipa))
+
+    async def _async_launch_app(self, bundle_id: str) -> int:
+        from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
+
+        async with dvt_provider.DvtProvider(self._rsd) as dvt:
+            async with process_control.ProcessControl(dvt) as pc:
+                pid = await asyncio.wait_for(pc.launch(bundle_id), timeout=20.0)
+        self.active_bundle_id = bundle_id
+        self.active_pid = int(pid)
+        return int(pid)
+
+    async def _async_terminate_app(self, bundle_id: str) -> bool:
+        from pymobiledevice3.services.dvt.instruments import device_info as dvt_di, dvt_provider, process_control
+
+        target_pid = self.active_pid if bundle_id == self.active_bundle_id else None
+        async with dvt_provider.DvtProvider(self._rsd) as dvt:
+            if not target_pid:
+                with suppress(Exception):
+                    async with dvt_di.DeviceInfo(dvt) as di:
+                        procs = await asyncio.wait_for(di.proclist(), timeout=10.0)
+                    short = bundle_id.rsplit(".", 1)[-1].lower()
+                    for p in procs or []:
+                        if isinstance(p, dict) and p.get("pid") and short in str(p.get("name") or "").lower():
+                            target_pid = int(p["pid"])
+                            break
+            if target_pid:
+                async with process_control.ProcessControl(dvt) as pc:
+                    await asyncio.wait_for(pc.kill(int(target_pid)), timeout=10.0)
+                if bundle_id == self.active_bundle_id:
+                    self.active_pid = None
+                return True
+        return False
+
+    def _teardown_xctest_only(self) -> None:
+        cli, self._xctest_client = self._xctest_client, None
+        if cli is not None:
+            with suppress(Exception):
+                cli.shutdown()
+            with suppress(Exception):
+                cli.close()
+        if self._loop_thread is not None:
+            with suppress(Exception):
+                self._loop_thread.run(self._async_teardown_xctest_only(), timeout=10.0)
+
+    async def _async_teardown_xctest_only(self) -> None:
+        fwd, self._forwarder = self._forwarder, None
+        if fwd is not None:
+            with suppress(Exception):
+                await fwd.close()
+        task, self._xcui_task = self._xcui_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=4.0)
+
+    async def _async_teardown_tunnel(self) -> None:
+        await self._async_teardown_xctest_only()
+        await self._async_close_hid()
+        nat, self._native = self._native, None
+        if nat is not None:
+            with suppress(Exception):
+                await nat.close()
+        tunnel, self._rsd_tunnel = self._rsd_tunnel, None
+        self._rsd = None
+        if tunnel is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(tunnel.aclose(), timeout=8.0)
+
+    def recover(self, *, full_tunnel: bool = True, reason: str = "transport_error") -> dict[str, Any]:
+        """Single-flight recovery state machine: cleanly tears down and rebuilds XCTest or full RSD tunnel."""
+        with self._recover_lock:
+            t0 = time.monotonic()
+            if self._closed or self._loop_thread is None:
+                raise RuntimeError("Cannot recover a closed RemotePhysicalIosDriver.")
+            if full_tunnel:
+                self._teardown_xctest_only()
+                self._loop_thread.run(self._async_teardown_tunnel(), timeout=20.0)
+                self.active_pid = None
+                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=45.0)
+                if self.active_bundle_id:
+                    with suppress(Exception):
+                        self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
+                if self.mode == "hybrid":
+                    self._boot_hybrid_xctest(allow_install=False)
+            elif self.mode == "hybrid":
+                self._teardown_xctest_only()
+                self._boot_hybrid_xctest(allow_install=False)
+            else:
+                self._loop_thread.run(self._async_reset_native_warm_clients(), timeout=15.0)
+            self.generation += 1
+            ev = {
+                "ok": True,
+                "generation": self.generation,
+                "full_tunnel": full_tunnel,
+                "reason": reason,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "ts_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self.recovery_events.append(ev)
+            return ev
+
+    async def _async_reset_native_warm_clients(self) -> None:
+        await self._async_close_hid()
+        if self._native is not None:
+            with suppress(Exception):
+                await self._native.close()
+
+    def inject_tunnel_drop_for_recovery_test(self) -> None:
+        """Tear down the active RSD tunnel intentionally to test full tunnel recovery."""
+        with self._recover_lock:
+            if self._loop_thread is not None:
+                self._teardown_xctest_only()
+                self._loop_thread.run(self._async_teardown_tunnel(), timeout=15.0)
+
+    def inject_secondary_session_drop_for_recovery_test(self) -> None:
+        """Tear down XCTest (hybrid) or warm HID/AX clients (native) to test soft recovery."""
+        with self._recover_lock:
+            if self.mode == "hybrid":
+                self._teardown_xctest_only()
+            elif self._loop_thread is not None:
+                self._loop_thread.run(self._async_reset_native_warm_clients(), timeout=15.0)
+
+    # ------------------------------------------------------------------
+    # Public Driver Interface (Session.backend + Automation.driver)
+    # ------------------------------------------------------------------
+    def capabilities(self) -> set[str]:
+        caps: set[str] = {"device.info"}
+        if self.rsd_capabilities.get("native_runner_free_screenshot_supported") or self.mode == "hybrid":
+            caps.add("screenshot.capture")
+        if self.mode == "hybrid":
+            caps.update({
+                "tree.snapshot",
+                "pointer.click",
+                "pointer.double_tap",
+                "pointer.long_press",
+                "pointer.drag",
+                "pointer.swipe",
+                "text.insert",
+                "device.orientation",
+                "ui.windows",
+                "ui.active_window",
+                "ui.active_application",
+                "alert.present",
+                "alert.accept",
+                "alert.deny",
+                "alert.dismiss",
+            })
+        else:
+            if self.rsd_capabilities.get("native_bulk_ax_tree_supported"):
+                caps.add("tree.snapshot")
+            if self.rsd_capabilities.get("native_runner_free_touch_supported"):
+                caps.update({
+                    "pointer.click",
+                    "pointer.double_tap",
+                    "pointer.long_press",
+                    "pointer.drag",
+                    "pointer.swipe",
+                    "text.insert",
+                })
+        if self.rsd_capabilities.get("coredevice_pasteboard"):
+            caps.update({"clipboard.get", "clipboard.set"})
+        if self.app_ids:
+            caps.update({"app.launch", "app.terminate", "app.restart", "app.foreground"})
+        if self.app_installs:
+            caps.add("app.install")
+        return caps
+
+    def capture(self) -> bytes:
+        """Capture a logical-viewport PNG screenshot for `/v1/screenshot` and `screenshot.capture`."""
+        if self._loop_thread is None or self._native is None:
+            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
+
+        raw: bytes | None = None
+        if self.mode == "hybrid" and self._xctest_client is not None:
+            try:
+                raw = self._xctest_client.screenshot()
+            except Exception:
+                raw = None
+        if not raw:
+            shot = self._loop_thread.run(
+                self._native.screenshot(prefer="coredevice", allow_fallback=True, timeout_s=20.0),
+                timeout=25.0,
+            )
+            raw = shot.get("image_bytes") if isinstance(shot, dict) else None
+        dims = png_dimensions(raw) if raw else None
+        if not raw or not dims:
+            raise CommandError("capture_failed", "Failed to capture PNG screenshot from physical iPhone.", retryable=True)
+
+        self.capture_size = dims
+        if self.viewport is None:
+            # Default logical points: divide 3x Retina width > 900 by 3
+            if dims[0] > 900:
+                self.viewport = (round(dims[0] / 3.0), round(dims[1] / 3.0))
+            else:
+                self.viewport = dims
+        if dims == self.viewport:
+            return raw
+
+        from PIL import Image
+
+        with Image.open(BytesIO(raw)) as img:
+            img = img.resize(self.viewport, Image.Resampling.LANCZOS)
+            out = BytesIO()
+            img.save(out, "PNG")
+            return out.getvalue()
+
+    def pointer(self, kind: str, points: list[tuple[float, float]], duration: float) -> dict[str, Any]:
+        x, y = points[0]
+        if kind == "click":
+            return self.execute("pointer.click", {"x": x, "y": y})
+        ex, ey = points[1]
+        return self.execute(
+            "pointer.drag",
+            {"x": x, "y": y, "end_x": ex, "end_y": ey, "duration_ms": round(duration * 1000)},
+        )
+
+    def type_text(self, text: str) -> dict[str, Any]:
+        return self.execute("text.insert", {"text": text})
+
+    def _require_allowed_app(self, bundle_id: str) -> str:
+        bid = str(bundle_id or "").strip()
+        if not bid or bid not in self.app_ids:
+            raise CommandError("app_not_allowed", f"Application {bid!r} is not in workflow app-ids allowlist.")
+        return bid
+
+    def execute(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._loop_thread is None or self._native is None:
+            raise CommandError("device_unavailable", "Remote physical iOS driver is not started.", retryable=True)
+
+        if command == "device.info":
+            batt = self._loop_thread.run(self._native.battery_info(timeout_s=10.0), timeout=12.0)
+            vp = self.viewport or (0, 0)
+            return {
+                "platform": "ios",
+                "model": self.device_metadata.get("product_type", "iPhone"),
+                "device_id": f"{self.udid[:4]}...{self.udid[-6:]}",
+                "os_version": self.device_metadata.get("os_version", ""),
+                "build_version": self.device_metadata.get("build_version", ""),
+                "form_factor_hardware": "physical",
+                "transport": self.transport_label,
+                "backend_mode": self.mode,
+                "xctest_transport": self.xctest_transport_used,
+                "runner_install_outcome": self.runner_install_outcome,
+                "runner_hash": self.runner_verified_hash,
+                "generation": self.generation,
+                "viewport": {"width": vp[0], "height": vp[1]},
+                "battery": batt,
+                "rsd_capabilities": self.rsd_capabilities,
+                "capabilities": sorted(self.capabilities()),
+            }
+
+        if command == "tree.snapshot":
+            if self.mode == "hybrid" and self._xctest_client is not None:
+                tree = self._xctest_client.snapshot(
+                    self.viewport,
+                    bundle_id=self.active_bundle_id,
+                    limit=params.get("limit", 2500),
+                    include_hidden=params.get("include_hidden", True),
+                    include_remote=True,
+                    max_depth=params.get("max_depth", 48),
+                )
+                if self._xctest_client.last_viewport:
+                    self.viewport = self._xctest_client.last_viewport
+                return tree
+            if self.rsd_capabilities.get("native_bulk_ax_tree_supported"):
+                vp = self.viewport or (402, 874)
+                hit_pt = (vp[0] * 0.5, vp[1] * 0.5) if not self.active_pid else None
+                res = self._loop_thread.run(
+                    self._native.snapshot_tree(
+                        pid=self.active_pid,
+                        hit_test_point=hit_pt,
+                        bundle_id=self.active_bundle_id or None,
+                        max_depth=int(params.get("max_depth", 32)),
+                        max_nodes=int(params.get("limit", 512)),
+                        timeout_s=15.0,
+                    ),
+                    timeout=20.0,
+                )
+                if res.get("pid"):
+                    self.active_pid = int(res["pid"])
+                return {
+                    "viewport": {"width": vp[0], "height": vp[1]},
+                    "nodes": res.get("nodes") or [],
+                    "foreground_app": res.get("bundle_id") or self.active_bundle_id or "",
+                    "engine": res.get("engine", "ios_native_remote_ax"),
+                    "performance": res.get("performance") or {},
+                }
+            raise CommandError("unsupported", "Native tree.snapshot requires remoteAXService (iOS 27+) or hybrid mode.")
+
+        if command in ("pointer.click", "pointer.double_tap", "pointer.long_press"):
+            x, y = float(params["x"]), float(params["y"])
+            count = 2 if command == "pointer.double_tap" else int(params.get("count", 1))
+            hold_s = (
+                max(0.2, float(params.get("duration_ms", 800)) / 1000.0)
+                if command == "pointer.long_press"
+                else float(params.get("hold_ms", 0)) / 1000.0
+            )
+            if self.mode == "hybrid" and self._xctest_client is not None:
+                target = params.get("_target") if isinstance(params.get("_target"), dict) else None
+                target_bundle = (target.get("owner_app") if target else None) or self.active_bundle_id
+                return self._xctest_client.tap(
+                    x, y, duration=hold_s, count=count, bundle_id=target_bundle, target=target
+                )
+            vp = self.viewport or (402, 874)
+            return self._loop_thread.run(
+                self._async_native_tap(x, y, viewport=vp, count=count, hold_s=hold_s),
+                timeout=35.0,
+            )
+
+        if command in ("pointer.drag", "pointer.swipe"):
+            x, y = float(params["x"]), float(params["y"])
+            ex, ey = float(params["end_x"]), float(params["end_y"])
+            dur_s = max(0.05, float(params.get("duration_ms", 350)) / 1000.0)
+            if self.mode == "hybrid" and self._xctest_client is not None:
+                hold_s = max(0.05, float(params.get("hold_ms", 50)) / 1000.0)
+                return self._xctest_client.drag(x, y, ex, ey, hold=hold_s)
+            vp = self.viewport or (402, 874)
+            return self._loop_thread.run(
+                self._async_native_drag(x, y, ex, ey, viewport=vp, duration_s=dur_s),
+                timeout=35.0,
+            )
+
+        if command == "text.insert":
+            text = str(params.get("text", ""))
+            if self.mode == "hybrid" and self._xctest_client is not None:
+                return self._xctest_client.type_text(text, bundle_id=self.active_bundle_id)
+            # Preflight ASCII validation BEFORE dispatching any HID keystroke!
+            if not NativeHidController.is_supported_ascii(text):
+                raise CommandError(
+                    "unsupported_characters",
+                    "Native UniversalHID text.insert supports printable ASCII/Enter/Tab/Backspace only; "
+                    "use ios-backend=hybrid for arbitrary Unicode text.",
+                )
+            return self._loop_thread.run(self._async_native_type(text), timeout=35.0)
+
+        if command == "clipboard.get":
+            res = self._loop_thread.run(self._native.get_pasteboard(timeout_s=10.0), timeout=12.0)
+            return {"ok": True, "text": res.get("text", "")}
+
+        if command == "clipboard.set":
+            text = str(params.get("text", ""))
+            self._loop_thread.run(self._native.set_pasteboard(text, timeout_s=10.0), timeout=12.0)
+            return {"ok": True}
+
+        if command == "app.install":
+            bid = self._require_allowed_app(params.get("id", ""))
+            artifact = self.app_installs.get(bid)
+            if not artifact:
+                raise CommandError("app_install_not_allowed", f"No allowlisted IPA artifact configured for {bid!r}.")
+            ipa = Path(artifact)
+            meta = validate_ipa_archive(ipa)
+            if meta.get("bundle_id") != bid:
+                raise CommandError(
+                    "bundle_id_mismatch",
+                    f"IPA bundle ID {meta.get('bundle_id')!r} does not match requested app {bid!r}.",
+                )
+            self._loop_thread.run(self._async_install_ipa(ipa), timeout=180.0)
+            return {"ok": True, "id": bid, "size_bytes": meta["size_bytes"], "sha256": meta["sha256"]}
+
+        if command in ("app.launch", "app.foreground", "app.restart"):
+            bid = self._require_allowed_app(params.get("id") or self.active_bundle_id)
+            if command == "app.restart":
+                with suppress(Exception):
+                    self._loop_thread.run(self._async_terminate_app(bid), timeout=15.0)
+            pid = self._loop_thread.run(self._async_launch_app(bid), timeout=25.0)
+            return {"ok": True, "id": bid, "pid": pid}
+
+        if command == "app.terminate":
+            bid = self._require_allowed_app(params.get("id") or self.active_bundle_id)
+            terminated = self._loop_thread.run(self._async_terminate_app(bid), timeout=15.0)
+            return {"ok": True, "id": bid, "terminated": terminated}
+
+        if command == "device.biometric":
+            raise CommandError(
+                "unsupported_command",
+                "Simulated biometric control is simulator-only and unavailable on physical Secure Enclave devices.",
+                422,
+            )
+
+        if command == "device.orientation" and self.mode == "hybrid" and self._xctest_client is not None:
+            res = self._xctest_client.orientation(params["orientation"])
+            self.capture_size = None
+            return res
+
+        raise CommandError("unsupported", f"Command {command!r} is not supported by ios-backend={self.mode!r}.")
+
+    async def _async_native_tap(
+        self, x: float, y: float, *, viewport: tuple[int, int], count: int, hold_s: float
+    ) -> dict[str, Any]:
+        hid = await self._async_ensure_hid()
+        res: dict[str, Any] = {}
+        for _ in range(max(1, count)):
+            res = await hid.tap_point(x, y, viewport=(float(viewport[0]), float(viewport[1])), hold_s=max(0.03, hold_s))
+        return res
+
+    async def _async_native_drag(
+        self, x: float, y: float, ex: float, ey: float, *, viewport: tuple[int, int], duration_s: float
+    ) -> dict[str, Any]:
+        hid = await self._async_ensure_hid()
+        return await hid.drag_points(
+            x, y, ex, ey, viewport=(float(viewport[0]), float(viewport[1])), steps=16, duration_s=duration_s
+        )
+
+    async def _async_native_type(self, text: str) -> dict[str, Any]:
+        hid = await self._async_ensure_hid()
+        return await hid.type_ascii(text)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._teardown_xctest_only()
+            lt, self._loop_thread = self._loop_thread, None
+            if lt is not None:
+                with suppress(Exception):
+                    lt.run(self._async_teardown_tunnel(), timeout=15.0)
+                with suppress(Exception):
+                    lt.stop()
+            wan, self._wan_ctx = self._wan_ctx, None
+            if wan is not None:
+                with suppress(Exception):
+                    wan.__exit__(None, None, None)
+            home, self._pmd3_home_ctx = self._pmd3_home_ctx, None
+            if home is not None:
+                with suppress(Exception):
+                    home.__exit__(None, None, None)
+            with suppress(Exception):
+                self._store.__exit__(None, None, None)
