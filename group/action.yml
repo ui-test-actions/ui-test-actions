@@ -1,0 +1,57 @@
+name: Multi-device UI test session group
+description: Start, separately lease, and hold 2–6 independent UI test sessions in one GitHub Actions job
+inputs:
+  devices:
+    description: JSON array of 2–6 device specs (name, target, device, optional token_sha256, ios_backend, app_ids, etc.)
+    required: true
+  transport:
+    description: Default control-plane transport for the group (local or private)
+    default: local
+  duration-minutes:
+    description: Default session hold duration in minutes (1–180)
+    default: '15'
+  startup-timeout-seconds:
+    description: Startup readiness budget per seat in seconds (1–1800)
+    default: '180'
+  manifest-path:
+    description: Optional runner-private path for the 0600 sessions manifest consumable by SessionGroup.open()
+    default: ''
+  run-command:
+    description: Optional Bash command executed with UI_TEST_SESSIONS_MANIFEST while all 2–6 sessions are held live
+    default: ''
+outputs:
+  manifest:
+    description: Runner-private 0600 JSON manifest path consumable by ui_sdk.SessionGroup.open() and ui.py --sessions
+    value: ${{ steps.group.outputs.manifest }}
+  seat-count:
+    description: Number of started device sessions in the group
+    value: ${{ steps.group.outputs.seat-count }}
+runs:
+  using: composite
+  steps:
+    - name: Start and hold multi-device UI session group
+      id: group
+      shell: bash
+      env:
+        UI_TEST_GROUP_ACTION_PATH: ${{ github.action_path }}
+        UI_TEST_GROUP_DEVICES: ${{ inputs.devices }}
+        UI_TEST_GROUP_TRANSPORT: ${{ inputs.transport }}
+        UI_TEST_GROUP_DURATION: ${{ inputs.duration-minutes }}
+        UI_TEST_GROUP_STARTUP: ${{ inputs.startup-timeout-seconds }}
+        UI_TEST_GROUP_MANIFEST: ${{ inputs.manifest-path }}
+        UI_TEST_GROUP_RUN_CMD: ${{ inputs.run-command }}
+        PYTHONUNBUFFERED: '1'
+      run: |
+        ARGS=(
+          --devices-json "$UI_TEST_GROUP_DEVICES"
+          --transport "$UI_TEST_GROUP_TRANSPORT"
+          --duration-minutes "$UI_TEST_GROUP_DURATION"
+          --startup-timeout-seconds "$UI_TEST_GROUP_STARTUP"
+        )
+        if [[ -n "$UI_TEST_GROUP_MANIFEST" ]]; then
+          ARGS+=(--manifest-out "$UI_TEST_GROUP_MANIFEST")
+        fi
+        if [[ -n "$UI_TEST_GROUP_RUN_CMD" ]]; then
+          ARGS+=(--run-command "$UI_TEST_GROUP_RUN_CMD")
+        fi
+        python "$UI_TEST_GROUP_ACTION_PATH/../session_group.py" "${ARGS[@]}"

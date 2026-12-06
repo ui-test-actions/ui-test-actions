@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to `ui-test-actions` are documented in this file.
+
+## [v5.2.0] - 2026-12-06
+
+### Added
+- **Runner-Free Native iOS 27+ Accessibility (`ios_native_ax.py`):** Bulk accessibility tree extraction over raw DTX `com.apple.accessibility.axAuditDaemon.remoteAXService` with bounded pure-Python `NSKeyedArchiver` decoding, per-PID root handle caching (`996 ms` warm over DERP on physical iPhone 17), numerical logical-point bounding boxes, and strict `AXTraitSecureTextField` redaction with child omission. Zero Xcode, zero Apple signing certificates, and zero `UitaXCTestRunner` required.
+- **Public Remote Physical iOS Driver (`ios_physical_driver.py`):** First-class `RemotePhysicalIosDriver` integrated into `session.py`, `action.yml`, `/v2` HTTP API, Python/TypeScript SDKs, `ui.py`, and MCP (`ios-backend: auto | native | hybrid`), supporting Linux, macOS, and Windows runners over Tailscale (officially supported). Includes live battery telemetry (`DiagnosticsService` / Lockdown fallback), allowlisted app lifecycle, ASCII preflight validation, and single-flight tunnel/session recovery (`recover()`).
+- **Linux `x86Sim` iOS Simulator Backend (`ios_x86sim.py`, Issue #85):** Explicitly opt-in Linux iOS simulator backend (`ios-backend: x86sim` or `ios-x86sim-path`), preserving macOS CoreSimulator validation for default iOS sessions. Supports allowlisted `app.install`, `app.status`, `app.launch`, `app.terminate`, `app.background`, `app.foreground`, verified `text.replace` with native readback and secure-field pre-dispatch rejection, and native accessibility snapshots.
+- **Multi-Device Single-Job Session Groups (`session_group.py`, `group/action.yml`, Issue #86):** Official composite action `uses: ui-test-actions/ui-test-actions/group@v5` to start, separately lease, and hold 2–6 independent device sessions in one GitHub Actions job. Validates distinct seat names, device claims, and bearer tokens up front; publishes a `0o600` runner-private manifest directly consumable by `SessionGroup.open()` and `ui.py --sessions`; supports independent single-seat close and bounded teardown on partial startup failure or cancellation.
+- **Centralized Transient Read-Only Retry/Backoff (`agent.py`, `ios_x86sim.py`, Issue #87):** Bounded exponential backoff with fresh `request_id` allocation for strictly read-only observation commands (`tree.snapshot`, `tree.diff`, `element.find`, `element.assert`, `device.info`, `app.status`, etc.) on transient HTTP `503`/`504` responses, while strictly never replaying mutating commands.
+- **Remote-XPC System Picker Surfacing on Linux `x86Sim` (`ios_x86sim.py`, Issue #88):** Classifies and surfaces out-of-process Files, Photos, and Contacts system pickers in `tree.snapshot` (`remote: true`, `picker_kind`, `properties.modal: true`) with actionable semantic click support.
+- **Simulator-Only Biometric Control (`device.biometric`, Issue #89):** Adds `device.biometric` (`enroll`, `unenroll`, `match`, `reject`/`non_match` for `face` and `touch`) across `contract.py`, `ui_sdk.py` (`LiveUI.biometric()`), Linux `x86Sim`, and macOS iOS Simulator (`simctl spawn notifyutil`), while explicitly omitting and rejecting it on physical Secure Enclave iOS devices (`HTTP 422 unsupported_command`).
+- **Physical iOS Endurance & Cross-Platform Wireless Pairing Matrix (`scripts/endurance_physical_ios.py`, `.github/workflows/ios-wireless-pairing-matrix.yml`):** Adds `--bind-ip` multi-NIC mDNS pinning, macOS 15 Local Network Privacy diagnostics, and 3-OS (`macos-15`, `windows-2025`, `ubuntu-24.04`) wireless onboarding CI verification.
+
+### Changed
+- **Tailscale Adopted as Official Remote Physical iOS Connectivity:** Tailscale (`tailscale/github-action@v4.4.0` with OIDC or OAuth) is the officially supported and recommended remote connectivity method for physical iOS CI. Experimental/unverified Tailscale-free gateway provisioning work (`scripts/ios_ephemeral_ikev2_gateway.py`) has been put on hold and removed from the repository.
+- **WAN/DERP Tunnel Resilience (`ios_native_driver.py`):** Raises `REMOTEPAIRING_CONNECT_TIMEOUT` to `20.0 s` and `FIRST_REPLY_TIMEOUT` to `15.0 s` inside `apply_wan_pytcp_tuning()`, with bounded 3-attempt tunnel open retry and O(1) `DeviceInfo.is_running_pid()` verification in qualification.
+- **Documentation Refresh:** Rewrote `README.md` for current capabilities, added `CHANGELOG.md`, regenerated `docs/capabilities-matrix.md` (99 commands across 10 drivers), and aligned `docs/remote-physical-devices.md` and `SECURITY.md` with `v5.2.0`.
+
+### Fixed
+- `selected_x86sim()` now accepts `action.yml`'s default `ios-backend: auto` when `ios-x86sim-path` is specified on Linux.
+- `SessionGroupManager` now defaults to ephemeral port `0` for both `local` and `private` transports (preventing multi-seat port collisions) and enforces `workflow.NAME`-compatible seat names for seamless `SessionGroup.open()` compatibility.
+- `RemoteAXServiceClient` now self-heals on idle unsolicited notification queue overflow and emits `"password": true` alongside `"secure": true` on redacted secure text fields.
+- `RemotePhysicalIosDriver.capture()` skips Pillow re-encoding when the captured PNG already matches the logical viewport.
+- `generate_ios_ikev2_mobileconfig()` places `OnDemandEnabled` and `OnDemandRules` inside the `IKEv2` dictionary per Apple's `com.apple.vpn.managed` schema.
+
+---
+
+## [v5.1.0] - 2026-12-03
+
+### Added
+- Hardware-verified physical iPhone PC-free automation on iOS 27.0.1 over Tailscale DERP.
+- WAN/DERP `UserspaceRsdTunnel` PyTCP tuning (`apply_wan_pytcp_tuning()`), cutting cold 5.62 MB IPA installs by 3.45× (`93.2 s` → `27.0 s`).
+- Hash-verified `UitaXCTestRunner` reuse (`UitaRunnerHash`), eliminating warm reinstalls (`0.0 ms`).
+- Encrypted in-tunnel XCTest forwarding (`RsdLoopbackForwarder`) and HTTP/1.1 Keep-Alive connection pooling (`XCTestClient`).
+- Runner-free iOS 27+ CoreDevice capture (`ScreenCaptureService`) and persistent `UniversalHIDServiceService` touch/drag/ASCII typing.
+- One-command onboarding wizard (`scripts/ios_setup_wizard.py`) supporting iOS 27+ wireless 6-digit PIN pairing and cross-platform USB pairing, plus single-secret signing bundle consolidation (`UITA_IOS_SIGNING_BUNDLE`).
+
+---
+
+## [v5.0.0] - 2026-12-03
+
+### Added
+- Direct PC-free remote physical Android & iOS connectivity stack (`remote_device.py`, `ios_remote.py`, `local_connector.py`, `android_phone_relay/`).
+- Strict v1 + v2 monotonic device-isolation fencing, stricter header-cardinality & error-redaction boundaries, and 36% faster snapshot builds (`33.7 ms` p50 for 3,000 nodes) with 99.2% lower peak gzip memory (`329 KiB`).
+
+---
+
+## [v4.2.1] / [v4.2.0] - 2026-11-28
+
+### Added
+- Persistent native accessibility workers across Windows (`windows_uia_worker`), Linux (`linux_atspi_worker`), Android (`AndroidAccessibilityDaemon`), macOS (`macos_ax`), and iOS (`axe serve` + `UitaXCTestRunner` escalation).
+- Persistent HTTP/1.1 Keep-Alive connection pooling, `TCP_NODELAY`, and `gzip` response compression.
+- Compact snapshots, structural `tree.diff`, automatic `ui.settle` with volatile-widget quarantine, resumable `/v2/batch`, Human Takeover (`HTTP 423`), zero-daemon `flock`/`msvcrt` device isolation, and MCP `2025-11-25` server.

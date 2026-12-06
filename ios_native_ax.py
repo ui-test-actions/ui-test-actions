@@ -27,8 +27,6 @@ import secrets
 import time
 from typing import Any
 
-from remote_device import redact_remote_secrets
-
 
 RSD_SVC_REMOTE_AX = "com.apple.accessibility.axAuditDaemon.remoteAXService"
 
@@ -434,6 +432,7 @@ def normalize_ax_snapshot_tree(
             "enabled": enabled,
             "selected": selected,
             "secure": is_secure,
+            "password": is_secure,
             "traits": traits,
             "bundle_id": bundle_id,
             "children": [],
@@ -444,6 +443,7 @@ def normalize_ax_snapshot_tree(
             node["external_process_reference"] = True
         if is_secure:
             node["redacted"] = True
+            node["properties"] = {"password": True}
 
         nodes.append(node)
         if parent_id is not None:
@@ -636,7 +636,9 @@ class RemoteAXServiceClient:
         """Fetch a complete, normalized accessibility snapshot for a running app PID (or hit-test point)."""
         t_total = time.monotonic()
         async with self._rpc_lock:
-            if self._dtx is None:
+            if self._dtx is None or self._fatal:
+                if self._dtx is not None:
+                    await self.close()
                 await self.connect()
 
             t_root = time.monotonic()

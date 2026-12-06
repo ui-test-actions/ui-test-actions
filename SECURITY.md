@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes ship on the latest `v5.x` minor release (`v5.1.0`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
+Security fixes ship on the latest `v5.x` minor release (`v5.2.0`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
 
 ---
 
@@ -45,9 +45,11 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and disclosur
 
 Use a dedicated runner account and test devices that can be reset between jobs. Restrict ADB, wireless pairing, iOS developer services, and WebDriver endpoints to the runner or a private lab network. Limit the job to the devices it needs. A device lease coordinates clients that use the isolation mechanism. Host processes with USB, ADB, or pairing access can still control the device directly.
 
-For physical iOS CI (`v5.1.0+`):
-- **Private-network-only enforcement:** `IosRemoteClient` and `scripts/qualify_physical_ios.py` refuse public internet IPs (only RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`, and loopback are permitted). Never expose iOS RemotePairing (`:49152`) or Lockdown (`:62078`) on the public internet.
-- **In-tunnel encrypted XCTest forwarding:** `RsdLoopbackForwarder` relays XCTest HTTP traffic through Apple's encrypted `UserspaceRsdTunnel` (`127.0.0.1:<ephemeral>` → `rsd.create_service_connection(58199)`). Direct HTTP fallback (`--xctest-in-tunnel auto`) is restricted strictly to encrypted VPN transports (`tailscale`, `wireguard`, `ikev2`).
+For physical iOS CI (`v5.2.0+`):
+- **Private-network-only enforcement:** `RemotePhysicalIosDriver`, `IosRemoteClient`, and `scripts/qualify_physical_ios.py` refuse public internet IPs (only RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA `fc00::/7`, and loopback are permitted). Tailscale is the officially supported remote connectivity method; never expose iOS RemotePairing (`:49152`) or Lockdown (`:62078`) on the public internet.
+- **In-tunnel encrypted XCTest forwarding:** `RsdLoopbackForwarder` relays XCTest HTTP traffic through Apple's encrypted `UserspaceRsdTunnel` (`127.0.0.1:<ephemeral>` → `rsd.create_service_connection(58199)`).
+- **Secure-field & Secure Enclave boundaries:** Native iOS 27 `remoteAXService` (`ios_native_ax.py`) and Linux `x86Sim` (`ios_x86sim.py`) redact secure text fields (`AXTraitSecureTextField`, omitting values and children). Physical iOS drivers intentionally omit and reject `device.biometric` (`HTTP 422 unsupported_command`).
+- **Multi-device session group isolation:** `session_group.py` (`group/action.yml`) creates `0o700` per-seat control directories, enforces distinct bearer tokens and `(target, device)` claims, writes `0o600` manifests, and redacts session URLs from workflow logs.
 - **Isolated credential staging & zero-overwrite cleanup:** `isolated_pmd3_home_folder()` keeps CI pairing caches isolated from operator home directories, stages secrets with `0o600` (`O_CREAT|O_EXCL`), restricts macOS keychain ACLs (`-T /usr/bin/codesign -T /usr/bin/security`), and overwrites temporary key material with zero bytes before deletion.
 - **Public-repo upload guard:** `scripts/ios_setup_wizard.py` and `scripts/setup_ios_signing_creds.py` refuse uploading `UITA_IOS_PAIRING_BUNDLE` or `UITA_IOS_SIGNING_BUNDLE` to public repositories unless explicitly overridden.
 

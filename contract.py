@@ -329,6 +329,8 @@ COMMANDS = {
     "device.rotate": obj(("direction",), direction=choice("left", "right"), wait_settled_ms=integer(0, 10000)),
     "device.orientation": obj(("orientation",), orientation=ORIENTATION, wait_settled_ms=integer(0, 10000)),
     "device.configure": obj(appearance=choice("light", "dark"), font_scale=number(0.5, 3.0), orientation=ORIENTATION),
+    "device.biometric": obj(("action",), action=choice("enroll", "unenroll", "match", "reject", "non_match"),
+                            biometry=choice("face", "touch")),
 }
 
 OPERATION = obj(("command",), command=string(64), params={"type": "object"}, step_id=REQUEST_ID)

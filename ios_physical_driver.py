@@ -2,8 +2,8 @@
 
 Integrates physical iOS 17.4–27+ remote automation directly into `session.py`, `action.yml`,
 the HTTP `/v2` API, Python/TypeScript SDKs, CLI (`ui.py`), and MCP (`mcp_server.py`)—working
-PC-free over any private route (`direct`, `ikev2`, `wireguard`, `ssh-tunnel`, or optional
-`tailscale`) on macOS, Linux, and Windows.
+PC-free over Tailscale (officially supported) or pre-routed private networks on macOS, Linux,
+and Windows.
 
 Supported modes (`ios-backend`):
 - `native`: 100% runner-free, zero-signing iOS 27+ CoreDevice backend (`ScreenCaptureService`,
@@ -130,7 +130,7 @@ class RemotePhysicalIosDriver:
         if not allow_non_private_host and not is_private_or_vpn_host(self.remote_host):
             raise ValueError(
                 f"Refusing remote physical iOS connection to public IP {self.remote_host!r}; "
-                "use a private/routed LAN, IKEv2, WireGuard, SSH tunnel, or Tailscale IP."
+                "use a Tailscale IP (officially supported) or a private/routed LAN IP."
             )
         if not (pairing_bundle or "").strip():
             raise ValueError("A non-empty iOS pairing bundle (UITA_IOS_PAIRING_BUNDLE) is required.")
@@ -624,6 +624,7 @@ class RemotePhysicalIosDriver:
             if full_tunnel:
                 self._teardown_xctest_only()
                 self._loop_thread.run(self._async_teardown_tunnel(), timeout=20.0)
+                self.active_pid = None
                 self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=45.0)
                 if self.active_bundle_id:
                     with suppress(Exception):
@@ -715,8 +716,6 @@ class RemotePhysicalIosDriver:
 
     def capture(self) -> bytes:
         """Capture a logical-viewport PNG screenshot for `/v1/screenshot` and `screenshot.capture`."""
-        from PIL import Image
-
         if self._loop_thread is None or self._native is None:
             raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
 
@@ -732,19 +731,24 @@ class RemotePhysicalIosDriver:
                 timeout=25.0,
             )
             raw = shot.get("image_bytes") if isinstance(shot, dict) else None
-        if not raw or not png_dimensions(raw):
+        dims = png_dimensions(raw) if raw else None
+        if not raw or not dims:
             raise CommandError("capture_failed", "Failed to capture PNG screenshot from physical iPhone.", retryable=True)
 
+        self.capture_size = dims
+        if self.viewport is None:
+            # Default logical points: divide 3x Retina width > 900 by 3
+            if dims[0] > 900:
+                self.viewport = (round(dims[0] / 3.0), round(dims[1] / 3.0))
+            else:
+                self.viewport = dims
+        if dims == self.viewport:
+            return raw
+
+        from PIL import Image
+
         with Image.open(BytesIO(raw)) as img:
-            self.capture_size = img.size
-            if self.viewport is None:
-                # Default logical points: divide 3x Retina width > 900 by 3
-                if img.size[0] > 900:
-                    self.viewport = (round(img.size[0] / 3.0), round(img.size[1] / 3.0))
-                else:
-                    self.viewport = img.size
-            if img.size != self.viewport:
-                img = img.resize(self.viewport, Image.Resampling.LANCZOS)
+            img = img.resize(self.viewport, Image.Resampling.LANCZOS)
             out = BytesIO()
             img.save(out, "PNG")
             return out.getvalue()
@@ -826,6 +830,7 @@ class RemotePhysicalIosDriver:
                 return {
                     "viewport": {"width": vp[0], "height": vp[1]},
                     "nodes": res.get("nodes") or [],
+                    "foreground_app": res.get("bundle_id") or self.active_bundle_id or "",
                     "engine": res.get("engine", "ios_native_remote_ax"),
                     "performance": res.get("performance") or {},
                 }
@@ -913,6 +918,13 @@ class RemotePhysicalIosDriver:
             bid = self._require_allowed_app(params.get("id") or self.active_bundle_id)
             terminated = self._loop_thread.run(self._async_terminate_app(bid), timeout=15.0)
             return {"ok": True, "id": bid, "terminated": terminated}
+
+        if command == "device.biometric":
+            raise CommandError(
+                "unsupported_command",
+                "Simulated biometric control is simulator-only and unavailable on physical Secure Enclave devices.",
+                422,
+            )
 
         if command == "device.orientation" and self.mode == "hybrid" and self._xctest_client is not None:
             res = self._xctest_client.orientation(params["orientation"])

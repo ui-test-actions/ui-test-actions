@@ -814,22 +814,39 @@ def _initial_capture(session, startup_timeout, cancelled):
     raise RuntimeError(f"Initial screenshot capture failed: {last_error}")
 
 
+def selected_x86sim(target, system, env):
+    """Return explicit x86Sim CLI executable when Linux x86Sim iOS backend is selected (#85)."""
+    selector = (env.get("UI_TEST_IOS_BACKEND") or "").strip().lower()
+    path = (env.get("UI_TEST_IOS_X86SIM") or "").strip()
+    if selector != "x86sim" and not path:
+        return None
+    if selector and selector not in ("auto", "x86sim"):
+        raise ValueError("UI_TEST_IOS_X86SIM cannot be combined with a non-x86sim UI_TEST_IOS_BACKEND.")
+    if target != "ios" or system != "Linux":
+        raise ValueError("The x86Sim backend requires an iOS target on Linux.")
+    return path or "x86sim"
+
+
 def main(control):
     signal.signal(signal.SIGTERM, stop)
     target = os.environ["UI_TEST_TARGET"]
     remote_ios_host = (os.environ.get("UI_TEST_REMOTE_IOS_HOST") or "").strip()
     ios_backend = (os.environ.get("UI_TEST_IOS_BACKEND") or "auto").strip().lower()
-    if ios_backend not in ("auto", "native", "hybrid", "xctest"):
+    if ios_backend not in ("auto", "native", "hybrid", "xctest", "x86sim"):
         raise ValueError(f"Unsupported ios-backend value: {ios_backend!r}")
     if remote_ios_host and target != "ios":
         raise ValueError("remote-ios-host requires target: ios.")
     if ios_backend in ("native", "hybrid") and not remote_ios_host:
         raise ValueError(f"ios-backend={ios_backend!r} requires remote-ios-host.")
+    x86sim_path = selected_x86sim(target, platform.system(), os.environ)
+    linux_ios = x86sim_path is not None
     external_android = target == "android" and (
         os.environ.get("UI_TEST_DEVICE") or os.environ.get("ADB_SERVER_SOCKET")
     )
     remote_physical_ios = target == "ios" and bool(remote_ios_host)
-    if not external_android and not remote_physical_ios and TARGET_OS.get(target) != platform.system():
+    if linux_ios and remote_physical_ios:
+        raise ValueError("Select either ios-backend=x86sim or remote-ios-host, not both.")
+    if not external_android and not remote_physical_ios and not linux_ios and TARGET_OS.get(target) != platform.system():
         raise ValueError("Target must match the operating system of the runner")
     digest = os.environ["UI_TEST_TOKEN_SHA256"]
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -848,6 +865,14 @@ def main(control):
             xctest_url = os.environ.get("UI_TEST_IOS_XCTEST_URL")
             xctest_run = os.environ.get("UI_TEST_IOS_XCTEST_RUN")
             xctest_token = os.environ.get("UI_TEST_IOS_XCTEST_TOKEN", "")
+            if linux_ios:
+                if transport.kind not in {"local", "private"}:
+                    raise ValueError("The x86Sim backend requires local loopback or authenticated private HTTPS.")
+                if (webdriver_url or axe_path or xctest_url or xctest_run
+                        or os.environ.get("UI_TEST_IOS_PHYSICAL") == "1"):
+                    raise ValueError("Select only the x86Sim backend for this Linux session.")
+                from ios_x86sim import X86Sim
+                driver = X86Sim(x86sim_path, device, os.environ.get("UI_TEST_APP_IDS", ""))
             if remote_physical_ios and (webdriver_url or axe_path or xctest_run):
                 raise ValueError(
                     "remote-ios-host cannot be combined with webdriver-url, ios-axe-path, or ios-xctest-run."
@@ -857,7 +882,7 @@ def main(control):
             if (xctest_url or xctest_run) and target != "ios":
                 raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
             native_ios = target == "ios" and bool(
-                remote_physical_ios or webdriver_url or axe_path or xctest_url or xctest_run
+                linux_ios or remote_physical_ios or webdriver_url or axe_path or xctest_url or xctest_run
             )
             checked_ios_device = None
             android_backend = None
@@ -901,7 +926,7 @@ def main(control):
                     from mobile import Android
                     android_backend = Android("")
                     device_id = android_backend.adb[-1]
-                if target == "ios" and not device and not remote_physical_ios:
+                if target == "ios" and not device and not remote_physical_ios and not linux_ios:
                     from mobile import selected_simulator
                     device_id = selected_simulator("")
                     checked_ios_device = device_id
@@ -915,6 +940,7 @@ def main(control):
                 setup_desktop(target, processes)
             if (
                 target == "ios"
+                and not linux_ios
                 and not remote_physical_ios
                 and not webdriver_url
                 and os.environ.get("UI_TEST_IOS_PHYSICAL") != "1"
@@ -941,7 +967,9 @@ def main(control):
                     import PIL  # noqa: F401
                 except ImportError:
                     run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
-            if remote_ios_driver is not None:
+            if linux_ios:
+                backend = driver
+            elif remote_ios_driver is not None:
                 try:
                     import pymobiledevice3  # noqa: F401
                 except ImportError:
@@ -959,7 +987,7 @@ def main(control):
                     driver = MobileDriver(None, target, checked_ios_device=checked_ios_device)
                 else:
                     driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
-            if remote_ios_driver is not None:
+            if linux_ios or remote_ios_driver is not None:
                 pass
             elif webdriver_url:
                 if target not in ("android", "ios"):

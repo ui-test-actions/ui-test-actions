@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import struct
 import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,22 +24,19 @@ from ios_native_driver import NativeIos27Session, probe_rsd_capabilities
 from ios_physical_driver import RemotePhysicalIosDriver
 from ios_remote import IosPairingRecordStore, IosRemoteClient, generate_ios_ikev2_mobileconfig
 from scripts import endurance_physical_ios as endur
-from scripts import ios_ephemeral_ikev2_gateway as gw
 from scripts import ios_setup_wizard as wizard
-
-try:
-    import cryptography  # noqa: F401
-    _HAS_CRYPTOGRAPHY = True
-except ImportError:
-    _HAS_CRYPTOGRAPHY = False
 
 
 def _make_tiny_png(width: int = 393, height: int = 852) -> bytes:
-    from PIL import Image
+    """Create a valid RGB PNG using stdlib only (no Pillow required on CI unit runners)."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
 
-    buf = io.BytesIO()
-    Image.new("RGB", (width, height), color=(12, 34, 56)).save(buf, format="PNG")
-    return buf.getvalue()
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (b"\x0c\x22\x38" * width)
+    idat = zlib.compress(row * height, level=1)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
 def _valid_remote_pairing_plist_bytes() -> bytes:
@@ -374,6 +372,7 @@ class TestRemotePhysicalIosDriverAndEndurance(unittest.TestCase):
 
         tree = driver.execute("tree.snapshot", {})
         self.assertEqual(tree["engine"], "ios_native_remote_ax")
+        self.assertEqual(tree["foreground_app"], "dev.uitest.fixture")
         self.assertEqual(len(tree["nodes"]), 1)
 
         png = driver.capture()
@@ -413,7 +412,7 @@ class TestRemotePhysicalIosDriverAndEndurance(unittest.TestCase):
         driver.close()
 
 
-class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
+class TestWirelessIsolationAndProfiles(unittest.TestCase):
     def test_ikev2_mobileconfig_places_ondemand_inside_ikev2_dict(self) -> None:
         raw = generate_ios_ikev2_mobileconfig(
             remote_address="gw.example.net",
@@ -432,58 +431,6 @@ class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
         self.assertEqual(vpn["IKEv2"]["OnDemandEnabled"], 1)
         self.assertTrue(isinstance(vpn["IKEv2"]["OnDemandRules"], list) and len(vpn["IKEv2"]["OnDemandRules"]) >= 1)
 
-    def test_ephemeral_gateway_cloud_init_and_wireguard_rendering_stdlib(self) -> None:
-        ci_yaml = gw.render_cloud_init_user_data(
-            server_host="gw.uita-lab.example",
-            iphone_vip="10.241.0.10",
-            wg_gw_ip="10.240.0.1",
-            wg_ci_ip="10.240.0.2",
-            wg_port=51820,
-            wg_gw_private_key="AAAA_GW_PRIV",
-            wg_ci_public_key="BBBB_CI_PUB",
-            ikev2_eap_user="uita-user",
-            ikev2_eap_password="eap-secret-value",
-            ttl_minutes=60,
-        )
-        self.assertIn("strongswan-swanctl", ci_yaml)
-        self.assertIn("wireguard-tools", ci_yaml)
-        self.assertIn("uita-ephemeral-ttl --on-active=60m /sbin/poweroff", ci_yaml)
-        wg_conf = gw.render_ci_wireguard_conf(
-            ci_private_key="CCCC_CI_PRIV",
-            ci_ip="10.240.0.2",
-            gw_public_key="DDDD_GW_PUB",
-            gw_endpoint_host="gw.uita-lab.example",
-            gw_port=51820,
-            iphone_vip="10.241.0.10",
-        )
-        self.assertIn("AllowedIPs = 10.241.0.10/32", wg_conf)
-
-    @unittest.skipUnless(_HAS_CRYPTOGRAPHY, "cryptography package not installed")
-    def test_ephemeral_ikev2_gateway_bundle_generation(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "gw"
-            meta = gw.generate_gateway_bundle(
-                server_host="gw.uita-lab.example",
-                out_dir=out,
-                auth_mode="eap",
-                ttl_minutes=60,
-            )
-            self.assertEqual(meta["ikev2_ports_required_udp"], [500, 4500])
-            mc_doc = plistlib.loads((out / "uita-ios-ikev2.mobileconfig").read_bytes())
-            self.assertEqual(len(mc_doc["PayloadContent"]), 2)
-            vpn_payload = next(p for p in mc_doc["PayloadContent"] if p["PayloadType"] == "com.apple.vpn.managed")
-            ca_payload = next(p for p in mc_doc["PayloadContent"] if p["PayloadType"] == "com.apple.security.root")
-            self.assertEqual(vpn_payload["IKEv2"]["OnDemandEnabled"], 1)
-            self.assertTrue(len(ca_payload["PayloadContent"]) > 100)
-
-            ci_yaml = (out / "gateway-cloud-init.yaml").read_text(encoding="utf-8")
-            self.assertIn("strongswan-swanctl", ci_yaml)
-            self.assertIn("wireguard-tools", ci_yaml)
-            self.assertIn("uita-ephemeral-ttl --on-active=60m /sbin/poweroff", ci_yaml)
-
-            wg_conf = (out / "ci-wg0.conf").read_text(encoding="utf-8")
-            self.assertIn("AllowedIPs = 10.241.0.10/32", wg_conf)
-
     def test_wireless_only_bundle_isolated_env_and_no_lockdown_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             rp = Path(td) / "remote_00008140-0011223344556677.plist"
@@ -500,10 +447,10 @@ class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
             self.assertTrue(meta["has_remote_pairing_record"])
 
             cli = IosRemoteClient(
-                vpn_host="10.241.0.10",
+                vpn_host="100.64.0.9",
                 udid="00008140-0011223344556677",
                 pairing_store=s2,
-                transport="ikev2",
+                transport="tailscale",
             )
             env = cli._build_subprocess_env()
             self.assertIn("HOME", env)
@@ -512,7 +459,7 @@ class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
 
     def test_setup_wizard_workflow_snippet_uses_v5_action_ref(self) -> None:
         snippet = wizard.render_workflow_snippet(
-            connectivity="ikev2",
+            connectivity="tailscale-oidc",
             repo="my-org/my-private-ios-ci",
             env_name="physical-devices",
             use_signing_bundle=False,
@@ -520,6 +467,7 @@ class TestTailscaleFreeGatewayAndWirelessIsolation(unittest.TestCase):
         )
         self.assertIn("uses: ui-test-actions/ui-test-actions@v5", snippet)
         self.assertIn("ios-backend: native", snippet)
+        self.assertIn("ios-device-transport: tailscale", snippet)
 
 
 if __name__ == "__main__":

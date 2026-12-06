@@ -8,10 +8,12 @@ on:
       - 'session.py'
       - 'action.yml'
       - 'scripts/ios_setup_wizard.py'
-      - 'scripts/ios_ephemeral_ikev2_gateway.py'
       - 'scripts/endurance_physical_ios.py'
+      - 'session_group.py'
+      - 'group/action.yml'
       - 'tests/test_v51_ios_improvements.py'
       - 'tests/test_v52_physical_ios_complete.py'
+      - 'tests/test_issues_85_to_89.py'
       - '.github/workflows/ios-wireless-pairing-matrix.yml'
 
 permissions:
@@ -192,6 +194,6 @@ jobs:
           print("Cross-platform wireless onboarding matrix check PASSED!")
           PY
 
-      - name: Run v5.1 + v5.2 physical iOS unit & contract test suites
+      - name: Run v5.1 + v5.2 physical iOS & issues #85-#89 unit test suites
         run: |
-          python -m unittest tests/test_v51_ios_improvements.py tests/test_v52_physical_ios_complete.py -v
+          python -m unittest tests/test_v51_ios_improvements.py tests/test_v52_physical_ios_complete.py tests/test_issues_85_to_89.py -v

@@ -565,7 +565,7 @@ def _snapshot_app_signature(snapshot: dict) -> tuple[str, tuple]:
     nodes = snapshot.get("nodes") or []
     wins = snapshot.get("windows") or []
     active_win = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
-    owner = (active_win.get("owner_app") if active_win else "") or next(
+    owner = snapshot.get("foreground_app") or (active_win.get("owner_app") if active_win else "") or next(
         (n.get("owner_app") for n in nodes if n.get("owner_app")), ""
     )
     win_sig = tuple((w.get("owner_app"), w.get("type"), bool(w.get("active")), bool(w.get("modal"))) for w in wins)

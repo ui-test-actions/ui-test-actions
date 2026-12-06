@@ -71,8 +71,11 @@ inputs:
     description: Optional direct private/VPN remote physical iOS host IP for PC-free portable-pairing testing
     default: ''
   ios-backend:
-    description: Physical/remote iOS backend selection (auto, native, hybrid, or xctest)
+    description: iOS backend selection (auto, native, hybrid, xctest, or x86sim on Linux)
     default: auto
+  ios-x86sim-path:
+    description: Optional path or binary name for the Linux x86Sim CLI when using ios-backend=x86sim
+    default: ''
   ios-pairing-bundle-env:
     description: Name of the environment variable holding the portable iOS pairing bundle (default UITA_IOS_PAIRING_BUNDLE)
     default: UITA_IOS_PAIRING_BUNDLE
@@ -101,7 +104,7 @@ inputs:
     description: Apply WAN/DERP PyTCP and RemoteXPC timeout tuning for UserspaceRsdTunnel (1 or 0)
     default: '1'
   ios-device-transport:
-    description: Device-reachability transport label for remote physical iOS (auto, direct, ikev2, wireguard, ssh-tunnel, or tailscale)
+    description: Device-reachability transport label for remote physical iOS (tailscale [officially supported], auto, or direct)
     default: auto
   dismiss-host-network-prompt:
     description: Automatically deny the macOS runner's 'Allow Python to find devices on local networks?' host prompt on startup (1 or 0)
@@ -177,6 +180,7 @@ runs:
         UI_TEST_REMOTE_ANDROID_ENDPOINT: ${{ inputs.remote-android-endpoint }}
         UI_TEST_REMOTE_IOS_HOST: ${{ inputs.remote-ios-host }}
         UI_TEST_IOS_BACKEND: ${{ inputs.ios-backend }}
+        UI_TEST_IOS_X86SIM: ${{ inputs.ios-x86sim-path }}
         UI_TEST_IOS_PAIRING_BUNDLE_ENV: ${{ inputs.ios-pairing-bundle-env }}
         UI_TEST_IOS_TARGET_APP: ${{ inputs.ios-target-app }}
         UI_TEST_IOS_RUNNER_IPA: ${{ inputs.ios-runner-ipa }}

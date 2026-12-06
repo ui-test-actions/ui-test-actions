@@ -389,21 +389,21 @@ def render_workflow_snippet(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Unified Physical iOS Setup Wizard — iOS 27+ Wireless 6-Digit Pairing, Cross-Platform USB Pairing, Signing Bundle & Tailscale-Free Profiles"
+        description="Unified Physical iOS Setup Wizard — iOS 27+ Wireless 6-Digit Pairing, Cross-Platform USB Pairing, and Tailscale CI Onboarding"
     )
     parser.add_argument(
         "--mode",
         choices=("auto", "wireless", "usb", "preflight", "ikev2-profile"),
         default="auto",
-        help="Onboarding mode: wireless (iOS 27+ 6-digit PIN, zero USB), usb (iOS 17.4–26 macOS/Win/Linux), preflight, or ikev2-profile",
+        help="Onboarding mode: wireless (iOS 27+ 6-digit PIN, zero USB), usb (iOS 17.4–26 macOS/Win/Linux), or preflight",
     )
     parser.add_argument(
         "--connectivity",
         "--transport",
         dest="connectivity",
-        choices=("direct", "ikev2", "wireguard", "ssh-tunnel", "tailscale-oidc"),
-        default="direct",
-        help="Target connectivity mode for generated CI guidance (default: direct — zero Tailscale)",
+        choices=("tailscale-oidc", "direct", "ikev2", "wireguard", "ssh-tunnel"),
+        default="tailscale-oidc",
+        help="Target connectivity mode for generated CI guidance (default: tailscale-oidc — officially supported)",
     )
     parser.add_argument("--repo", default=DEFAULT_PRIVATE_REPO, help="Target GitHub repository (owner/name)")
     parser.add_argument("--env", default=DEFAULT_ENV, help="Target GitHub Environment name")

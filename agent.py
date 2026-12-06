@@ -45,7 +45,19 @@ SLOW_COMMAND_WAIT_S = {"text.clear": 120, "text.insert": 120, "text.replace": 12
 RECOVERABLE_READS = frozenset({
     "tree.snapshot", "tree.diff", "ui.settle", "ui.windows", "ui.active_window", "ui.active_application",
     "windows.list", "element.find", "element.assert", "element.wait", "alert.present", "screenshot.capture",
-    "keyboard.visible", "app.status", "app.metrics", "app.wait_ready",
+    "keyboard.visible", "app.status", "app.metrics", "app.wait_ready", "device.info",
+})
+
+# Strictly read-only observation commands safe for bounded retry/backoff on transient 503/504 (#87).
+# Mutating commands (element.click, pointer.*, text.*, keyboard.press, app.launch/install/terminate)
+# are NEVER in this set and are NEVER replayed automatically.
+TRANSIENT_RETRYABLE_READS = frozenset({
+    "tree.snapshot", "tree.diff", "element.find", "element.assert", "device.info",
+    "app.status", "app.metrics", "ui.windows", "ui.active_window", "ui.active_application",
+    "windows.list", "alert.present", "keyboard.visible", "screenshot.capture",
+})
+TRANSIENT_READ_ERROR_CODES = frozenset({
+    "backend_failed", "backend_timeout", "device_unavailable", "driver_not_ready", "transport_timeout",
 })
 
 
@@ -530,23 +542,39 @@ class Client:
         return self.action_result("/v2/batch", body, timeout=timeout)
 
     def action_result(self, path, body, *, timeout=None):
-        try:
-            data = self.fetch(path, body, timeout=timeout)
+        command = body.get("command") if path == "/v2/action" and isinstance(body, dict) else None
+        can_retry_transient = command in TRANSIENT_RETRYABLE_READS
+        max_attempts = (max(0, int(self.default_retries)) + 1) if can_retry_transient else 1
+        current_body = dict(body) if isinstance(body, dict) else body
+        for attempt in range(max_attempts):
             try:
-                result = json.loads(data)
-            except (ValueError, RecursionError):
-                raise uncertain_action(body=body) from None
-            if (not isinstance(result, dict) or type(result.get("ok")) is not bool
-                    or result.get("request_id") != body["request_id"]):
-                raise uncertain_action(body=body)
-            return result
-        except ClientError as error:
-            if error.code != "action_outcome_unknown" or path != "/v2/action" or body.get("command") not in RECOVERABLE_READS:
+                data = self.fetch(path, current_body, timeout=timeout)
+                try:
+                    result = json.loads(data)
+                except (ValueError, RecursionError):
+                    raise uncertain_action(body=current_body) from None
+                if (not isinstance(result, dict) or type(result.get("ok")) is not bool
+                        or result.get("request_id") != current_body["request_id"]):
+                    raise uncertain_action(body=current_body)
+                return result
+            except ClientError as error:
+                if error.code == "action_outcome_unknown" and path == "/v2/action" and command in RECOVERABLE_READS:
+                    recovered = self.recover_read(current_body)
+                    if recovered is not None:
+                        return recovered
+                if can_retry_transient and attempt + 1 < max_attempts:
+                    err_obj = (error.payload or {}).get("error") if isinstance(error.payload, dict) else None
+                    err_retryable = bool(isinstance(err_obj, dict) and err_obj.get("retryable") is True)
+                    if error.status in (503, 504) and (
+                        error.code in TRANSIENT_READ_ERROR_CODES
+                        or err_retryable
+                        or error.code == "action_outcome_unknown"
+                    ):
+                        time.sleep(0.25 * (2 ** attempt))
+                        # Allocate a fresh request_id so the server ledger never conflates retries.
+                        current_body = {**current_body, "request_id": uuid.uuid4().hex}
+                        continue
                 raise
-            recovered = self.recover_read(body)
-            if recovered is None:
-                raise
-            return recovered
 
     def recover_read(self, body, *, budget=None):
         """The outcome of a read whose response was lost, from the session's action ledger (#50).

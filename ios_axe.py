@@ -1751,6 +1751,8 @@ class AxeSimulator:
             return self.device_info()
         if command == "device.configure":
             return self.configure_device(params)
+        if command == "device.biometric":
+            return self.mobile.execute("device.biometric", params)
         if command in ("text.insert", "text.replace"):
             text = params["text"]
             replace = True if command == "text.replace" else bool(params.get("replace"))

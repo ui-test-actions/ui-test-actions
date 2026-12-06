@@ -246,6 +246,8 @@ jobs:
           for line in (ping_proc.stdout + "\n" + ping_proc.stderr).splitlines():
               if m_derp := re.search(r"via\s+DERP\(([a-z0-9_-]{1,16})\)\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
                   ping_summary.append(f"via DERP({m_derp.group(1)}) in {m_derp.group(2)}")
+              elif m_pr := re.search(r"via\s+peer-relay\([^)]*\)\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
+                  ping_summary.append(f"via peer-relay in {m_pr.group(1)}")
               elif m_dir := re.search(r"via\s+[^\s]+\s+in\s+([0-9.]+(?:ms|s|µs|us))", line, re.IGNORECASE):
                   ping_summary.append(f"direct in {m_dir.group(1)}")
               elif re.search(r"timed out", line, re.IGNORECASE):

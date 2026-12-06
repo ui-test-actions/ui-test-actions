@@ -92,7 +92,7 @@ Key lifecycle invariants:
 
 ## 3. Transport Layer & HTTP/1.1 Keep-Alive
 
-Phase 2 telemetry (`docs/benchmarks-v4.1.1-baseline.md`) showed that per-request `urllib` connections spent **~390 ms (65% of total E2E latency)** performing a fresh TLS handshake through Cloudflare Quick Tunnel on every request.
+Earlier HTTP profiling (`benchmarks/results/v4.1.1-baseline/`) showed that per-request `urllib` connections spent **~390 ms (65% of total E2E latency)** performing a fresh TLS handshake through Cloudflare Quick Tunnel on every request.
 
 In `v4.2.0`:
 - **Client side ([`agent.py`](../agent.py)):** Thread-safe `_KeepAlivePool` + `KeepAliveHTTPHandler`/`KeepAliveHTTPSHandler` inside `open_origin()` reuses TLS sockets with `TCP_NODELAY`, automatically retries stale keep-alive sockets on idempotent reads, and enforces `MAX_DOWNLOAD` when decompressing `gzip` responses.
