@@ -507,8 +507,9 @@ class AxeSimulator:
         self._last_engine = "axe_oneshot"
         return _run(self.binary, *args, "--udid", self.mobile.device, stdin=stdin, timeout=max(0.5, float(timeout)))
 
-    def axe(self, *args, timeout=16, stdin=None):
-        total = max(1.0, float(timeout))
+    def axe(self, *args, timeout=None, stdin=None):
+        default_timeout = 35 if (args and args[0] == "type") else 16
+        total = max(1.0, float(default_timeout if timeout is None else timeout))
         deadline = time.monotonic() + total
         if self._use_serve and stdin is None and args and args[0] in ("describe-ui", "tap", "swipe", "drag", "touch", "key", "key-combo", "gesture", "button"):
             # Give axe serve enough room for heavy UIKit menus/keyboards while reserving time for a one-shot fallback.
@@ -1768,7 +1769,7 @@ class AxeSimulator:
                     # `different` instead of `unchanged` (verify run 46891339358). Try once more, one-shot.
                     before = self._editable_values(fresh=True)
                 try:
-                    self.axe("type", "--stdin", stdin=text.encode("utf-8"), timeout=35)
+                    self.axe("type", "--stdin", stdin=text.encode("utf-8"))
                 except (RuntimeError, subprocess.SubprocessError):
                     if method == "native":
                         raise
