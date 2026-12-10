@@ -117,6 +117,17 @@ These numbers are for the desktop backends. The Android, iOS Simulator, x86Sim, 
 
 Run: [live view workflow run 48455183322](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48455183322).
 
+The independent consumer repository also ran the action at this feature's commit with default inputs on all three runners ([run 48456691064](https://github.com/ui-test-actions/ui-test-actions-consumer-acceptance/actions/runs/48456691064)). Its verifier checked each of these:
+
+- No capture before a viewer.
+- 401 for a missing token and for a token in the query string.
+- 423 `takeover_required` for live input without a hold.
+- Changed-screen frames arrived while screenshots ran alongside without failures.
+- Capture stopped after the viewer left.
+- A screenshot still worked afterwards.
+
+The hosted logs contained no raw session token.
+
 ## Limits
 
 - Live frames are JPEG (or the backend's PNG when Pillow is not installed on the runner). They are for watching, not pixel assertions. Use `screenshot.capture` and `visual.*` for evidence.
