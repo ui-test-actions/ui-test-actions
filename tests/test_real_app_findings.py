@@ -262,5 +262,84 @@ class DesktopTextReadbackTest(unittest.TestCase):
         self.assertNotIn("text_verification", reply.get("result") or {})
 
 
+def _markor_screen(with_dialog=True, *, button_ids=("android:id/button2", "android:id/button1"),
+                   marker="android:id/message"):
+    full = {"x": 0, "y": 0, "width": 1080, "height": 2400}
+    activity = [
+        _node("a0", None, "view", "", 0, bounds=full, raw_bounds=full, window_id="android:win:1",
+              owner_app="net.gsantner.markor"),
+        _node("a1", "a0", "button", "New file", 2200, window_id="android:win:1", owner_app="net.gsantner.markor",
+              resource_id="net.gsantner.markor:id/fab_add_new_item"),
+    ]
+    if not with_dialog:
+        return {"snapshot_id": "plain", "nodes": activity}
+    box = {"x": 60, "y": 900, "width": 960, "height": 600}
+    win = {"window_id": "android:win:2", "owner_app": "net.gsantner.markor"}
+    dialog = [
+        _node("d0", None, "view", "", 900, bounds=box, raw_bounds=box, **win),
+        _node("d1", "d0", "view", "", 900, resource_id="net.gsantner.markor:id/parentPanel", **win),
+        _node("d2", "d1", "text", "Storage permission required", 920, resource_id="net.gsantner.markor:id/alertTitle", **win),
+        _node("d3", "d1", "text", "Markor needs storage access to read and write your notes.", 1000,
+              resource_id=marker, **win),
+        _node("d4", "d1", "button", "EXIT", 1400, resource_id=button_ids[0], **win),
+        _node("d5", "d1", "button", "OK", 1400, resource_id=button_ids[1], **win,
+              bounds={"x": 700, "y": 1400, "width": 200, "height": 80},
+              raw_bounds={"x": 700, "y": 1400, "width": 200, "height": 80}),
+    ]
+    windows = [
+        {"id": "android:win:1", "type": "application", "owner_app": "net.gsantner.markor", "z_order": 1,
+         "bounds": full, "modal": False},
+        {"id": "android:win:2", "type": "application", "owner_app": "net.gsantner.markor", "z_order": 2,
+         "bounds": box, "modal": False},
+    ]
+    return {"snapshot_id": "dialog", "nodes": activity + dialog, "windows": windows}
+
+
+def _android(driver):
+    session = Mock(target="android", id="sess-alert", size=(1080, 2400),
+                   deadline=time.monotonic() + 300, startup={})
+    return Automation(session, driver)
+
+
+class AndroidAppDialogTest(unittest.TestCase):
+    """Issue #95: an app-drawn AlertDialog lives in an ordinary application window and must still be an alert."""
+
+    def test_an_app_alert_dialog_is_present_with_title_message_and_typed_buttons(self):
+        auto = _android(FakeDriver(lambda params: _markor_screen()))
+        status, reply = auto.execute({"command": "alert.present", "params": {}})
+        self.assertEqual(status, 200, reply)
+        info = reply["result"]
+        self.assertTrue(info["present"])
+        self.assertEqual(info["type"], "dialog")
+        self.assertEqual(info["title"], "Storage permission required")
+        self.assertIn("storage access", info["message"])
+        self.assertEqual({b["label"]: b.get("kind") for b in info["buttons"]}, {"EXIT": "negative", "OK": "positive"})
+        self.assertEqual(info["window_id"], "android:win:2")
+
+    def test_accept_and_dismiss_press_the_positive_and_negative_buttons(self):
+        for command, expected in (("alert.accept", (800, 1440)), ("alert.dismiss", (120, 1430)),
+                                  ("alert.deny", (120, 1430))):
+            driver = FakeDriver(lambda params: _markor_screen())
+            auto = _android(driver)
+            with patch("automation.time.sleep"):
+                status, reply = auto.execute({"command": command, "params": {}})
+            self.assertEqual(status, 200, (command, reply))
+            clicks = [p for c, p in driver.calls if c == "pointer.click"]
+            self.assertEqual((clicks[0]["x"], clicks[0]["y"]), expected, command)
+
+    def test_a_screen_without_framework_dialog_ids_has_no_alert(self):
+        unmarked = _markor_screen(marker="app:id/body")
+        unmarked["nodes"] = [{**n, "parent_id": "d0"} if n.get("parent_id") == "d1" else n
+                             for n in unmarked["nodes"] if n["id"] not in ("d1", "d2")]
+        unmarked["snapshot_id"] = "unmarked"
+        app_ids = _markor_screen(button_ids=("app:id/cancel", "app:id/ok"))
+        app_ids["snapshot_id"] = "app_ids"
+        for screen in (_markor_screen(with_dialog=False), app_ids, unmarked):
+            auto = _android(FakeDriver(lambda params, screen=screen: screen))
+            status, reply = auto.execute({"command": "alert.present", "params": {}})
+            self.assertEqual(status, 200, reply)
+            self.assertFalse(reply["result"]["present"], screen["snapshot_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

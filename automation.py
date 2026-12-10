@@ -53,6 +53,10 @@ _ACCEPT_LABELS = ("Allow", "While using the app", "Only this time", "Allow While
                   "Allow Once", "OK", "Ok", "Confirm", "Continue", "Done", "Accept", "Yes")
 _DENY_LABELS = ("Don't allow", "Don’t allow", "Don't Allow", "Don’t Allow", "Deny", "Cancel",
                 "Not Now", "Dismiss", "Close", "No")
+# Android AlertDialog (platform, AppCompat and Material) lays its buttons out with these framework ids (#95).
+_ANDROID_DIALOG_BUTTONS = {"android:id/button1": "positive", "android:id/button2": "negative",
+                           "android:id/button3": "neutral"}
+_ANDROID_DIALOG_MARKERS = ("/alertTitle", "/parentPanel", "/buttonPanel", "android:id/message")
 
 
 def _utc_now():
@@ -2463,6 +2467,9 @@ class Automation:
 
         inferred_dialog = False
         w, h = self.session.size
+        if not modal_node and not modal_win and getattr(self.session, "target", None) == "android":
+            modal_node = self._android_alert_dialog_root(nodes, by_id)
+            inferred_dialog = modal_node is not None
         if not modal_node and not modal_win and nodes and w > 0 and h > 0:
             root_b = nodes[0].get("bounds")
             if (
@@ -2533,10 +2540,13 @@ class Automation:
             if key in seen_btn_labels:
                 continue
             seen_btn_labels.add(key)
-            buttons.append({
+            button = {
                 "id": n["id"], "label": lbl,
                 "enabled": n.get("enabled", True), "bounds": n.get("bounds"),
-            })
+            }
+            if n.get("resource_id") in _ANDROID_DIALOG_BUTTONS:
+                button["kind"] = _ANDROID_DIALOG_BUTTONS[n["resource_id"]]
+            buttons.append(button)
         btn_label_set = {b["label"] for b in buttons}
         texts = []
         seen_texts = set()
@@ -2602,6 +2612,31 @@ class Automation:
             "snapshot_id": snapshot["snapshot_id"],
         }
 
+    @staticmethod
+    def _android_alert_dialog_root(nodes, by_id):
+        """The root of an app-drawn Android AlertDialog, or None.
+
+        Android draws an app's AlertDialog in an ordinary application window, so neither the window type nor a
+        node role marks it modal. Its layout does: framework button ids android:id/button1..3 next to the
+        dialog's title, message or panel ids, in one window. Bottom sheets and in-page buttons use app ids.
+        """
+        buttons = [n for n in nodes if n.get("resource_id") in _ANDROID_DIALOG_BUTTONS
+                   and n.get("visible", True) and not n.get("occluded")]
+        if not buttons:
+            return None
+        window_id = buttons[-1].get("window_id")
+        if not any(n.get("window_id") == window_id and str(n.get("resource_id") or "").endswith(_ANDROID_DIALOG_MARKERS)
+                   for n in nodes):
+            return None
+        root, seen = buttons[-1], set()
+        while root.get("parent_id") and root["parent_id"] not in seen:
+            seen.add(root["parent_id"])
+            parent = by_id.get(root["parent_id"])
+            if parent is None or parent.get("window_id") != window_id:
+                break
+            root = parent
+        return root
+
     def handle_alert(self, name, params):
         info = self._inspect_alert()
         if name == "alert.present":
@@ -2624,11 +2659,18 @@ class Automation:
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
                     break
+        if chosen is None and not explicit and name in ("alert.accept", "alert.deny"):
+            # An Android AlertDialog names its buttons in the app's words ("EXIT", "Later"); its framework ids
+            # still say which one is positive and which negative.
+            kind = "positive" if name == "alert.accept" else "negative"
+            chosen = next((b for b in buttons if b.get("kind") == kind and b["enabled"]), None)
         elif name == "alert.dismiss":
             for cand in ("Cancel", "Close", "Dismiss", "Done", "Dismiss popup"):
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
                     break
+            if chosen is None:
+                chosen = next((b for b in buttons if b.get("kind") == "negative" and b["enabled"]), None)
             if chosen is None and info.get("outside_tap_point"):
                 pt = info["outside_tap_point"]
                 self.dispatch("pointer.click", {"x": pt["x"], "y": pt["y"]})
