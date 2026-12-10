@@ -354,6 +354,7 @@ curl --compressed -fsS -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
 | Guide | Covers |
 |---|---|
 | **[Documentation Hub](docs/README.md)** | Full index across all guides and reference docs |
+| **[Agent Skills](skills/README.md)** | `SKILL.md` packages that teach an AI agent to start CI sessions and drive them: decision trees, command cheat sheet, workflow templates, and pitfalls |
 | **[Quick Start & Recipes](docs/quickstart.md)** | Runnable workflows, SDKs, CLI, MCP, batching, record/replay, exploration, isolation, Human Takeover |
 | **[Remote Physical Devices](docs/remote-physical-devices.md)** | Tailscale physical iOS setup, wireless 6-digit pairing, native vs. hybrid modes, physical Android setup |
 | **[Architecture Guide](docs/architecture.md)** | Control plane, `HoldLease`, action ledger, persistent drivers, snapshot/diff/settling engine |

@@ -1,0 +1,38 @@
+# Live desktop session on Linux, Windows or macOS (one OS per dispatch).
+name: Live desktop session
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [linux, windows, macos]
+        required: true
+      token_sha256:
+        description: SHA-256 digest of the locally generated session token (never the token)
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ${{ fromJSON('{"linux":"ubuntu-24.04","windows":"windows-2025","macos":"macos-15"}')[inputs.target] }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the app
+        shell: bash
+        run: bash ci/build-desktop-app.sh            # replace with your build
+      - uses: ui-test-actions/ui-test-actions@v5
+        with:
+          target: ${{ inputs.target }}
+          token-sha256: ${{ inputs.token_sha256 }}
+          duration-minutes: '60'
+          transport: cloudflare-quick
+          live-view: 'true'
+          launch: bash ci/launch-desktop-app.sh      # starts the app and returns
+          ready: bash ci/check-desktop-ready.sh      # exits 0 once the window is up

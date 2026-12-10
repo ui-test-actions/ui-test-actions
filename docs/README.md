@@ -20,6 +20,7 @@ Welcome to the `ui-test-actions` documentation (`v5.3.0`).
 | **[Architecture Guide](architecture.md)** | Control plane, session lifecycle & `HoldLease`, action ledger, persistent drivers, snapshot/diff/settling engine, and device isolation |
 | **[Automation API Reference](automation.md)** | HTTP `/v1` and `/v2` endpoints, semantic selectors, assertions, structured error codes, and client recovery |
 | **[Clients: CLI, SDKs & MCP](clients.md)** | Named session registries, `ui.py`, Python `LiveUI` / `SessionGroup`, TypeScript `UiTestClient`, and stdio MCP server (`2025-11-25`) |
+| **[Agent Skills](../skills/README.md)** | `SKILL.md` packages for AI agents: [driving a session](../skills/ui-test-actions-drive-session/SKILL.md) (MCP, `ui.py`, SDKs, refs, settle, gestures, Live View, Human Takeover) and [starting CI sessions](../skills/ui-test-actions-ci-sessions/SKILL.md) (desktop, Android, iOS Simulator, iOS on Linux, physical iOS, groups) |
 | **[Capability Matrix (99 Commands)](capabilities-matrix.md)** | Code-generated support matrix across all 10 drivers (Android, iOS Simulator AXe & Linux `x86Sim`, Physical iOS Native & XCTest, Appium, Linux, macOS, Windows) |
 | **[Transports Guide](transports.md)** | `local`, `private` TLS overlay, Cloudflare Quick Tunnel, and Cloudflare Named Tunnel + Access |
 

@@ -1,0 +1,40 @@
+# Remote physical iPhone over Tailscale (no Mac attached). Needs a one-time pairing bundle.
+# See docs/remote-physical-devices.md for pairing and the hybrid XCTest runner.
+name: Live physical iOS session
+on:
+  workflow_dispatch:
+    inputs:
+      token_sha256:
+        description: SHA-256 digest of the locally generated session token
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ubuntu-24.04
+    environment: physical-devices              # protect the secrets below with required reviewers
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Join Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      - uses: ui-test-actions/ui-test-actions@v5
+        env:
+          UITA_IOS_PAIRING_BUNDLE: ${{ secrets.UITA_IOS_PAIRING_BUNDLE }}
+        with:
+          target: ios
+          ios-backend: native
+          ios-device-transport: tailscale
+          remote-ios-host: ${{ vars.IOS_DEVICE_IP }}
+          ios-target-app: ${{ vars.IOS_TARGET_BUNDLE_ID }}
+          app-ids: ${{ vars.IOS_TARGET_BUNDLE_ID }}
+          ios-wan-tuning: '1'
+          token-sha256: ${{ inputs.token_sha256 }}
+          duration-minutes: '30'

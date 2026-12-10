@@ -1,0 +1,103 @@
+# iOS on Linux: build on macOS, run the app in x86sim on ubuntu-24.04, and drive it with ui-test-actions.
+#
+# Apple inputs (XcodeSystemResources.pkg, SDKs) are licensed to the Mac they came from.
+# Use this workflow ONLY in a PRIVATE repository: the package travels as a private,
+# one-day workflow artifact and is deleted at the end. Never publish it or commit it.
+name: Live iOS session on Linux (x86sim)
+on:
+  workflow_dispatch:
+    inputs:
+      token_sha256:
+        description: SHA-256 digest of the locally generated session token
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the simulator app
+        run: |
+          xcodebuild -scheme MyApp -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Stage the app and the simulator resources package
+        run: |
+          mkdir -p stage
+          cp -R build/Build/Products/Debug-iphonesimulator/MyApp.app stage/
+          cp "$(xcode-select -p)/../Resources/Packages/XcodeSystemResources.pkg" stage/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-x86sim-inputs          # private to this private repository
+          path: stage
+          retention-days: 1
+
+  session:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      X86SIM_DATA: /mnt/x86sim/data
+      X86SIM_CACHE: /mnt/x86sim/cache
+      X86SIM_APPLESIM: /mnt/x86sim/data/applesim
+      X86SIM_NO_AUTO_AOT: '1'
+      X86SIM_APP_AOT: '0'
+      A64_BOOTWATCH: '0'
+      A64_DROP: com.apple.PosterBoard
+      SIM: ci-phone
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-x86sim-inputs
+          path: ${{ runner.temp }}/ios-inputs
+      - name: Install x86sim
+        uses: ios-linux/ios-on-linux/actions/setup-toolchain@main
+        with:
+          install_x86sim: 'true'
+          install_xtool: 'false'
+          install_rcodesign: 'false'
+      - name: Prepare the host and stage the Apple runtime
+        run: |
+          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /mnt/x86sim && sudo chown "$USER" /mnt/x86sim
+          mkdir -p "$X86SIM_DATA" "$X86SIM_CACHE"
+          x86sim ctl xip applesim "$RUNNER_TEMP/ios-inputs/XcodeSystemResources.pkg" --out "$X86SIM_APPLESIM"
+          rm -f "$RUNNER_TEMP/ios-inputs/XcodeSystemResources.pkg"
+          x86sim runtime fetch 24B8117
+      - name: Boot the simulator
+        run: |
+          x86sim device create "$SIM" --model "iPhone 17 Pro" --runtime 24B8117 --fidelity 1x
+          x86sim start "$SIM" > "$RUNNER_TEMP/sim-boot.log" 2>&1
+          x86sim --phone "$SIM" wait home 600
+      - uses: ui-test-actions/ui-test-actions@v5
+        with:
+          target: ios
+          ios-backend: x86sim
+          device: ${{ env.SIM }}
+          token-sha256: ${{ inputs.token_sha256 }}
+          duration-minutes: '60'
+          startup-timeout-seconds: '600'
+          live-view: 'true'
+          app-ids: com.example.app
+          app-installs: '{"com.example.app":"${{ runner.temp }}/ios-inputs/MyApp.app"}'
+          launch: |
+            x86sim --phone "$SIM" install "$RUNNER_TEMP/ios-inputs/MyApp.app"
+            x86sim --phone "$SIM" launch com.example.app
+          ready: x86sim --phone "$SIM" screenshot "$RUNNER_TEMP/ready.png"
+      - name: Scrub Apple inputs
+        if: always()
+        run: |
+          x86sim stop "$SIM" || true
+          rm -rf "$RUNNER_TEMP/ios-inputs" "$X86SIM_APPLESIM"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 || true
