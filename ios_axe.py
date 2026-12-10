@@ -692,6 +692,16 @@ class AxeSimulator:
                 scaled.save(output, "PNG", compress_level=1)
                 return output.getvalue()
 
+    # simctl screenshots run beside AXe input, at a reduced rate while a command runs.
+    live_policy = {"exclusive": False, "min_interval": 0.15, "duty": 0.3, "busy_interval": 1.0}
+
+    def live_capture(self, _max_edge):
+        """Frame for live view: a JPEG from CoreSimulator, without the accessibility geometry check of capture()."""
+        with TemporaryDirectory(prefix="ios-ui-live-") as directory:
+            frame = Path(directory) / "live.jpg"
+            _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=jpeg", str(frame), timeout=15)
+            return frame.read_bytes()
+
     def current_orientation(self):
         vp = self._refresh_viewport()
         if not vp:

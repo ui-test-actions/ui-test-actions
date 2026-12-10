@@ -28,6 +28,10 @@ def main():
         commands[name].add_argument("--request-id")
     commands["assert"].add_argument("expectation", type=Path)
     sub.add_parser("coordinate").add_argument("scenario", type=Path)
+    watch = sub.add_parser("watch", help="open the live dashboard for every session in the group")
+    watch.add_argument("--port", type=int, default=0)
+    watch.add_argument("--history", type=Path)
+    watch.add_argument("--no-browser", action="store_true")
     commands["workflow"].add_argument("workflow", type=Path)
     for name in ("workflow", "coordinate"):
         commands[name].add_argument("--inputs", type=Path)
@@ -36,6 +40,11 @@ def main():
     try:
         group = SessionGroup.open(args.sessions)
         outcome = "passed"
+        if args.command == "watch":
+            # The private link is printed once; the session tokens never leave this process.
+            from dashboard import serve
+            serve(group, args.history, args.port, open_browser=not args.no_browser)
+            return 0
         if args.command == "sessions":
             value = {"sessions": group.sessions()}
         elif args.command == "coordinate":

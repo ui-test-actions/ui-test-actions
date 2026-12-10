@@ -112,6 +112,15 @@ inputs:
   device-isolation:
     description: Enable decentralized per-device file-lock isolation (recommended for shared/self-hosted runners)
     default: '0'
+  live-view:
+    description: Allow authenticated viewers to watch the screen live (true or false). Capture runs only while a viewer watches
+    default: 'true'
+  live-max-viewers:
+    description: Maximum concurrent live viewers (1–8)
+    default: '4'
+  live-cpu-percent:
+    description: CPU share of one core that live capture may use (1–50)
+    default: '10'
   agent-id:
     description: Optional agent identifier for decentralized device isolation leases
     default: ''
@@ -194,6 +203,9 @@ runs:
         UI_TEST_DISMISS_HOST_NETWORK_PROMPT: ${{ inputs.dismiss-host-network-prompt }}
         UI_TEST_DEVICE_ISOLATION: ${{ inputs.device-isolation }}
         UI_TEST_AGENT_ID: ${{ inputs.agent-id }}
+        UI_TEST_LIVE_VIEW: ${{ inputs.live-view }}
+        UI_TEST_LIVE_MAX_VIEWERS: ${{ inputs.live-max-viewers }}
+        UI_TEST_LIVE_CPU_PERCENT: ${{ inputs.live-cpu-percent }}
         UI_TEST_FILE_EXCHANGE: ${{ inputs.file-exchange }}
         UI_TEST_NETWORK_CONTROL: ${{ inputs.network-control-socket }}
         UI_TEST_DIAGNOSTIC_LOGS: ${{ inputs.diagnostic-logs }}

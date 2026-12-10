@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 import uuid
 
@@ -494,6 +494,24 @@ class Client:
 
     def takeover_status(self):
         return json.loads(self.fetch("/v1/takeover/status"))
+
+    def live_frame(self, viewer, after=0, *, edge=960, fps=8, wait_ms=8000, delta=True):
+        """One live frame container newer than `after` (see live.decode_frame). Never retried: the next poll is."""
+        query = urlencode({"viewer": viewer, "after": int(after), "edge": int(edge), "fps": int(fps),
+                           "wait": int(wait_ms), "delta": 1 if delta else 0})
+        return self.fetch("/v2/live/frame?" + query, retries=0, timeout=int(wait_ms) / 1000 + 20, busy_wait=0)
+
+    def live_leave(self, viewer):
+        return json.loads(self.fetch("/v2/live/leave", {"viewer": viewer}, busy_wait=0))
+
+    def live_input(self, body):
+        return json.loads(self.fetch("/v2/live/input", body))
+
+    def live_overlay(self):
+        return json.loads(self.fetch("/v2/live/overlay"))
+
+    def live_status(self):
+        return json.loads(self.fetch("/v2/live/status"))
 
     def action_status(self, request_id):
         if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,64}", request_id):

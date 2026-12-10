@@ -753,6 +753,35 @@ class RemotePhysicalIosDriver:
             img.save(out, "PNG")
             return out.getvalue()
 
+    @property
+    def live_policy(self) -> dict[str, Any]:
+        """Frames cross the same RSD tunnel as automation: one at a time, only after a quiet period, rarely."""
+        if self.mode == "hybrid" and self._xctest_client is not None:
+            return {"exclusive": True, "min_interval": 0.5, "duty": 0.3, "quiet": 0.75, "static_max": 2.0}
+        return {"exclusive": True, "min_interval": 2.0, "duty": 0.2, "quiet": 1.5, "static_max": 4.0}
+
+    def live_capture(self, max_edge: int) -> bytes:
+        """Frame for live view. Hybrid mode asks the runner for a scaled JPEG (tens of KB instead of a full PNG).
+
+        Errors are reported to the viewer only. Live view never starts tunnel or runner recovery.
+        """
+        if self._loop_thread is None or self._native is None:
+            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
+        if self.mode == "hybrid" and self._xctest_client is not None:
+            from ios_xctest import live_scale
+
+            return self._xctest_client.screenshot(
+                fmt="jpeg", quality=65, scale=live_scale(self.capture_size, max_edge)
+            )
+        shot = self._loop_thread.run(
+            self._native.screenshot(prefer="coredevice", allow_fallback=True, timeout_s=20.0),
+            timeout=25.0,
+        )
+        raw = shot.get("image_bytes") if isinstance(shot, dict) else None
+        if not raw:
+            raise CommandError("capture_failed", "The physical iPhone returned no frame.", retryable=True)
+        return raw
+
     def pointer(self, kind: str, points: list[tuple[float, float]], duration: float) -> dict[str, Any]:
         x, y = points[0]
         if kind == "click":

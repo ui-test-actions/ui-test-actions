@@ -3,11 +3,14 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import secrets
+import time
 
 from agent import Client, ClientError
 from coordinate import load_devices, run_scenario
 from contract import REQUEST_ID, validate
 from explore import ASSERTION, PNG, UI, validate_assertion
+from live import decode_frame
 from workflow import read_mapping, replay
 
 
@@ -205,6 +208,51 @@ class LiveUI:
 
     def takeover_status(self):
         return self.action("takeover.status", {})
+
+    def live_frame(self, after=0, *, viewer=None, edge=960, fps=8, wait_ms=8000, delta=False):
+        """Wait for the next live frame newer than `after`. Returns `(meta, image_bytes)`.
+
+        `meta["kind"]` is `key` (a complete JPEG or PNG), `delta` (a region at `x`,`y` of the previous frame, only when
+        `delta=True`) or `idle` (no change within `wait_ms`; `image_bytes` is empty).
+        """
+        return decode_frame(self.client.live_frame(viewer or self.live_viewer, after, edge=edge, fps=fps,
+                                                   wait_ms=wait_ms, delta=delta))
+
+    @property
+    def live_viewer(self):
+        if not getattr(self, "_live_viewer", None):
+            self._live_viewer = "sdk-" + secrets.token_hex(8)
+        return self._live_viewer
+
+    def watch(self, *, edge=960, fps=4, seconds=None, frames=None, wait_ms=8000):
+        """Yield `(meta, image_bytes)` for each changed screen until `seconds` or `frames` is reached.
+
+        Capture runs only while this generator waits. Closing it tells the session the viewer left.
+        """
+        deadline = time.monotonic() + seconds if seconds is not None else None
+        after, count = 0, 0
+        try:
+            while (frames is None or count < frames) and (deadline is None or time.monotonic() < deadline):
+                wait = wait_ms if deadline is None else max(0, min(wait_ms, round((deadline - time.monotonic()) * 1000)))
+                meta, image = self.live_frame(after, edge=edge, fps=fps, wait_ms=wait)
+                if meta.get("kind") == "key":
+                    after, count = meta["seq"], count + 1
+                    yield meta, image
+        finally:
+            try:
+                self.client.live_leave(self.live_viewer)
+            except (ClientError, OSError):
+                pass
+
+    def live_status(self):
+        return self.client.live_status()
+
+    def live_overlay(self):
+        return self.client.live_overlay()
+
+    def live_input(self, hold_id, action, **fields):
+        """Send pointer or keyboard input while holding Human Takeover (`takeover_start()`)."""
+        return self.client.live_input({"hold_id": hold_id, "action": action, **fields})
 
     def windows(self):
         return self.action("ui.windows", {})

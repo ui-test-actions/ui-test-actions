@@ -241,6 +241,15 @@ class X86Sim:
                     retryable=True,
                 ) from None
 
+    live_policy = {"exclusive": True, "min_interval": 0.2, "duty": 0.25}
+
+    def live_capture(self, _max_edge):
+        """Frame for live view, without the accessibility observation that capture() performs."""
+        with TemporaryDirectory(prefix="x86sim-live-") as directory:
+            path = Path(directory) / "frame.png"
+            self._run("screenshot", str(path), timeout=15, retryable=True)
+            return path.read_bytes()
+
     def _native_secure_field(self, snapshot):
         front = snapshot.get("front", [])
         if not self.native_secure_focus or not front or front[0] not in self.app_ids:

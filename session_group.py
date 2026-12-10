@@ -64,6 +64,9 @@ _ENV_FORWARD_KEYS = {
     "display_size": "UI_TEST_DISPLAY_SIZE",
     "device_isolation": "UI_TEST_DEVICE_ISOLATION",
     "agent_id": "UI_TEST_AGENT_ID",
+    "live_view": "UI_TEST_LIVE_VIEW",
+    "live_max_viewers": "UI_TEST_LIVE_MAX_VIEWERS",
+    "live_cpu_percent": "UI_TEST_LIVE_CPU_PERCENT",
 }
 
 

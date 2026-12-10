@@ -2,12 +2,28 @@
 
 import json
 from shlex import quote
+import struct
 import subprocess
 from uuid import UUID
 
 
 def output(*args, timeout=20, stderr=None):
     return subprocess.check_output(args, timeout=timeout, stderr=stderr)
+
+
+def raw_screencap_image(data):
+    """Decode `screencap` raw output: a 12 or 16 byte header, then RGBA_8888 or RGBX_8888 pixels."""
+    if len(data) < 16:
+        return None
+    width, height, pixel_format = struct.unpack("<III", data[:12])
+    if not (0 < width <= 8192 and 0 < height <= 8192) or pixel_format not in (1, 2):
+        return None
+    header = len(data) - width * height * 4
+    if header not in (12, 16):
+        return None
+    from PIL import Image
+    # One pass from the framebuffer's RGBX bytes into an RGB image, without an intermediate copy of the input.
+    return Image.frombytes("RGB", (width, height), memoryview(data)[header:], "raw", "RGBX", 0, 1)
 
 
 def select_device(requested, available, kind):
@@ -41,6 +57,18 @@ class Android:
 
     def capture(self):
         return output(*self.adb, "exec-out", "screencap", "-p")
+
+    # Screen captures run beside adb input and accessibility calls, at a reduced rate while a command runs.
+    live_policy = {"exclusive": False, "min_interval": 0.1, "duty": 0.35, "busy_interval": 0.75}
+
+    def live_capture(self, _max_edge):
+        """Frame for live view. A local emulator sends its raw framebuffer and skips the PNG encoder in the guest."""
+        if self.adb[-1].startswith("emulator-") and not getattr(self, "raw_unavailable", False):
+            image = raw_screencap_image(output(*self.adb, "exec-out", "screencap", timeout=10))
+            if image is not None:
+                return image
+            self.raw_unavailable = True
+        return output(*self.adb, "exec-out", "screencap", "-p", timeout=10)
 
     def pointer(self, kind, points, duration):
         coords = " ".join(str(value) for point in points for value in point)
