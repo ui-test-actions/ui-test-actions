@@ -367,6 +367,94 @@ class EncoderTests(unittest.TestCase):
         self.assertIsNone(raw_screencap_image(struct.pack("<IIII", width, height, 1, 0) + pixels[:8]))
 
 
+class DriverHookTests(unittest.TestCase):
+    """Each backend's live capture hook and policy, without devices."""
+
+    def test_runner_scale_follows_the_viewer_edge(self):
+        from ios_xctest import live_scale
+        self.assertEqual(live_scale(None, 960), 0.5)
+        self.assertEqual(live_scale((1179, 2556), 960), 960 / 2556)
+        self.assertEqual(live_scale((1179, 2556), 160), 0.25)
+        self.assertEqual(live_scale((400, 300), 1920), 1.0)
+
+    def test_xctest_simulator_frames_are_scaled_jpeg_and_physical_devices_fall_back(self):
+        from ios_xctest import IosXCTestDriver
+        driver = object.__new__(IosXCTestDriver)
+        driver.mobile = mock.Mock(is_physical_ios=False)
+        driver.client = mock.Mock()
+        driver.client.screenshot.return_value = b"\xff\xd8\xffjpeg"
+        driver.capture_size = (1170, 2532)
+        self.assertEqual(driver.live_capture(960), b"\xff\xd8\xffjpeg")
+        driver.client.screenshot.assert_called_once_with(fmt="jpeg", quality=70, scale=960 / 2532)
+        self.assertTrue(live.policy_for(driver)["exclusive"])
+        driver.mobile.is_physical_ios = True
+        with self.assertRaises(NotImplementedError):
+            driver.live_capture(960)
+
+    def test_physical_ios_frames_are_exclusive_quiet_and_never_recover(self):
+        from ios_physical_driver import RemotePhysicalIosDriver
+        driver = object.__new__(RemotePhysicalIosDriver)
+        driver.recover = mock.Mock()
+        driver.mode = "native"
+        driver._xctest_client = None
+        driver._native = mock.Mock()
+        driver._loop_thread = mock.Mock()
+        driver._loop_thread.run.side_effect = lambda coroutine, timeout: (coroutine.close(), {"image_bytes": b"png"})[1]
+        driver._native.screenshot = mock.AsyncMock()
+        policy = live.policy_for(driver)
+        self.assertTrue(policy["exclusive"])
+        self.assertGreaterEqual(policy["quiet"], 1.0)
+        self.assertGreaterEqual(policy["min_interval"], 2.0)
+        self.assertEqual(driver.live_capture(960), b"png")
+        driver._loop_thread.run.side_effect = lambda coroutine, timeout: (coroutine.close(), {})[1]
+        with self.assertRaises(CommandError):
+            driver.live_capture(960)
+        driver.mode = "hybrid"
+        driver._xctest_client = mock.Mock()
+        driver._xctest_client.screenshot.return_value = b"\xff\xd8\xff"
+        driver.capture_size = (393, 852)
+        self.assertEqual(driver.live_capture(320), b"\xff\xd8\xff")
+        driver._xctest_client.screenshot.assert_called_once_with(fmt="jpeg", quality=65, scale=320 / 852)
+        self.assertLess(live.policy_for(driver)["min_interval"], 1.0)
+        driver._loop_thread = None
+        with self.assertRaises(CommandError):
+            driver.live_capture(960)
+        driver.recover.assert_not_called()
+
+    def test_simulator_and_x86sim_frames_skip_the_accessibility_pass(self):
+        import ios_axe
+        from ios_x86sim import X86Sim
+
+        def write_frame(*args, **_kwargs):
+            Path(args[-1]).write_bytes(b"\xff\xd8\xffframe")
+
+        simulator = object.__new__(ios_axe.AxeSimulator)
+        simulator.mobile = mock.Mock(device="SIM-1")
+        with mock.patch.object(ios_axe, "_run", side_effect=write_frame) as run:
+            self.assertEqual(simulator.live_capture(960), b"\xff\xd8\xffframe")
+        self.assertEqual(run.call_args.args[:6], ("xcrun", "simctl", "io", "SIM-1", "screenshot", "--type=jpeg"))
+        self.assertFalse(live.policy_for(simulator)["exclusive"])
+        x86 = object.__new__(X86Sim)
+        x86._run = mock.Mock(side_effect=lambda *args, **kwargs: Path(args[1]).write_bytes(b"\x89PNG\r\n\x1a\nx"))
+        self.assertTrue(x86.live_capture(960).startswith(b"\x89PNG"))
+        self.assertEqual(x86._run.call_args.args[0], "screenshot")
+        self.assertTrue(live.policy_for(x86)["exclusive"])
+
+    def test_android_emulators_use_the_raw_framebuffer_and_devices_png(self):
+        import mobile
+        android = object.__new__(mobile.Android)
+        android.adb = ["adb", "-s", "R58M123"]
+        with mock.patch.object(mobile, "output", return_value=b"\x89PNG") as output:
+            self.assertEqual(android.live_capture(960), b"\x89PNG")
+        self.assertEqual(output.call_args.args[-2:], ("screencap", "-p"))
+        android.adb = ["adb", "-s", "emulator-5554"]
+        with mock.patch.object(mobile, "output", return_value=b"short") as output, \
+                mock.patch.object(mobile, "raw_screencap_image", return_value=None):
+            self.assertEqual(android.live_capture(960), b"short")
+        self.assertTrue(android.raw_unavailable)
+        self.assertFalse(live.policy_for(android)["exclusive"])
+
+
 class SessionLiveTests(unittest.TestCase):
     def setUp(self):
         self.token = "e" * 64
@@ -478,6 +566,8 @@ class SessionLiveTests(unittest.TestCase):
         patcher = mock.patch.object(self.server.live.encoder, "encode", return_value=large)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Accepted sockets inherit this. A fixed small send buffer also turns off Windows send-buffer autotuning.
+        self.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
         slow = []
         for viewer in ("slow-one", "slow-one", "slow-two", "slow-two"):
             raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

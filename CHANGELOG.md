@@ -2,6 +2,24 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Live View (`live.py`, `dashboard_assets/live.js`):** Watch any session's screen in real time. `GET /v2/live/frame` serves ACK-paced, latest-frame-wins long-poll frames (`application/vnd.uita.live-frame`) with dirty-rect JPEG deltas, damage detection, and capture pacing bounded by the backend's duty share and the `live-cpu-percent` encoding budget. Capture starts with the first waiting viewer and stops about 1.5 s after the last, releasing frame memory. Adds `/v2/live/status`, `/v2/live/overlay` (element bounds from the cached snapshot), `/v2/live/leave`, and `/v2/live/input`.
+- **Backend live capture paths:** Desktop frames without PNG encoding (Quartz `CGDisplayCreateImage` on macOS, Pillow XCB/GDI on Linux/Windows), Android emulator raw framebuffer, `simctl` JPEG for AXe Simulators, runner-scaled JPEG for XCTest and hybrid physical iOS, and single-flight `ScreenCaptureService` frames for native physical iOS that never trigger tunnel recovery.
+- **Human Takeover browser input:** `POST /v2/live/input` forwards click, drag, text and key input only from the holder of an active Human Takeover (`423 takeover_required` / `takeover_expired` otherwise), through the session's semantic commands and interaction trace.
+- **Browser views:** The session page and the dashboard stream to a canvas with frame-rate, bandwidth and latency readouts, element bounds, and Take over / Release. The dashboard adds a **Watch all** wall for every seat of a registry or session group.
+- **Clients:** `Client.live_frame`, `live_leave`, `live_input`, `live_overlay`, `live_status`; `LiveUI.watch()`, `live_frame()`, `live_input()`; `ui.py --sessions … watch`.
+- **Action inputs:** `live-view` (default `true`), `live-max-viewers` (default `4`, up to 8), `live-cpu-percent` (default `10`), also forwarded per seat by session groups.
+- **Live view benchmark workflow** (`.github/workflows/live-view.yml`) measuring idle and watched CPU, memory, frame rate, latency and command latency on Linux, Windows and macOS runners.
+
+### Changed
+- A command that finds the session lock held by a live frame capture waits for that frame instead of returning `429 session_busy`.
+- The session page shows a live view and sends input only during Human Takeover. Its earlier ungated click and type form is removed; use Take over, the API, or the SDK for input.
+- The dashboard's live screen uses canvases (`#frame`, `#surface`) instead of periodic screenshot polling.
+
+---
+
 ## [v5.2.0] - 2026-12-06
 
 ### Added

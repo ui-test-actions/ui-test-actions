@@ -13,7 +13,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab)](#quick-start)
 [![Node 24+](https://img.shields.io/badge/node-24%2B-339933)](docs/clients.md#typescript-sdk)
 
-[Quick Start](#quick-start) · [Supported Platforms](#supported-platforms--backends) · [Remote Physical iOS](#remote-physical-ios-tailscale) · [Multi-Device Groups](#multi-device-session-groups) · [Interfaces](#developer-interfaces) · [Security](#security--reliability) · [Changelog](CHANGELOG.md)
+[Quick Start](#quick-start) · [Supported Platforms](#supported-platforms--backends) · [Remote Physical iOS](#remote-physical-ios-tailscale) · [Multi-Device Groups](#multi-device-session-groups) · [Live View](#live-view) · [Interfaces](#developer-interfaces) · [Security](#security--reliability) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -27,6 +27,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 - **Persistent native drivers across 5 operating systems:** Android (`AndroidAccessibilityDaemon` + ADB), iOS Simulator (macOS `axe serve` + `UitaXCTestRunner`, and Linux `x86Sim`), Remote Physical iOS (iOS 27+ runner-free CoreDevice + `remoteAXService`, or hybrid `UitaXCTestRunner`), Windows (`windows_uia_worker`), Linux (`linux_atspi_worker`), and macOS (`macos_ax`).
 - **Runner-free physical iOS 27+ over Tailscale:** Control a physical iPhone directly from Linux, macOS, or Windows GitHub Actions runners with **zero Xcode, zero Apple signing certificates, and zero local host PC** after one-time pairing—with native bulk accessibility trees (`remoteAXService`), persistent `UniversalHID` touch/keyboard, `ScreenCaptureService`, and live battery telemetry.
 - **Single-job multi-device session groups:** Start, lease, and hold 2–6 independent device sessions concurrently inside one job via `uses: ui-test-actions/ui-test-actions/group@v5` and drive them through `SessionGroup.open()` or `ui.py --sessions`.
+- **Live view:** Watch any session's screen in real time from a browser or the SDK, including a multi-device wall for session groups. Capture runs only while someone watches, automation keeps priority, and browser input requires Human Takeover.
 - **Production reliability & security:** 256-bit SHA-256 bearer auth, persistent HTTP/1.1 Keep-Alive + `gzip`, centralized bounded retry/backoff for read-only observation commands (never replaying mutations), idempotent `request_id` action ledger, resumable `/v2/batch`, per-device `flock`/`msvcrt` isolation with monotonic fencing, and Human Takeover (`HTTP 423`).
 
 ---
@@ -221,6 +222,24 @@ Run **2–6 independent device sessions concurrently inside a single GitHub Acti
 
 ---
 
+## Live View
+
+Watch any running session in a browser: desktop runners, Android emulators, iOS Simulators, and remote physical devices. Open the session URL and paste its token, or watch every seat of a group at once:
+
+```bash
+python3 ui.py --sessions sessions.json watch
+```
+
+- Capture starts when the first authenticated viewer waits for a frame and stops shortly after the last one leaves. A session without viewers runs no capture thread.
+- Each viewer receives only the newest changed frame, as a JPEG of the changed region when possible. A slow link gets fewer frames, never a backlog.
+- Automation commands keep priority. A command never receives `session_busy` because of a frame. Physical iOS captures run one at a time and only when commands are quiet.
+- Browser input is accepted only while the viewer holds Human Takeover (`423` otherwise).
+- Action inputs: `live-view` (default `true`), `live-max-viewers` (`4`), `live-cpu-percent` (`10`).
+
+See **[Live View](docs/live-view.md)** for the API, backends, security model, and measured cost.
+
+---
+
 ## Developer Interfaces
 
 ### Python SDK (`ui_sdk.py`)
@@ -335,6 +354,7 @@ curl --compressed -fsS -H "Authorization: Bearer $(cat "$TOKEN_FILE")" \
 | **[Automation API Reference](docs/automation.md)** | HTTP `/v1` and `/v2` endpoints, selectors, assertions, structured error codes |
 | **[Capability Matrix (99 Commands)](docs/capabilities-matrix.md)** | Auto-generated support table across all 10 platform drivers |
 | **[Clients (CLI, SDKs & MCP)](docs/clients.md)** · **[Transports](docs/transports.md)** | Multi-session registries, Python/TS SDKs, MCP, and tunnel/private transport setup |
+| **[Live View](docs/live-view.md)** · **[Dashboard](docs/dashboard.md)** | Real-time screens in the browser, multi-device walls, and Human Takeover input |
 | **[Multi-Device](docs/multi-device.md)** · **[Record & Replay](docs/record-replay.md)** · **[Exploration](docs/exploration.md)** | Cross-device coordination, deterministic trace replay, and autonomous exploration |
 | **[Troubleshooting](docs/troubleshooting.md)** · **[Failure Investigation](docs/failure-investigation.md)** | Diagnostics for timeouts, `HoldLease`, `409`/`422`/`423` errors, and replay divergence |
 | **[Changelog](CHANGELOG.md)** · **[Security Policy](SECURITY.md)** · **[Contributing](CONTRIBUTING.md)** | Release history, vulnerability reporting, and contribution workflow |

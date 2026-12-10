@@ -35,6 +35,7 @@ Welcome to the `ui-test-actions` documentation (`v5.2.0`).
 | **[Network & App Environment](environment.md)** | Isolated link faults (latency, jitter, packet loss, rate limits, outages), app locales, and runtime permissions |
 | **[Hosted Mobile LAN](mobile-lan.md)** | Peer-to-peer Android ↔ iOS discovery and transfer testing on GitHub-hosted runners |
 | **[Performance Telemetry](performance.md)** | Startup, action timing, snapshot breakdown, and native app CPU/memory metrics |
+| **[Live View](live-view.md)** | Watch any session's screen live in a browser or SDK, multi-device walls, and Human Takeover input |
 | **[Browser Inspector Dashboard](dashboard.md)** | Optional loopback browser console for live screens, sessions, and replay history |
 
 ## Diagnostics & Operations

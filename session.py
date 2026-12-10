@@ -273,9 +273,15 @@ class Session(ThreadingHTTPServer):
 
     def acquire_command_lock(self):
         """Take the session lock for a command. A live frame capture yields to it instead of causing `session_busy`."""
+        # Command activity delays exclusive live captures that wait for a quiet link.
+        self.command_activity = time.monotonic()
         if self.lock.acquire(blocking=False):
             return True
         return self.live.acquire_for_command(self.lock)
+
+    def release_command_lock(self):
+        self.command_activity = time.monotonic()
+        self.lock.release()
 
     def seconds_remaining(self):
         return max(0, round(self.deadline - time.monotonic()))
@@ -585,7 +591,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(502, {"error": "Screenshot failed"})
                         return
                 finally:
-                    self.server.lock.release()
+                    self.server.release_command_lock()
                 self.reply(200, screenshot, "image/png")
             else:
                 self.reply(404, {"error": "Unknown endpoint"})
@@ -691,7 +697,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.automation.snapshot = None
                 self.server.automation.trace.legacy(self.guarded_input(data))
             finally:
-                self.server.lock.release()
+                self.server.release_command_lock()
         except CommandError as error:
             self.reply(error.status, {"error": error_result(error)})
             return
@@ -813,7 +819,6 @@ class Handler(BaseHTTPRequestHandler):
         if not current.get("active") or current.get("hold_id") != hold["hold_id"]:
             raise CommandError("takeover_expired", "The Human Takeover hold has ended. Start it again.", 423)
         command, params, legacy = self.live_command(body)
-        server.command_activity = time.monotonic()
         if not server.acquire_command_lock():
             raise self.busy_error("Another command is running.")
         started = time.monotonic()
@@ -832,8 +837,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"Live input backend error: {type(error).__name__}", flush=True)
             raise CommandError("input_failed", "The input could not be applied.", 502) from None
         finally:
-            server.command_activity = time.monotonic()
-            server.lock.release()
+            server.release_command_lock()
         return {"ok": True, "action": body.get("action"), "command": command or "legacy",
                 "result": result if isinstance(result, dict) else {}}
 
@@ -880,15 +884,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise CommandError("request_too_large", f"The request must contain 1–{max_bytes} bytes.", 413)
             request = self.read_json(size)
             body_read = True
-            self.server.command_activity = time.monotonic()
             if not self.server.acquire_command_lock():
                 raise self.busy_error("Another command is running. Retry the same request ID.")
             try:
                 self.server.automation.check_live()
                 status, payload = self.server.automation.execute(request, batch=self.path == "/v2/batch")
             finally:
-                self.server.command_activity = time.monotonic()
-                self.server.lock.release()
+                self.server.release_command_lock()
         except CommandError as error:
             status, payload = error.status, {"ok": False, "error": error_result(error)}
         self.reply(status, payload, close=not body_read)
