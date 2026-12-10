@@ -796,7 +796,10 @@ class DashboardRelayTests(unittest.TestCase):
                 self.assertEqual(call("/api/device/beta/live/leave", {"viewer": "viewer-abc123"})[0], 200)
                 clients["beta"].client.live_leave.assert_called_once_with("viewer-abc123")
                 status, _, data = call("/api/device/alpha/live/input", {"action": "click", "x": 1, "y": 1})
-                self.assertEqual((status, json.loads(data)["error"]["code"]), (423, "takeover_required"))
+                error = json.loads(data)["error"]
+                self.assertEqual((status, error["code"]), (423, "takeover_required"))
+                # A clear local message replaces the runner's text, which the dashboard never forwards.
+                self.assertEqual(error["message"], "Press Take over before sending input to this device.")
                 status, _, data = call("/api/device/alpha/takeover", {"action": "start"})
                 self.assertEqual((status, json.loads(data)["hold_id"]), (200, "h" * 32))
                 clients["beta"].client.takeover_start.assert_not_called()

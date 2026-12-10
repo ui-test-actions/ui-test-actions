@@ -30,6 +30,20 @@ HISTORY_ID = re.compile(r"[a-f0-9]{32}")
 ARTIFACTS = {"before.png", "after.png", "failure.png"}
 
 
+# Local wording for runner errors a person can act on. Runner-supplied text is never shown.
+RUNNER_MESSAGES = {
+    "takeover_required": "Press Take over before sending input to this device.",
+    "takeover_expired": "Human Takeover ended on this device. Press Take over again.",
+    "human_takeover_active": "Another Human Takeover is active on this device. Wait for it to be released.",
+    "session_busy": "The device is running another command. Try again.",
+    "session_ended": "This session has ended.",
+    "live_disabled": "Live view is turned off for this session (live-view: false).",
+    "live_viewers_full": "The live viewer limit for this device is reached. Close another viewer and try again.",
+    "unsupported_command": "This device does not support that action.",
+    "unauthorized": "The runner rejected the session token.",
+}
+
+
 class Dashboard:
     def __init__(self, sessions, history):
         self.sessions = sessions
@@ -160,7 +174,7 @@ class Handler(BaseHTTPRequestHandler):
             code = data.get("code", "") if isinstance(data, dict) else ""
             if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 code = "runner_unavailable"
-            self.error(error.status or 502, code, "The active runner rejected or could not complete the request.")
+            self.error(error.status or 502, code, RUNNER_MESSAGES.get(code, "The active runner rejected or could not complete the request."))
         except LookupError:
             self.error(404, "not_found", "This device, report, or dashboard action was unavailable.")
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
