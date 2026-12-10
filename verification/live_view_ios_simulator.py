@@ -282,10 +282,11 @@ def crowd(clients, names, *, edge=EDGE, fps=FPS, wait_ms=FRAME_WAIT_MS):
                 client.live_leave(name)
             except (ClientError, OSError):
                 pass
-            spent = left_at - started
+            # Windows' monotonic clock ticks every 15.6 ms; a floor keeps a burst of frames from reading as 0 fps.
+            spent = max(left_at - started, 0.001)
             slot.update({"frames": frames, "key_frames": key_frames, "delta_frames": delta_frames,
-                         "fps": round(frames / spent, 2) if spent else 0.0,
-                         "kbps": round(data * 8 / 1000 / spent, 1) if spent else 0.0,
+                         "fps": round(frames / spent, 2),
+                         "kbps": round(data * 8 / 1000 / spent, 1),
                          "started": started, "left_at": left_at,
                          "latency_ms_p50": percentile(latencies, 0.5), "latency_ms_p95": percentile(latencies, 0.95),
                          "errors": errors[:8]})
