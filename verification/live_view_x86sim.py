@@ -375,6 +375,7 @@ def main(argv=None):
         **os.environ,
         "UI_TEST_IOS_BACKEND": "x86sim",
         "UI_TEST_IOS_X86SIM": str(FAKE_CLI),
+        "UI_TEST_TRANSPORT": "local",  # the harness serves on loopback; x86sim refuses public tunnels (#117)
         "UI_TEST_DEVICE": DEVICE,
         "UI_TEST_APP_IDS": APP_ID,
         "UI_TEST_APP_INSTALLS": "{}",
