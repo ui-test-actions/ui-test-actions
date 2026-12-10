@@ -14,9 +14,9 @@ The measured CPU is the session's Python process only. AXe, `xcrun simctl` and t
 processes and their CPU is not included; the JSON records that scope explicitly. macOS `ps` reports CPU time with
 about one second of resolution, so short phases are coarse by construction.
 
-Token handling: this script mints its own token with `secrets.token_hex(32)`, prints the workflow mask command,
-writes the token to a 0o600 file under RUNNER_TEMP, and passes only its SHA-256 digest to the child. Nothing else
-prints the token.
+Token handling: this script mints its own token with `secrets.token_hex(32)`, emits the workflow mask command only on
+GitHub Actions, writes the token to a 0o600 file under RUNNER_TEMP, and passes only its SHA-256 digest to the child.
+Nothing else prints the token.
 """
 
 import argparse
@@ -789,7 +789,9 @@ def main():
 
     work = Path(tempfile.mkdtemp(prefix="live-bench-", dir=os.environ.get("RUNNER_TEMP")))
     token = secrets.token_hex(32)
-    print(f"::add-mask::{token}", flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The runner hides this command line and masks the value; outside Actions it would only print the token.
+        print(f"::add-mask::{token}", flush=True)
     token_file = work / "token"
     descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="ascii") as handle:
