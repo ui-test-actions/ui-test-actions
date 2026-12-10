@@ -334,10 +334,12 @@ def main(argv=None):
 
     work = Path(tempfile.mkdtemp(prefix="live-x86sim-", dir=os.environ.get("RUNNER_TEMP")))
     token = secrets.token_hex(32)
-    print(f"::add-mask::{token}", flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Actions hides this line and masks the value; anywhere else it would only print the token.
+        print(f"::add-mask::{token}", flush=True)
     token_file = work / "token"
-    token_file.write_text(token, encoding="utf-8")
-    os.chmod(token_file, 0o600)
+    with os.fdopen(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        handle.write(token)
 
     data_dir = work / "x86data"
     sim_env = data_dir / "var" / f"device-a64-{DEVICE}" / "sim.env"
