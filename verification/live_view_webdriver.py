@@ -67,9 +67,10 @@ def linked_checks(report, status_after_stop):
         "no_capture_while_only_commands_run": (
             report["commands_without_viewer"]["live"]["captures"] == 0
             and report["commands_without_viewer"]["live"]["threads_started"] == 0),
+        # Compared with the count taken once capture retired: a slow Appium screenshot may finish after the viewers left.
         "capture_stopped_after_the_last_viewer": (
             not status_after_stop["capturing"]
-            and status_after_stop["captures"] == report["live_after_watching"]["captures"]),
+            and status_after_stop["captures"] == report["captures_at_stop"]),
         "commands_never_report_session_busy": not any(
             failure for name, failure in report["command_failures"].items()
             if failure.get("session_busy") or failure.get("http_503") or failure.get("http_504")),
@@ -200,11 +201,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="live-webdriver-", dir=os.environ.get("RUNNER_TEMP") or None))
     token = secrets.token_hex(32)
     token_file = work / "token"
-    token_file.write_text(token, encoding="ascii")
-    try:
-        os.chmod(token_file, 0o600)
-    except OSError:
-        pass
+    with os.fdopen(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as handle:
+        handle.write(token)
     port_file = work / "port"
     log_lines = []
     child = subprocess.Popen(
@@ -254,6 +252,10 @@ def main():
             *(watcher(Client({"transport": "local", "url": url}, token_file), f"webdriver-viewer-{n}", 960, 10)
               for n in range(1, 5)),
             command_work(client, "crowded", actions)))
+        crowded = report["four_viewers_with_commands"]
+        # combined() suffixes repeated keys (fps, fps_1, ...); report the total across the four viewers.
+        crowded["per_viewer_fps"] = [crowded[key] for key in sorted(crowded) if key == "fps" or key.startswith("fps_")]
+        crowded["fps"] = round(sum(crowded["per_viewer_fps"]), 2)
         report["live_after_watching"] = status()
 
         stopped = wait_until(lambda: not status()["capturing"], 15)
@@ -263,6 +265,7 @@ def main():
         report["idle_after"] = window(child.pid, max(3.0, args.seconds / 2))
         report["idle_after"]["live"] = stable
         report["capture_stopped_within_15s"] = stopped
+        report["captures_at_stop"] = captured
         report["captures_stable_after_stop"] = stable["captures"] == captured
         report["command_failures"] = summarize_failures({
             name: report[name] for name in ("commands_without_viewer", "one_viewer_with_commands",
