@@ -162,8 +162,8 @@ class EngineTests(unittest.TestCase):
         _, stream = self.stream()
         stream.next_frame("viewer-one", wait_ms=0)
         self.assertEqual(stream.viewer_count(), 1)
-        with mock.patch.object(live, "VIEWER_TTL_S", 0.0):
-            time.sleep(0.01)
+        # A negative TTL expires every idle viewer at once, so the test never depends on Windows' 15.6 ms clock.
+        with mock.patch.object(live, "VIEWER_TTL_S", -1.0):
             self.assertEqual(stream.viewer_count(), 0)
 
     def test_unchanged_screens_are_not_resent(self):
