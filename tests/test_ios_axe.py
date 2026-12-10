@@ -40,6 +40,17 @@ class IosAxeTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             driver.key(["shift", "shift", "a"])
 
+    def test_a_native_replacement_clears_the_field_before_typing(self):
+        # `axe type` appends, so replace must select all and delete first (live-view benchmark run 48467212128).
+        driver = object.__new__(AxeSimulator)
+        driver.mobile = Mock()
+        driver.axe = Mock()
+        driver.execute("text.insert", {"text": "new", "replace": True, "method": "native", "verify_text": False})
+        self.assertEqual([call.args[0] for call in driver.axe.call_args_list], ["key-combo", "key", "type"])
+        driver.axe.reset_mock()
+        driver.execute("text.insert", {"text": "more", "method": "native", "verify_text": False})
+        self.assertEqual([call.args[0] for call in driver.axe.call_args_list], ["type"])
+
     def test_positive_scroll_offsets_move_the_finger_up_and_left(self):
         driver = object.__new__(AxeSimulator)
         driver.viewport = (402, 874)

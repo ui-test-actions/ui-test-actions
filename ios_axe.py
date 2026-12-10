@@ -1773,6 +1773,11 @@ class AxeSimulator:
                 target = params.get("_target_resource_id")
                 if target is not None:
                     self._await_keyboard()
+                if replace:
+                    # `axe type` only appends. Clear first, as text.clear does, or the old value stays in front of
+                    # the new one (and the containment read-back below would still call that verified).
+                    self.key(["command", "a"])
+                    self.key(["backspace"])
                 before = self._editable_values() if verify else None
                 if verify and before is None and target is not None:
                     # Without the field's value before typing, a field the keys never reached reads as
