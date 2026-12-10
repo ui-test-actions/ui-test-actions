@@ -183,7 +183,21 @@ The same workflow drives the session page and the dashboard in headless Chrome o
 
 Live frames ran only `x86sim screenshot`, never the accessibility pass. Capture failures backed off without calling the backend's recovery, and frames resumed with status `ok` once screenshots worked again.
 
-<!-- ios-simulator-benchmarks -->
+**iOS Simulator, AXe and XCTest** ([run 48471720494](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48471720494), macos-15, iPhone simulator at 402×874 points). Both drivers ran the same phases against the same app. Frame rate counts new frames only: the capture thread skips unchanged screens, and the simulator screen was static for most of each phase, so frame rates are low by design. Frame age is shown only for phases where a viewer received a changed frame during a command.
+
+| Phase | AXe CPU | AXe memory | AXe frames | AXe command p50 / p95 | XCTest CPU | XCTest memory | XCTest frames | XCTest command p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Idle, no viewer | 0.27% | 25.5 MiB | – | – | 0.28% | 26.5 MiB | – | – |
+| Commands, no viewer | 1.09% | 55.1 MiB | – | 725 / 10666 ms | 0.63% | 20.4 MiB | – | – |
+| 1 viewer | 0.61% | 29.1 MiB | 0.07 fps, 9 kb/s | – | 1.05% | 26.4 MiB | 0.07 fps, 10 kb/s | – |
+| 1 viewer + commands | 1.35% | 61.0 MiB | 0.13 fps, frame age 2.3 s | 1943 / 9126 ms | 1.22% | 24.5 MiB | 0.07 fps | 8907 / 10616 ms |
+| 4 viewers + commands | 1.55% | 58.3 MiB | 0.24 fps in total | 1502 / 6438 ms | 2.09% | 61.5 MiB | 0.52 fps in total, frame age 2.9 s | 2512 / 9463 ms |
+| System sheet + 1 viewer | 0.55% | 25.4 MiB | 0.44 fps | 1945 / 19429 ms | 1.08% | 25.6 MiB | – | – |
+| After the last viewer | 0.26% | 23.6 MiB | – | – | 0.76% | 28.8 MiB | – | – |
+
+The commands are simulator round trips (launch, tap, typed text, read-back), so their latency is dominated by the simulator and the driver, not by live view; command latency with viewers stayed within the no-viewer range. Typed text read back exactly in every phase on both drivers. The AXe run also presented and dismissed a system sheet with and without a viewer. The last viewer retired capture in 4.3 s (AXe) and 3.6 s (XCTest).
+
+On the same runner, the macOS desktop baseline used 0.28% CPU idle, 5.05% with 1 viewer at 6.5 fps (frame age 18 ms), and 0.28% after the last viewer, which retired capture in 1.7 s.
 
 **Torture and leaks** ([`verification/live_view_torture.py`](../verification/live_view_torture.py), ubuntu-24.04, windows-2025 and macos-15). The soak ran:
 
