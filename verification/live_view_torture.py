@@ -174,7 +174,7 @@ class LiveServer:
                 response = connection.getresponse()
                 status = response.status
                 data = response.read()
-            except (BrokenPipeError, ConnectionResetError, RemoteDisconnected):
+            except (ConnectionError, RemoteDisconnected):  # BrokenPipe, Reset, and Aborted on Windows (10053)
                 connection.close()
                 self.local.connection = None
                 # The server closed an idle kept-alive connection before this request; reconnect once, as
