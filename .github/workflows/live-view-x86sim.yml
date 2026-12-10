@@ -16,6 +16,8 @@ permissions:
   contents: read
 jobs:
   measure:
+    strategy:
+      fail-fast: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
