@@ -291,7 +291,7 @@ try {
 
 ### MCP Server for AI Agents (`mcp_server.py`, MCP `2025-11-25`)
 
-Runs over stdio with zero open local ports and keeps bearer tokens out of tool metadata:
+Runs over stdio and keeps bearer tokens out of tool metadata. It opens no local port unless `ui_live` is asked for a watch link, which starts the dashboard on `127.0.0.1`:
 
 ```json
 {
@@ -308,7 +308,7 @@ Runs over stdio with zero open local ports and keeps bearer tokens out of tool m
 }
 ```
 
-Exposes 18 typed tools: `ui_sessions`, `ui_capabilities`, `ui_inspect`, `ui_diff`, `ui_settle`, `ui_screenshot`, `ui_action`, `ui_batch`, `ui_action_status`, `ui_assert`, `ui_health`, `ui_extend`, `ui_devices`, `ui_reserve_device`, `ui_release_device`, `ui_takeover`, `ui_workflow`, and `ui_coordinate`.
+Exposes 19 typed tools: `ui_sessions`, `ui_capabilities`, `ui_inspect`, `ui_diff`, `ui_settle`, `ui_screenshot`, `ui_action`, `ui_batch`, `ui_action_status`, `ui_assert`, `ui_health`, `ui_extend`, `ui_devices`, `ui_reserve_device`, `ui_release_device`, `ui_takeover`, `ui_live`, `ui_workflow`, and `ui_coordinate`. `ui_live` reports live-view status or returns a loopback dashboard link for a person to watch; it never streams frames into the model's context.
 
 ### CLI & Direct HTTP/1.1 API
 
