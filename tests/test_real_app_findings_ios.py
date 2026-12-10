@@ -210,5 +210,148 @@ class X86SimTransportTest(unittest.TestCase):
         self.assertRegex(template, r"\n\s+transport: (local|private)\n")
 
 
+def springboard():
+    """The x86sim CLI's snapshot of the iOS 27.2 home screen from the x86sim track (run 48538418212), trimmed."""
+    def element(ref, role, label, ident, frame, layer="home", value=None):
+        item = {"ref": ref, "role": role, "label": label, "id": ident, "frame": frame, "app": "com.apple.springboard",
+                "pid": 71, "layer": layer, "window": "SBHomeScreenWindow", "oid": f"oid-{ref}"}
+        if value is not None:
+            item["value"] = value
+        return item
+    return {"schema": 1, "phone": "uita-watch", "platform": "ios", "screen": [402.0, 874.0],
+            "front": ["com.apple.springboard"], "overlay": False, "elements": [
+                element("e1", "icon", "Fitness", "Fitness", [28.3, 88.0, 68.0, 91.5]),
+                element("e8", "icon", "Thought Meadow", "Thought Meadow", [306.0, 188.0, 68.0, 91.5]),
+                element("e9", "adjustable", "Search", "spotlight-pill", [160.0, 704.0, 82.0, 30.0],
+                        value="Page 2 of 2"),
+                element("e10", "icon", "Safari", "Safari", [123.0, 771.0, 68.0, 68.0]),
+                element("e14", "icon", None, None, [330.0, 14.0, 20.0, 14.0], layer="status",
+                        value="SSID, 3 of 3 Wi-Fi bars"),
+            ]}
+
+
+class X86SimFindingsTest(unittest.TestCase):
+    """Defects the x86sim track found by driving SpringBoard through ios-backend: x86sim."""
+
+    def _driver(self):
+        from ios_x86sim import X86Sim
+
+        driver = object.__new__(X86Sim)
+        driver.app_ids = frozenset({"com.alawyadnan.waraqa"})
+        driver.secure_field_ids = frozenset()
+        driver.native_details = driver.direct_tap = driver.switch_drag = False
+        driver.disable_ocr = True
+        driver._snapshot = lambda **_kwargs: springboard()
+        driver._native_secure_field = lambda _snapshot: None
+        return driver
+
+    def test_home_screen_icons_are_interactive_and_get_refs(self):
+        """An interactive-only snapshot of the home screen held one node: icons were not interactive."""
+        from snapshot_engine import _is_interactive, _is_ref_eligible
+
+        nodes = {node["id"]: node for node in self._driver()._tree({})["nodes"]}
+        for ref in ("e1", "e8", "e10"):
+            self.assertTrue(_is_interactive(nodes[ref]), nodes[ref])
+            self.assertTrue(_is_ref_eligible(nodes[ref]))
+        self.assertFalse(_is_interactive(nodes["e14"]), "a status-bar icon is not tappable")
+
+    def _automation(self, driver_flag=True):
+        screen = [
+            {"id": "w", "parent_id": None, "role": "application", "name": "Settings", "visible": True,
+             "enabled": True, "bounds": {"x": 0, "y": 0, "width": 402, "height": 874}, "properties": {}},
+            {"id": "list", "parent_id": "w", "role": "list", "name": "", "visible": True, "enabled": True,
+             "bounds": {"x": 0, "y": 300, "width": 402, "height": 400}, "properties": {"scrollable": True}},
+            {"id": "row", "parent_id": "list", "role": "button", "name": "General", "visible": True, "enabled": True,
+             "bounds": {"x": 0, "y": 320, "width": 402, "height": 44}, "properties": {"clickable": True}},
+        ]
+        driver = Mock(spec=["capabilities", "execute", "controls_gesture_interpolation"])
+        driver.controls_gesture_interpolation = driver_flag
+        driver.capabilities.return_value = ["tree.snapshot", "pointer.click", "pointer.swipe", "pointer.drag"]
+        driver.execute.side_effect = lambda command, params: {"nodes": [dict(n) for n in screen]} \
+            if command == "tree.snapshot" else {"ok": True}
+        session = Mock(target="ios", id="sess-x86", size=VIEWPORT, deadline=time.monotonic() + 300, startup={})
+        return Automation(session, driver), driver
+
+    def _gestures(self, driver):
+        return [(call.args[0], call.args[1]) for call in driver.execute.call_args_list
+                if call.args[0].startswith("pointer.")]
+
+    def test_element_scroll_swipes_on_a_driver_that_interpolates_gestures(self):
+        """element.scroll answered 400 invalid_arguments: it sent pointer.drag with steps, which x86sim refuses."""
+        auto, driver = self._automation()
+        with patch("automation.time.sleep"):
+            status, body, *_ = auto.execute({"command": "element.scroll", "params": {"direction": "down"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["result"]["method"], "swipe")
+        (command, params), = self._gestures(driver)
+        self.assertEqual(command, "pointer.swipe")
+        self.assertNotIn("steps", params)
+
+    def test_element_drag_leaves_out_steps_on_such_a_driver(self):
+        auto, driver = self._automation()
+        with patch("automation.time.sleep"):
+            status, body, *_ = auto.execute({"command": "element.drag",
+                                             "params": {"selector": {"name": "General"}, "dy": 200}})
+        self.assertEqual(status, 200, body)
+        (command, params), = self._gestures(driver)
+        self.assertEqual(command, "pointer.drag")
+        self.assertNotIn("steps", params)
+
+    def test_other_drivers_still_drag_with_steps(self):
+        auto, driver = self._automation(driver_flag=False)
+        with patch("automation.time.sleep"):
+            auto.execute({"command": "element.scroll", "params": {"direction": "down"}})
+        (command, params), = self._gestures(driver)
+        self.assertEqual((command, params["steps"]), ("pointer.drag", 30))
+
+    def test_element_scroll_by_ref_scrolls_inside_that_container(self):
+        """A ref target was ignored, so the whole screen scrolled instead of the referenced list."""
+        auto, driver = self._automation(driver_flag=False)
+        with patch("automation.time.sleep"):
+            _status, snap, *_ = auto.execute({"command": "tree.snapshot", "params": {"format": "compact"}})
+            ref = next(item["ref"] for item in snap["result"]["nodes"] if item["id"] == "list")
+            status, body, *_ = auto.execute({"command": "element.scroll", "params": {"ref": ref, "direction": "down"}})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["result"]["container_id"], "list")
+        (_command, params), = self._gestures(driver)
+        self.assertTrue(300 <= params["y"] <= 700 and 300 <= params["end_y"] <= 700, params)
+
+
+class UserSiteBootstrapTest(unittest.TestCase):
+    """x86sim track run 48527019502: on a system python3, pip put Pillow in a user site directory that did not exist
+    when the session started, so `from PIL import Image` failed right after "Successfully installed Pillow"."""
+
+    def test_a_package_pip_puts_in_a_new_user_site_is_importable_at_once(self):
+        import importlib
+        import site
+        import tempfile
+
+        import session
+
+        with tempfile.TemporaryDirectory() as directory:
+            user_site = str(Path(directory) / "site-packages")
+            module = "uita_user_site_probe"
+
+            def fake_pip(*args, **_kwargs):
+                self.assertEqual(args[1:4], ("-m", "pip", "install"))
+                Path(user_site).mkdir()
+                (Path(user_site) / f"{module}.py").write_text("VALUE = 7\n", encoding="utf-8")
+
+            saved_path = list(sys.path)
+            try:
+                with patch.object(session, "run", side_effect=fake_pip), \
+                        patch.object(site, "getusersitepackages", return_value=user_site), \
+                        patch.object(site, "ENABLE_USER_SITE", True):
+                    session.pip_install("Pillow==12.2.0")
+                    self.assertEqual(importlib.import_module(module).VALUE, 7)
+            finally:
+                sys.path[:] = saved_path
+                sys.modules.pop(module, None)
+
+    def test_every_in_process_install_uses_the_bootstrap(self):
+        source = (Path(__file__).resolve().parent.parent / "session.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count('"-m", "pip", "install"'), 1, "only pip_install may call pip")
+
+
 if __name__ == "__main__":
     unittest.main()

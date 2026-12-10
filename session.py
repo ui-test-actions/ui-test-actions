@@ -35,6 +35,22 @@ ROOT = Path(__file__).resolve().parent
 BUSY_RETRY_AFTER_MS = 500
 
 
+def pip_install(*requirements, timeout=180):
+    """Installs requirements into this interpreter and makes them importable in this process.
+
+    Without a writable site-packages (a system python3), pip installs into the user site. When that directory did
+    not exist at interpreter start, site left it off sys.path, so the import right after the install failed
+    (x86sim track run 48527019502: Pillow installed, then `No module named 'PIL'`)."""
+    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *requirements, timeout=timeout)
+    import importlib
+    import site
+
+    user_site = site.getusersitepackages()
+    if site.ENABLE_USER_SITE and os.path.isdir(user_site) and user_site not in sys.path:
+        site.addsitedir(user_site)
+    importlib.invalidate_caches()
+
+
 def run(*args, timeout=20, **kwargs):
     return subprocess.run(args, check=True, timeout=timeout, **kwargs)
 
@@ -115,7 +131,7 @@ def setup_desktop(target, processes):
         deps.append("pyobjc-framework-Quartz==12.1")
     if target == "macos":
         deps.append("pyobjc-framework-ApplicationServices==12.1")
-    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *deps, timeout=180)
+    pip_install(*deps)
     if target == "windows":
         import ctypes
         ctypes.windll.user32.SetProcessDPIAware()
@@ -1219,14 +1235,14 @@ def main(control):
                 try:
                     import PIL  # noqa: F401
                 except ImportError:
-                    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "Pillow==12.2.0", timeout=180)
+                    pip_install("Pillow==12.2.0")
             if linux_ios:
                 backend = driver
             elif remote_ios_driver is not None:
                 try:
                     import pymobiledevice3  # noqa: F401
                 except ImportError:
-                    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "pymobiledevice3==11.69.1", timeout=180)
+                    pip_install("pymobiledevice3==11.69.1")
                 remote_ios_driver.start()
                 driver = backend = remote_ios_driver
             elif target == "android":

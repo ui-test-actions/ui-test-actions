@@ -1799,10 +1799,10 @@ class Automation:
             if abs(end_x - start_x) < 2:
                 start_x = left + width // 2
             self.check_live()
-            self.dispatch("pointer.drag", {
+            self.dispatch("pointer.drag", self._drag_params({
                 "x": start_x, "y": cy, "end_x": end_x, "end_y": cy,
                 "duration_ms": 600, "steps": 60, "hold_ms": 60,
-            })
+            }))
 
         time.sleep(0.15)
         after_tree = self.capture_tree()
@@ -2306,6 +2306,12 @@ class Automation:
             and "pointer.scroll" in self.capabilities()
         )
 
+    def _drag_params(self, params):
+        """Leaves out the `steps` hint for a driver that interpolates gestures itself (x86sim refuses it)."""
+        if getattr(self.driver, "controls_gesture_interpolation", False) is True:
+            return {key: value for key, value in params.items() if key != "steps"}
+        return params
+
     def _scroll_inside_bounds(self, bounds, direction, distance=0.65, duration_ms=400, *, target_point=None):
         width, height = self.session.size
         left = max(0, bounds["x"])
@@ -2357,6 +2363,12 @@ class Automation:
                 "start": [start_x, start_y],
                 "end": [end_x, end_y],
             }
+        if getattr(self.driver, "controls_gesture_interpolation", False) is True:
+            # A held drag would pick an item up instead of scrolling the list.
+            self.dispatch("pointer.swipe", {
+                "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y, "duration_ms": duration_ms,
+            })
+            return {"method": "swipe", "start": [start_x, start_y], "end": [end_x, end_y]}
         self.dispatch("pointer.drag", {
             "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y,
             "duration_ms": duration_ms, "steps": 30,
@@ -2364,7 +2376,7 @@ class Automation:
         return {"method": "drag", "start": [start_x, start_y], "end": [end_x, end_y]}
 
     def scroll_element(self, params):
-        if "id" in params or "selector" in params:
+        if "id" in params or "selector" in params or "ref" in params:
             node, current = self._resolve_target_node(params, require_actionable=False)
             bounds = self._effective_scroll_bounds(current, node, node)
             if not node.get("bounds"):
@@ -2616,7 +2628,7 @@ class Automation:
         }
         if "hold_ms" in params:
             drag_params["hold_ms"] = params["hold_ms"]
-        return self.dispatch("pointer.drag", drag_params)
+        return self.dispatch("pointer.drag", self._drag_params(drag_params))
 
     @staticmethod
     def _rect_contains_point(rect, x, y, *, pad=0):
