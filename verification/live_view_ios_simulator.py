@@ -569,8 +569,12 @@ def run_ios(options, work, port_file, child, log):
             client, child.pid, threads, max(8.0, options.seconds * 0.6),
             combined(system_sheet_work(client, options.app), crowd(clients[:2], ["bench-sheet-1", "bench-sheet-2"])))
 
-        left_at = report["system_sheet_with_viewer"].get("left_at") or time.monotonic()
-        retired = _wait_until(lambda: client.live_status().get("capturing") is False, timeout=10)
+        # Retirement gets its own viewer-only window. Timed after the sheet phase it would include that phase's
+        # app.restart (about 10 s), which keeps running after the viewers stop (run 48467212128).
+        report["retire_probe"] = phase(client, child.pid, threads, max(4.0, options.seconds / 3),
+                                       crowd([client], ["bench-retire-1"]))
+        left_at = report["retire_probe"].get("left_at") or time.monotonic()
+        retired = _wait_until(lambda: client.live_status().get("capturing") is False, timeout=10, interval=0.05)
         report["retire"] = {"seconds": round(time.monotonic() - left_at, 2) if retired else None,
                             "capturing": client.live_status().get("capturing")}
         report["live_after_watching"] = client.live_status()
