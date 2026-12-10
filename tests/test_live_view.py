@@ -157,6 +157,15 @@ class EngineTests(unittest.TestCase):
         time.sleep(0.3)
         self.assertEqual(device.captures, captured)
 
+    def test_a_vanished_viewer_stops_counting_without_a_frame_request(self):
+        # /v1/health reads viewer_count(); it must expire viewers itself, not wait for the next frame request.
+        _, stream = self.stream()
+        stream.next_frame("viewer-one", wait_ms=0)
+        self.assertEqual(stream.viewer_count(), 1)
+        with mock.patch.object(live, "VIEWER_TTL_S", 0.0):
+            time.sleep(0.01)
+            self.assertEqual(stream.viewer_count(), 0)
+
     def test_unchanged_screens_are_not_resent(self):
         device, stream = self.stream()
         meta, _ = decode_frame(stream.next_frame("viewer-one", wait_ms=3000))

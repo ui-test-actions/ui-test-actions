@@ -564,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                     "active_action_id": self.server.automation.active_action_id,
                     **{key: value for key, value in self.server.automation.busy_details().items()
                        if key != "active_action_id"},
-                    "live_viewers": len(self.server.live.viewers),
+                    "live_viewers": self.server.live.viewer_count(),
                     "driver_ready": True,
                 })
             elif self.path == "/v1/session":

@@ -339,6 +339,12 @@ class LiveStream:
             self.cond.notify_all()
         return {"ok": True, "left": removed is not None}
 
+    def viewer_count(self):
+        """Viewers still watching, after dropping those that left without saying so."""
+        with self.cond:
+            self._expire_viewers(time.monotonic())
+            return len(self.viewers)
+
     def _expire_viewers(self, now):
         for name, state in list(self.viewers.items()):
             if state.pending == 0 and now - state.seen > VIEWER_TTL_S:
