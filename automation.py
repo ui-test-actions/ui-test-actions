@@ -1742,7 +1742,8 @@ class Automation:
             "toggled": True,
             "before": before,
             "after": after,
-            "changed": (before is not None and after is not None and before != after) or None,
+            # A readable control that did not move reports changed: false, not null (iOS report D2).
+            "changed": (before != after) if before is not None and after is not None else None,
             "node": after_node,
             "snapshot_id": after_tree["snapshot_id"],
             **({"source": native_source} if native_source else {}),
@@ -1824,6 +1825,7 @@ class Automation:
         return result
 
     STEPPER_MAX_CLICKS = 200
+    ALERT_MESSAGE_LIMIT = 2048
 
     def _stepper_value(self, node_id):
         tree = self.capture_tree(force_refresh=True)
@@ -2860,6 +2862,9 @@ class Automation:
             seen_texts.add(txt)
             texts.append(txt)
         kind = ("dialog" if inferred_dialog else (_role(modal_node) if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
+        if not desktop and kind == "group":
+            # An iOS presented layer (a UIKit page sheet) is a plain group flagged modal (iOS report D5).
+            kind = "sheet"
         if desktop and modal_node and not inferred_dialog:
             # A desktop message box names itself ("Save File") and holds its message in a label.
             own = unified_label(modal_node.get("label"), modal_node.get("name"), modal_node.get("text"))
@@ -2907,7 +2912,8 @@ class Automation:
             "present": True,
             "type": kind,
             "title": texts[0] if texts else (modal_win.get("title") if modal_win else ""),
-            "message": " ".join(texts[1:]) if len(texts) > 1 else "",
+            # A sheet can hold a whole list (467 rows in Wikipedia's language picker): keep the message bounded.
+            "message": " ".join(texts[1:])[:self.ALERT_MESSAGE_LIMIT] if len(texts) > 1 else "",
             "buttons": buttons,
             "has_cancel": has_cancel,
             "modal_cancel": "present" if has_cancel else "absent",

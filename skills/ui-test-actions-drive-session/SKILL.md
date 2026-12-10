@@ -72,7 +72,7 @@ The full list with parameters is in [`references/command-cheatsheet.md`](referen
 - Focus comes from the target. Pass a `selector`, `ref` or `id` to `text.insert`/`text.replace`/`text.clear` so the runner focuses that field first.
 - Read the `text_verification` result:
   - `verified`: the field holds the text.
-  - `unverified`: the field cannot be read back. This happens for password fields, toolkits with no accessibility value (the X11 Tk Entry), and values over the tree's read limit. Check the result another way.
+  - `unverified`: the field cannot be read back. This happens for password fields, toolkits with no accessibility value (the X11 Tk Entry), and values over the tree's read limit. On iOS it also happens when an untargeted `text.insert` reached no focused field. Target the field with `selector`, `id` or `ref` so a lost insert fails as `unchanged`, and check an `unverified` result another way.
   - `409 text_mismatch`: the field holds something else. `details.reason` is `not_cleared`, `unchanged` or `different`.
 - On desktop, `replace: true` and `text.clear` select all with `ctrl+a` (`cmd+a` on macOS). When the field is readable and still holds old text, the runner selects the text by line instead and answers `text_fallback: line_selection`.
 - **Passwords:** a password field's value is never returned, compared or logged, and the clipboard is cleared after the paste. Never put a password in a selector, a report or a screenshot name. Pass `verify_text: false` only for a field that reformats its input.
@@ -83,6 +83,8 @@ The full list with parameters is in [`references/command-cheatsheet.md`](referen
   - `devicehome` is the Home button; `home` is the caret key.
   - App `AlertDialog`s are reported by `alert.present` as `type: "dialog"`, with buttons of `kind` `positive`, `negative` or `neutral`.
   - `window_id` filters take the node's `android:win:N` id or the package name, not the `ui.windows` handle.
+- **iOS (AXe):**
+  - A page or form sheet is a modal: `alert.present` answers `type: "sheet"`, and controls under it answer `422` `behind_modal`. Close it with its own Cancel or Done button.
 - **Desktop:**
   - A `ui.windows` id scopes `tree.snapshot` to that window.
   - The tree holds only the active window, so `windows.focus` another window before you read it.

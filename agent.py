@@ -597,7 +597,14 @@ class Client:
             except ClientError as error:
                 if error.code == "action_outcome_unknown" and path == "/v2/action" and command in RECOVERABLE_READS:
                     recovered = self.recover_read(current_body)
+                    if recovered is not None and recovered["ok"] is False:
+                        # A failed read raises like any other failure. It used to come back as {"ok": false} with no
+                        # result, and callers that read ["result"] failed with KeyError (iOS report D9).
+                        status = recovered.pop("http_status", None) or 500
+                        code = recovered["error"].get("code") if isinstance(recovered.get("error"), dict) else None
+                        raise ClientError(_error_summary(status, code, recovered), status, recovered) from None
                     if recovered is not None:
+                        recovered.pop("http_status", None)
                         return recovered
                 if can_retry_transient and attempt + 1 < max_attempts:
                     err_obj = (error.payload or {}).get("error") if isinstance(error.payload, dict) else None
@@ -635,6 +642,8 @@ class Client:
                     outcome["result"] = entry.get("result", {})
                 else:
                     outcome["error"] = entry.get("error") or {"code": "driver_error", "message": "The command failed."}
+                    if isinstance(entry.get("http_status"), int):
+                        outcome["http_status"] = entry["http_status"]
                 return outcome
             if state != "running" or time.monotonic() >= deadline:
                 return None
