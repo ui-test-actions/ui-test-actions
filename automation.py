@@ -91,7 +91,13 @@ def error_result(error):
 
 def _is_spin_box(node):
     roles = (str(node.get("role") or "") + " " + str(node.get("native_role") or "")).lower()
-    return "spin" in roles
+    return "spin" in roles and not _is_stepper(node)
+
+
+def _is_stepper(node):
+    """A pair of arrow buttons with no text field: macOS NSStepper (AXIncrementor), a stepper control."""
+    roles = (str(node.get("role") or "") + " " + str(node.get("native_role") or "")).lower()
+    return "incrementor" in roles or "stepper" in roles
 
 
 def _is_editable_node(node):
@@ -1362,11 +1368,48 @@ class Automation:
                                details={"element_id": node["id"], "reason": "offscreen"})
         return (left + right) // 2, (top + bottom) // 2, (left, top, right, bottom)
 
+    # States that describe one control's own value. Presence and visibility keep "any match" semantics.
+    _STATE_CHECKS_PER_CONTROL = frozenset({"checked", "unchecked", "selected", "unselected"})
+
+    @staticmethod
+    def _match_chains(matches, by_id):
+        """Group matches into ancestor-descendant chains (a button and its inner label are one chain)."""
+        ids = {n["id"] for n in matches}
+        chains = {}
+        for node in matches:
+            root = node["id"]
+            cur = node.get("parent_id")
+            seen = set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                if cur in ids:
+                    root = cur
+                parent = by_id.get(cur)
+                cur = parent.get("parent_id") if parent else None
+            chains.setdefault(root, []).append(node)
+        return list(chains.values())
+
     def _state_satisfied(self, matches, state, expected, by_id, children_by_id):
         if state == "absent":
             return not matches, {}
         if not matches:
             return False, {"reason": "not_found"}
+        if state in self._STATE_CHECKS_PER_CONTROL or expected:
+            chains = self._match_chains(matches, by_id)
+            if len(chains) > 1:
+                # Distinct controls (two "Ligatures" checkboxes) must all satisfy the condition. Passing when
+                # any one does let an assertion pass for both checked:true and checked:false (macOS report D6).
+                results = [self._chain_satisfied(chain, state, expected, by_id, children_by_id) for chain in chains]
+                if all(ok for ok, _ in results):
+                    return True, {}
+                failing = [chain[0]["id"] for chain, (ok, _) in zip(chains, results) if not ok]
+                return False, {"reason": "not_all_matches", "matched_controls": len(chains),
+                               "failing": failing[:8],
+                               "hint": "Several controls match. Add index or narrow the selector.",
+                               **next(m for ok, m in results if not ok)}
+        return self._chain_satisfied(matches, state, expected, by_id, children_by_id)
+
+    def _chain_satisfied(self, matches, state, expected, by_id, children_by_id):
         last_mismatches = {}
         for node in matches:
             props = node.get("properties", {})
@@ -1443,6 +1486,10 @@ class Automation:
                     force_refresh=force_refresh,
                 )
                 matches, by_id, children_by_id = self._select_matches(snapshot_out, selector)
+                # `index` picks one node, as it does for element.click (macOS report D6).
+                index = params.get("index", (selector or {}).get("index"))
+                if index is not None:
+                    matches = matches[index:index + 1]
 
             if state == "absent" and not matches and snapshot_out["truncated"]:
                 raise CommandError("observation_incomplete", "The tree was truncated and cannot prove absence.", 422,
@@ -1626,6 +1673,16 @@ class Automation:
         if want is not None and before is want:
             return {"toggled": False, "before": before, "after": before, "node": node,
                     "snapshot_id": current["snapshot_id"]}
+        if want is not None and before is None:
+            # A blind click cannot honour a target state: it turned a checked box off for target_state true
+            # (Windows report D4).
+            raise CommandError(
+                "element_not_actionable",
+                "The control does not expose its checked state, so target_state cannot be honoured. "
+                "Use element.click and confirm the result with a screenshot.",
+                422,
+                details={"element_id": node.get("id"), "reason": "state_unreadable", "target_state": want},
+            )
         x, y, _ = self._clipped_center(node)
         self.check_live()
         try_toggle_fn = getattr(self.driver, "try_semantic_toggle", None)
@@ -1675,6 +1732,12 @@ class Automation:
         if after_node:
             ap = after_node.get("properties", {})
             after = ap.get("checked") if ap.get("checked") is not None else ap.get("selected")
+        if want is not None and after is not None and after is not want:
+            raise CommandError(
+                "state_mismatch", "The control did not reach the requested state.", 409,
+                details={"element_id": node.get("id"), "target_state": want, "before": before, "after": after},
+                retryable=False,
+            )
         return {
             "toggled": True,
             "before": before,
@@ -1690,8 +1753,14 @@ class Automation:
         before_val = node.get("numeric_value")
         if before_val is None:
             before_val = parse_numeric_value(node.get("value") or node.get("text"))
-        if "percent" not in params and _is_spin_box(node) and getattr(self.session, "target", None) in (
-                "linux", "windows", "macos"):
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+        if desktop and _is_stepper(node):
+            if "percent" in params:
+                raise CommandError("invalid_arguments", "A stepper has no range to set as a percent. Use value or direction.",
+                                   400, details={"field": "params.percent", "reason": "stepper",
+                                                 "element_id": node.get("id")})
+            return self._adjust_stepper(node, current, params, before_val)
+        if "percent" not in params and _is_spin_box(node) and desktop:
             return self._adjust_spin_box(node, current, params, before_val)
 
         if "percent" in params:
@@ -1720,6 +1789,12 @@ class Automation:
             cur_ratio = (before_val if before_val is not None and 0.0 <= before_val <= 1.0 else 0.5)
             start_x = int(round(left + inset + usable * cur_ratio))
             end_x = int(round(left + inset + usable * (target_pct / 100.0)))
+            # At the ends, release past the track so the slider clamps to its limit. Releasing on the
+            # inset point stopped one pixel short of the maximum (0.9947 for percent 100, macOS report D5).
+            if target_pct >= 100.0:
+                end_x = right - 1
+            elif target_pct <= 0.0:
+                end_x = left
             if abs(end_x - start_x) < 2:
                 start_x = left + width // 2
             self.check_live()
@@ -1746,6 +1821,78 @@ class Automation:
         }
         if before_val is not None and after_val is not None:
             result["changed"] = after_val != before_val
+        return result
+
+    STEPPER_MAX_CLICKS = 200
+
+    def _stepper_value(self, node_id):
+        tree = self.capture_tree(force_refresh=True)
+        node = next((n for n in tree["nodes"] if n.get("id") == node_id), None)
+        value = None
+        if node:
+            value = node.get("numeric_value")
+            if value is None:
+                value = parse_numeric_value(node.get("value") or node.get("text"))
+        return node, value, tree
+
+    def _adjust_stepper(self, node, current, params, before_val):
+        """Click the upper or lower arrow of a stepper. A stepper is not a range control: dragging it moved
+        the macOS font size from 13 to 9 for `direction: increment` (macOS report D4)."""
+        _, _, (left, top, right, bottom) = self._clipped_center(node, current)
+        cx = (left + right) // 2
+        upper = (cx, top + max(1, (bottom - top) // 4))
+        lower = (cx, bottom - max(1, (bottom - top) // 4) - 1)
+
+        def click(point, count):
+            for _ in range(count):
+                self.check_live()
+                self.dispatch("pointer.click", {"x": point[0], "y": point[1]})
+                time.sleep(0.05)
+
+        node_id = node["id"]
+        if "value" in params:
+            wanted = float(params["value"])
+            if before_val is None:
+                raise CommandError("element_not_actionable", "The stepper exposes no number to step from.", 422,
+                                   details={"element_id": node_id, "reason": "value_unreadable"})
+            if wanted == before_val:
+                return {"method": "click_arrows", "clicks": 0, "before_value": before_val, "after_value": before_val,
+                        "node": node, "snapshot_id": current["snapshot_id"], "value_verification": "verified"}
+            point = upper if wanted > before_val else lower
+            click(point, 1)
+            after_node, after_val, tree = self._stepper_value(node_id)
+            clicks = 1
+            step = abs(after_val - before_val) if after_val is not None else 0
+            if step > 0 and after_val != wanted:
+                remaining = int(round(abs(wanted - after_val) / step))
+                remaining = min(remaining, self.STEPPER_MAX_CLICKS - clicks)
+                click(upper if wanted > after_val else lower, remaining)
+                clicks += remaining
+                after_node, after_val, tree = self._stepper_value(node_id)
+            expected = wanted
+        else:
+            steps = int(params.get("steps", 1))
+            click(upper if params["direction"] == "increment" else lower, steps)
+            clicks = steps
+            after_node, after_val, tree = self._stepper_value(node_id)
+            expected = None
+        result = {"method": "click_arrows", "clicks": clicks, "before_value": before_val, "after_value": after_val,
+                  "node": after_node, "snapshot_id": tree["snapshot_id"]}
+        if after_val is None or before_val is None:
+            result["value_verification"] = "unverified"
+            return result
+        moved_wrong_way = expected is None and (
+            (params["direction"] == "increment" and after_val < before_val)
+            or (params["direction"] == "decrement" and after_val > before_val))
+        if (expected is not None and after_val != expected) or after_val == before_val or moved_wrong_way:
+            raise CommandError(
+                "value_mismatch", "The stepper does not show the requested value.", 409,
+                details={"requested": expected, "direction": params.get("direction"), "before_value": before_val,
+                         "after_value": after_val, "element_id": node_id, "method": "click_arrows",
+                         "clicks": clicks},
+                retryable=False,
+            )
+        result["value_verification"] = "verified"
         return result
 
     def _adjust_spin_box(self, node, current, params, before_val):
@@ -1924,7 +2071,35 @@ class Automation:
                 self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
-        return {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if after_node is None and "selector" in params:
+            # Positional ids can shift after the edit (macOS report D14): find the control again.
+            base_sel = {k: v for k, v in params["selector"].items() if k not in ("properties", "text", "value")}
+            matched = self._select_matches(after_tree, base_sel)[0] if base_sel else []
+            index = params.get("index", base_sel.get("index"))
+            if index is not None and index < len(matched):
+                after_node = matched[index]
+            elif len(matched) == 1:
+                after_node = matched[0]
+        result = {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if is_password or after_node is None:
+            result["value_verification"] = "unverified"
+            return result
+        shown = after_node.get("value") if after_node.get("value") is not None else after_node.get("text")
+        before_shown = node.get("value") if node.get("value") is not None else node.get("text")
+        if not isinstance(shown, str) or (not shown and not text):
+            result["value_verification"] = "unverified"
+        elif shown.replace("\r\n", "\n") == (text if replace else (before_shown or "") + text) or (
+                replace and shown.strip() == text.strip()):
+            result["value_verification"] = "verified"
+        elif shown == before_shown:
+            # Nothing changed: the control did not take the value (a Win32 combo kept "10", Windows report D6).
+            result["applied"] = False
+            result["value_verification"] = "unchanged"
+            result["value"] = shown[:self.TEXT_READBACK_LIMIT]
+        else:
+            result["value_verification"] = "different"
+            result["value"] = shown[:self.TEXT_READBACK_LIMIT]
+        return result
 
     def _scoped_text(self, name, params):
         verified_replace = getattr(self.driver, "replace_text", None)
@@ -2549,10 +2724,15 @@ class Automation:
                 return role
             return normalize_desktop_role(role)
 
+        desktop_target = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+
         def _is_modal_node(n):
             return (
                 (_role(n) in ("alert", "popover", "sheet", "dialog")
-                 or n.get("properties", {}).get("modal") is True)
+                 or n.get("properties", {}).get("modal") is True
+                 # macOS names system prompt windows (UserNotificationCenter) "alert".
+                 or (desktop_target and _role(n) == "window"
+                     and str(n.get("label") or n.get("name") or "").strip().lower() == "alert"))
                 and not n.get("occluded")
             )
 
@@ -2587,7 +2767,11 @@ class Automation:
         if not modal_node and not modal_win and getattr(self.session, "target", None) == "android":
             modal_node = self._android_alert_dialog_root(nodes, by_id)
             inferred_dialog = modal_node is not None
-        if not modal_node and not modal_win and nodes and w > 0 and h > 0:
+        # A floating root means a dialog over a phone screen. On a desktop every window that is not maximized
+        # floats, so the Settings window was reported as a dialog (macOS report D10). Desktop modals are marked
+        # by role or `properties.modal` instead.
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+        if not modal_node and not modal_win and nodes and w > 0 and h > 0 and not desktop:
             root_b = nodes[0].get("bounds")
             if (
                 root_b and root_b["x"] >= 20 and root_b["y"] >= 40
@@ -2679,7 +2863,8 @@ class Automation:
         if desktop and modal_node and not inferred_dialog:
             # A desktop message box names itself ("Save File") and holds its message in a label.
             own = unified_label(modal_node.get("label"), modal_node.get("name"), modal_node.get("text"))
-            if own and own not in texts and own not in btn_label_set:
+            if (own and own not in texts and own not in btn_label_set
+                    and own.strip().lower() not in ("alert", "dialog", "window")):
                 texts.insert(0, own)
         has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close", "dismiss popup") for b in buttons)
 

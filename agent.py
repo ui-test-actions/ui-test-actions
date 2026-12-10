@@ -308,14 +308,33 @@ class ClientError(Exception):
         err = payload.get("error", {}) if isinstance(payload, dict) else {}
         if isinstance(err, dict):
             self.code = err.get("code")
+            self.message = err.get("message")
             self.details = err.get("details")
             self.retryable = err.get("retryable")
             self.retry_after_ms = err.get("retry_after_ms")
         else:
             self.code = None
+            self.message = None
             self.details = None
             self.retryable = None
             self.retry_after_ms = None
+
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_.\[\]-]{1,80}")
+
+
+def _error_summary(status, code, payload):
+    """`HTTP 400 (invalid_arguments: params.id incomplete_reference)`. Only the schema field and reason are shown:
+    they are identifiers, and the message stays on `ClientError.message` (macOS report D7)."""
+    err = payload.get("error") if isinstance(payload, dict) else None
+    details = err.get("details") if isinstance(err, dict) else None
+    hints = []
+    if isinstance(details, dict):
+        for key in ("field", "reason"):
+            value = details.get(key)
+            if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value):
+                hints.append(value)
+    return f"HTTP {status} ({code}: {' '.join(hints)})" if hints else f"HTTP {status} ({code})"
 
 
 class Client:
@@ -436,7 +455,7 @@ class Client:
                         "code": "session_disconnected",
                         "message": "The tunnel origin is unreachable (HTTP 530).",
                     }}
-                raise ClientError(f"HTTP {error.code} ({code})", error.code, error_payload) from None
+                raise ClientError(_error_summary(error.code, code, error_payload), error.code, error_payload) from None
             except (URLError, TimeoutError, HTTPException, ConnectionError) as error:
                 if body is not None:
                     raise uncertain_action(body=body) from None

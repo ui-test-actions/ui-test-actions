@@ -149,6 +149,38 @@ def _in_viewport(bounds: dict | None, viewport: tuple[int, int] | None) -> str:
     return "visible"
 
 
+def _preorder(kept_nodes: list[tuple], by_id: dict) -> list[tuple]:
+    """Order kept nodes depth-first under their nearest kept ancestor, keeping sibling order."""
+    kept_by_id = {entry[0]["id"]: entry for entry in kept_nodes}
+    children: dict[str | None, list[str]] = {}
+    for entry in kept_nodes:
+        node = entry[0]
+        anchor = None
+        cur = node.get("parent_id")
+        seen = {node["id"]}
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in kept_by_id:
+                anchor = cur
+                break
+            parent = by_id.get(cur)
+            cur = parent.get("parent_id") if parent else None
+        children.setdefault(anchor, []).append(node["id"])
+    ordered: list[tuple] = []
+    stack = list(reversed(children.get(None, [])))
+    visited: set[str] = set()
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        ordered.append(kept_by_id[nid])
+        stack.extend(reversed(children.get(nid, [])))
+    if len(ordered) != len(kept_nodes):
+        ordered.extend(entry for entry in kept_nodes if entry[0]["id"] not in visited)
+    return ordered
+
+
 def _compute_depths(nodes: list[dict]) -> dict[str, int]:
     by_id = {n["id"]: n for n in nodes}
     depths: dict[str, int] = {}
@@ -312,6 +344,10 @@ def build_compact_snapshot(
 
         kept_nodes.append((n, lbl, val, interactive, scrollable))
         kept_ids.add(nid)
+
+    # The indented text reads as a tree only in pre-order. macOS AX and Windows UIA trees arrive breadth-first,
+    # which printed children after all of their parent's siblings, under the wrong parent (macOS report D8).
+    kept_nodes = _preorder(kept_nodes, by_id)
 
     # 4. Recompute compacted display depths and assign stable/dense @eN refs
     display_depths = {}
