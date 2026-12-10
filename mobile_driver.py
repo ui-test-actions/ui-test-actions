@@ -1537,6 +1537,16 @@ class MobileDriver:
             return {"orientation": actual or self._android_configured_rotation(), "verified": actual is not None}
         if orientation not in _ANDROID_ROTATIONS and orientation != "auto":
             raise ValueError("Android orientation requires a portrait or landscape direction, or auto")
+        wait_ms = params.get("wait_settled_ms", 0)
+        before = None
+        if wait_ms > 0 and orientation != "auto" and self.legacy:
+            # Remember the pre-rotation frame so the settle loop can tell a rotated frame from a stale one (#91).
+            try:
+                before_rotation = self._android_display_rotation()
+                png = self.legacy.capture()
+                before = (struct.unpack_from(">II", png, 16), before_rotation)
+            except (OSError, RuntimeError, struct.error, subprocess.SubprocessError):
+                before = None
         if self.previous_rotation is None:
             self.previous_rotation = [
                 self.shell("settings", "get", "system", name).decode().strip()
@@ -1547,15 +1557,21 @@ class MobileDriver:
         else:
             self.shell("settings", "put", "system", "accelerometer_rotation", "0")
             self.shell("settings", "put", "system", "user_rotation", _ANDROID_ROTATIONS[orientation])
-        wait_ms = params.get("wait_settled_ms", 0)
         if wait_ms > 0 and orientation != "auto" and self.legacy:
+            swap_expected = False
+            if before and before[1] in _ANDROID_ROTATIONS:
+                (bw, bh), before_rotation = before
+                swap_expected = bw != bh and (
+                    int(_ANDROID_ROTATIONS[before_rotation]) % 2 != int(_ANDROID_ROTATIONS[orientation]) % 2)
             deadline = time.monotonic() + wait_ms / 1000.0
             while time.monotonic() < deadline:
                 try:
-                    png = self.legacy.capture()
-                    w, h = struct.unpack_from(">II", png, 16)
+                    # Confirm the display rotation before capturing, so the frame cannot predate it (#91).
                     if self._android_display_rotation() == orientation:
-                        return {"orientation": orientation, "viewport": [w, h], "verified": True}
+                        png = self.legacy.capture()
+                        w, h = struct.unpack_from(">II", png, 16)
+                        if not swap_expected or (w, h) == (before[0][1], before[0][0]):
+                            return {"orientation": orientation, "viewport": [w, h], "verified": True}
                 except (OSError, RuntimeError, struct.error, subprocess.SubprocessError):
                     break
                 time.sleep(0.15)
