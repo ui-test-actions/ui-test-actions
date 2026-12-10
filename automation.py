@@ -22,6 +22,7 @@ from semantics import (
     evaluate_node_expectation,
     is_actionable,
     match_node,
+    normalize_desktop_role,
     parse_numeric_value,
     unified_label,
 )
@@ -53,6 +54,10 @@ _ACCEPT_LABELS = ("Allow", "While using the app", "Only this time", "Allow While
                   "Allow Once", "OK", "Ok", "Confirm", "Continue", "Done", "Accept", "Yes")
 _DENY_LABELS = ("Don't allow", "Don’t allow", "Don't Allow", "Don’t Allow", "Deny", "Cancel",
                 "Not Now", "Dismiss", "Close", "No")
+# Android AlertDialog (platform, AppCompat and Material) lays its buttons out with these framework ids (#95).
+_ANDROID_DIALOG_BUTTONS = {"android:id/button1": "positive", "android:id/button2": "negative",
+                           "android:id/button3": "neutral"}
+_ANDROID_DIALOG_MARKERS = ("/alertTitle", "/parentPanel", "/buttonPanel", "android:id/message")
 
 
 def _utc_now():
@@ -84,7 +89,25 @@ def error_result(error):
     return payload
 
 
+def _is_spin_box(node):
+    roles = (str(node.get("role") or "") + " " + str(node.get("native_role") or "")).lower()
+    return "spin" in roles and not _is_stepper(node)
+
+
+def _is_stepper(node):
+    """A pair of arrow buttons with no text field: macOS NSStepper (AXIncrementor), a stepper control."""
+    roles = (str(node.get("role") or "") + " " + str(node.get("native_role") or "")).lower()
+    return "incrementor" in roles or "stepper" in roles
+
+
+def _is_editable_node(node):
+    return bool((node.get("properties") or {}).get("editable")) or node.get("role") == "textbox"
+
+
 class Automation:
+    # Pause before re-observing a selector that matched nothing, so a screen transition can land (#93).
+    SELECTOR_MISS_RECHECK_S = 0.2
+
     def __init__(self, session, driver, exchange=None, network=None, diagnostics=None,
                  *, isolation_store=None, isolation_lease=None):
         self.session = session
@@ -850,13 +873,71 @@ class Automation:
             return self._scoped_text(name, params)
         if name.startswith("pointer."):
             self.check_coordinates(params)
+        text_mode = self._desktop_text_mode(name, params)
+        before_field = self._read_field() if text_mode else None
         if name not in _READ_ONLY_COMMANDS:
             self.snapshot = None
             self.history.expire_refs()
         result = self.driver.execute(name, params)
+        if text_mode:
+            result = self._verify_desktop_text(text_mode, params, result, before_field)
         if name in ("device.rotate", "device.orientation", "device.configure"):
             self._sync_screen_size(result)
         return result
+
+    def _tag_desktop_window(self, nodes, window_id):
+        """Tag the accessibility subtree of the `ui.windows` window [window_id] with that id.
+
+        Desktop accessibility nodes (AT-SPI, UI Automation) carry no window id of their own, so a `window_id`
+        from `ui.windows` or `windows.list` matched no node and the snapshot came back empty with `ok: true`.
+        The window is matched to the tree root whose bounds overlap its frame most.
+        """
+        if any(n.get("window_id") == window_id or n.get("owner_app") == window_id for n in nodes):
+            return nodes
+        try:
+            listing = self.driver.execute("windows.list", {})
+        except (CommandError, LookupError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return nodes
+        windows = listing.get("windows") if isinstance(listing, dict) else listing
+        window = next((w for w in windows or [] if str(w.get("id")) == str(window_id)), None)
+        if window is None:
+            raise CommandError("element_not_found", "No window has that id; read the ids from ui.windows.", 404,
+                               details={"window_id": window_id, "reason": "window_not_found",
+                                        "windows": [str(w.get("id")) for w in windows or []][:32]})
+        frame = window.get("bounds") or {}
+        ids = {n.get("id") for n in nodes}
+        roots = [n for n in nodes if n.get("parent_id") not in ids]
+
+        def overlap(node):
+            b = node.get("bounds") or node.get("raw_bounds") or {}
+            if not b or not frame:
+                return 0.0
+            x0, y0 = max(b["x"], frame["x"]), max(b["y"], frame["y"])
+            x1 = min(b["x"] + b["width"], frame["x"] + frame["width"])
+            y1 = min(b["y"] + b["height"], frame["y"] + frame["height"])
+            inter = max(0, x1 - x0) * max(0, y1 - y0)
+            union = b["width"] * b["height"] + frame["width"] * frame["height"] - inter
+            return inter / union if union > 0 else 0.0
+
+        scored = sorted(((overlap(n), n) for n in roots), key=lambda pair: pair[0], reverse=True)
+        if not scored or scored[0][0] < 0.5:
+            raise CommandError(
+                "element_not_found",
+                "That window is not in the accessibility tree, which holds the active window. "
+                "Focus it with windows.focus first.", 404,
+                details={"window_id": window_id, "reason": "window_not_in_tree", "title": str(window.get("title", ""))[:256]})
+        root_id = scored[0][1].get("id")
+        children = {}
+        for n in nodes:
+            children.setdefault(n.get("parent_id"), []).append(n.get("id"))
+        inside, stack = set(), [root_id]
+        while stack:
+            current = stack.pop()
+            if current in inside:
+                continue
+            inside.add(current)
+            stack.extend(children.get(current, ()))
+        return [{**n, "window_id": window_id} if n.get("id") in inside else n for n in nodes]
 
     def _sync_screen_size(self, result=None):
         if isinstance(result, dict):
@@ -909,6 +990,8 @@ class Automation:
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
             raise RuntimeError("Invalid observation")
         nodes = data["nodes"][:limit]
+        if window_id is not None and getattr(self.session, "target", None) in ("linux", "windows", "macos"):
+            nodes = self._tag_desktop_window(nodes, window_id)
         perf = dict(data.get("performance") or {})
         perf.setdefault("total_ms", total_ms)
         self.snapshot_timings.append({
@@ -1102,8 +1185,12 @@ class Automation:
                 raise CommandError("invalid_arguments", str(err), 400,
                                    details={"ref": params["ref"]}) from None
             except KeyError as err:
-                raise CommandError("stale_snapshot", "The referenced snapshot generation has expired; refresh snapshot.", 409,
-                                   details={"ref": params["ref"], "reason": str(err)}) from None
+                reason = err.args[0] if err.args else str(err)
+                message = ("The ref came from an older snapshot; capture a fresh snapshot or diff."
+                           if reason.startswith("ref_from_older_snapshot:")
+                           else "The referenced snapshot generation has expired; refresh snapshot.")
+                raise CommandError("stale_snapshot", message, 409,
+                                   details={"ref": params["ref"], "reason": reason}) from None
             except LookupError:
                 raise CommandError("element_not_found", f"Element reference '{params['ref']}' was not found.", 404,
                                    details={"ref": params["ref"]}) from None
@@ -1188,6 +1275,12 @@ class Automation:
             selector = params["selector"]
             current = self.capture_tree()
             matched, by_id, _ = self._select_matches(current, selector)
+            if not matched:
+                # A cached or mid-transition tree can miss an element that is already on screen (#93).
+                # Confirm the miss against one forced fresh observation before reporting it.
+                time.sleep(self.SELECTOR_MISS_RECHECK_S)
+                current = self.capture_tree(force_refresh=True)
+                matched, by_id, _ = self._select_matches(current, selector)
             if not matched:
                 raise CommandError("element_not_found", "No element matched the selector.", 404,
                                    details={"selector": selector, "snapshot_id": current["snapshot_id"],
@@ -1275,11 +1368,48 @@ class Automation:
                                details={"element_id": node["id"], "reason": "offscreen"})
         return (left + right) // 2, (top + bottom) // 2, (left, top, right, bottom)
 
+    # States that describe one control's own value. Presence and visibility keep "any match" semantics.
+    _STATE_CHECKS_PER_CONTROL = frozenset({"checked", "unchecked", "selected", "unselected"})
+
+    @staticmethod
+    def _match_chains(matches, by_id):
+        """Group matches into ancestor-descendant chains (a button and its inner label are one chain)."""
+        ids = {n["id"] for n in matches}
+        chains = {}
+        for node in matches:
+            root = node["id"]
+            cur = node.get("parent_id")
+            seen = set()
+            while cur and cur not in seen:
+                seen.add(cur)
+                if cur in ids:
+                    root = cur
+                parent = by_id.get(cur)
+                cur = parent.get("parent_id") if parent else None
+            chains.setdefault(root, []).append(node)
+        return list(chains.values())
+
     def _state_satisfied(self, matches, state, expected, by_id, children_by_id):
         if state == "absent":
             return not matches, {}
         if not matches:
             return False, {"reason": "not_found"}
+        if state in self._STATE_CHECKS_PER_CONTROL or expected:
+            chains = self._match_chains(matches, by_id)
+            if len(chains) > 1:
+                # Distinct controls (two "Ligatures" checkboxes) must all satisfy the condition. Passing when
+                # any one does let an assertion pass for both checked:true and checked:false (macOS report D6).
+                results = [self._chain_satisfied(chain, state, expected, by_id, children_by_id) for chain in chains]
+                if all(ok for ok, _ in results):
+                    return True, {}
+                failing = [chain[0]["id"] for chain, (ok, _) in zip(chains, results) if not ok]
+                return False, {"reason": "not_all_matches", "matched_controls": len(chains),
+                               "failing": failing[:8],
+                               "hint": "Several controls match. Add index or narrow the selector.",
+                               **next(m for ok, m in results if not ok)}
+        return self._chain_satisfied(matches, state, expected, by_id, children_by_id)
+
+    def _chain_satisfied(self, matches, state, expected, by_id, children_by_id):
         last_mismatches = {}
         for node in matches:
             props = node.get("properties", {})
@@ -1356,6 +1486,10 @@ class Automation:
                     force_refresh=force_refresh,
                 )
                 matches, by_id, children_by_id = self._select_matches(snapshot_out, selector)
+                # `index` picks one node, as it does for element.click (macOS report D6).
+                index = params.get("index", (selector or {}).get("index"))
+                if index is not None:
+                    matches = matches[index:index + 1]
 
             if state == "absent" and not matches and snapshot_out["truncated"]:
                 raise CommandError("observation_incomplete", "The tree was truncated and cannot prove absence.", 422,
@@ -1539,6 +1673,16 @@ class Automation:
         if want is not None and before is want:
             return {"toggled": False, "before": before, "after": before, "node": node,
                     "snapshot_id": current["snapshot_id"]}
+        if want is not None and before is None:
+            # A blind click cannot honour a target state: it turned a checked box off for target_state true
+            # (Windows report D4).
+            raise CommandError(
+                "element_not_actionable",
+                "The control does not expose its checked state, so target_state cannot be honoured. "
+                "Use element.click and confirm the result with a screenshot.",
+                422,
+                details={"element_id": node.get("id"), "reason": "state_unreadable", "target_state": want},
+            )
         x, y, _ = self._clipped_center(node)
         self.check_live()
         try_toggle_fn = getattr(self.driver, "try_semantic_toggle", None)
@@ -1588,11 +1732,18 @@ class Automation:
         if after_node:
             ap = after_node.get("properties", {})
             after = ap.get("checked") if ap.get("checked") is not None else ap.get("selected")
+        if want is not None and after is not None and after is not want:
+            raise CommandError(
+                "state_mismatch", "The control did not reach the requested state.", 409,
+                details={"element_id": node.get("id"), "target_state": want, "before": before, "after": after},
+                retryable=False,
+            )
         return {
             "toggled": True,
             "before": before,
             "after": after,
-            "changed": (before is not None and after is not None and before != after) or None,
+            # A readable control that did not move reports changed: false, not null (iOS report D2).
+            "changed": (before != after) if before is not None and after is not None else None,
             "node": after_node,
             "snapshot_id": after_tree["snapshot_id"],
             **({"source": native_source} if native_source else {}),
@@ -1603,6 +1754,15 @@ class Automation:
         before_val = node.get("numeric_value")
         if before_val is None:
             before_val = parse_numeric_value(node.get("value") or node.get("text"))
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+        if desktop and _is_stepper(node):
+            if "percent" in params:
+                raise CommandError("invalid_arguments", "A stepper has no range to set as a percent. Use value or direction.",
+                                   400, details={"field": "params.percent", "reason": "stepper",
+                                                 "element_id": node.get("id")})
+            return self._adjust_stepper(node, current, params, before_val)
+        if "percent" not in params and _is_spin_box(node) and desktop:
+            return self._adjust_spin_box(node, current, params, before_val)
 
         if "percent" in params:
             target_pct = float(params["percent"])
@@ -1630,13 +1790,19 @@ class Automation:
             cur_ratio = (before_val if before_val is not None and 0.0 <= before_val <= 1.0 else 0.5)
             start_x = int(round(left + inset + usable * cur_ratio))
             end_x = int(round(left + inset + usable * (target_pct / 100.0)))
+            # At the ends, release past the track so the slider clamps to its limit. Releasing on the
+            # inset point stopped one pixel short of the maximum (0.9947 for percent 100, macOS report D5).
+            if target_pct >= 100.0:
+                end_x = right - 1
+            elif target_pct <= 0.0:
+                end_x = left
             if abs(end_x - start_x) < 2:
                 start_x = left + width // 2
             self.check_live()
-            self.dispatch("pointer.drag", {
+            self.dispatch("pointer.drag", self._drag_params({
                 "x": start_x, "y": cy, "end_x": end_x, "end_y": cy,
                 "duration_ms": 600, "steps": 60, "hold_ms": 60,
-            })
+            }))
 
         time.sleep(0.15)
         after_tree = self.capture_tree()
@@ -1646,7 +1812,7 @@ class Automation:
             after_val = after_node.get("numeric_value")
             if after_val is None:
                 after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
-        return {
+        result = {
             "method": method,
             "target_percent": round(target_pct, 2),
             "before_value": before_val,
@@ -1654,6 +1820,122 @@ class Automation:
             "node": after_node,
             "snapshot_id": after_tree["snapshot_id"],
         }
+        if before_val is not None and after_val is not None:
+            result["changed"] = after_val != before_val
+        return result
+
+    STEPPER_MAX_CLICKS = 200
+    ALERT_MESSAGE_LIMIT = 2048
+
+    def _stepper_value(self, node_id):
+        tree = self.capture_tree(force_refresh=True)
+        node = next((n for n in tree["nodes"] if n.get("id") == node_id), None)
+        value = None
+        if node:
+            value = node.get("numeric_value")
+            if value is None:
+                value = parse_numeric_value(node.get("value") or node.get("text"))
+        return node, value, tree
+
+    def _adjust_stepper(self, node, current, params, before_val):
+        """Click the upper or lower arrow of a stepper. A stepper is not a range control: dragging it moved
+        the macOS font size from 13 to 9 for `direction: increment` (macOS report D4)."""
+        _, _, (left, top, right, bottom) = self._clipped_center(node, current)
+        cx = (left + right) // 2
+        upper = (cx, top + max(1, (bottom - top) // 4))
+        lower = (cx, bottom - max(1, (bottom - top) // 4) - 1)
+
+        def click(point, count):
+            for _ in range(count):
+                self.check_live()
+                self.dispatch("pointer.click", {"x": point[0], "y": point[1]})
+                time.sleep(0.05)
+
+        node_id = node["id"]
+        if "value" in params:
+            wanted = float(params["value"])
+            if before_val is None:
+                raise CommandError("element_not_actionable", "The stepper exposes no number to step from.", 422,
+                                   details={"element_id": node_id, "reason": "value_unreadable"})
+            if wanted == before_val:
+                return {"method": "click_arrows", "clicks": 0, "before_value": before_val, "after_value": before_val,
+                        "node": node, "snapshot_id": current["snapshot_id"], "value_verification": "verified"}
+            point = upper if wanted > before_val else lower
+            click(point, 1)
+            after_node, after_val, tree = self._stepper_value(node_id)
+            clicks = 1
+            step = abs(after_val - before_val) if after_val is not None else 0
+            if step > 0 and after_val != wanted:
+                remaining = int(round(abs(wanted - after_val) / step))
+                remaining = min(remaining, self.STEPPER_MAX_CLICKS - clicks)
+                click(upper if wanted > after_val else lower, remaining)
+                clicks += remaining
+                after_node, after_val, tree = self._stepper_value(node_id)
+            expected = wanted
+        else:
+            steps = int(params.get("steps", 1))
+            click(upper if params["direction"] == "increment" else lower, steps)
+            clicks = steps
+            after_node, after_val, tree = self._stepper_value(node_id)
+            expected = None
+        result = {"method": "click_arrows", "clicks": clicks, "before_value": before_val, "after_value": after_val,
+                  "node": after_node, "snapshot_id": tree["snapshot_id"]}
+        if after_val is None or before_val is None:
+            result["value_verification"] = "unverified"
+            return result
+        moved_wrong_way = expected is None and (
+            (params["direction"] == "increment" and after_val < before_val)
+            or (params["direction"] == "decrement" and after_val > before_val))
+        if (expected is not None and after_val != expected) or after_val == before_val or moved_wrong_way:
+            raise CommandError(
+                "value_mismatch", "The stepper does not show the requested value.", 409,
+                details={"requested": expected, "direction": params.get("direction"), "before_value": before_val,
+                         "after_value": after_val, "element_id": node_id, "method": "click_arrows",
+                         "clicks": clicks},
+                retryable=False,
+            )
+        result["value_verification"] = "verified"
+        return result
+
+    def _adjust_spin_box(self, node, current, params, before_val):
+        """Set or step a desktop spin box. `value` is the number to show, not a percent, and the
+        box is typed into or stepped with the arrow keys: a pointer drag does nothing to a spin box."""
+        if "value" in params:
+            number = float(params["value"])
+            text = str(int(number)) if number.is_integer() else repr(number)
+            node, _current, _sem = self._activate_for_focus({"id": node["id"]}, resolved=(node, current))
+            time.sleep(0.1)
+            self.dispatch("text.insert", {"text": text, "replace": True, "verify_text": False})
+            method, expected = "type", number
+        else:
+            node, _current, _sem = self._activate_for_focus({"id": node["id"]}, resolved=(node, current))
+            key = "up" if params["direction"] == "increment" else "down"
+            for _ in range(int(params.get("steps", 1))):
+                self.dispatch("keyboard.press", {"keys": [key]})
+            method, expected = "keys", None
+        time.sleep(0.15)
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        after_val = None
+        if after_node:
+            after_val = after_node.get("numeric_value")
+            if after_val is None:
+                after_val = parse_numeric_value(after_node.get("value") or after_node.get("text") or after_node.get("name"))
+        result = {"method": method, "before_value": before_val, "after_value": after_val,
+                  "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if after_val is None:
+            result["value_verification"] = "unverified"
+            return result
+        wanted_change = expected is None or before_val is None or expected != before_val
+        if (expected is not None and after_val != expected) or (wanted_change and before_val is not None and after_val == before_val):
+            raise CommandError(
+                "value_mismatch", "The spin box does not show the requested value.", 409,
+                details={"requested": expected, "direction": params.get("direction"), "before_value": before_val,
+                         "after_value": after_val, "element_id": node.get("id"), "method": method},
+                retryable=False,
+            )
+        result["value_verification"] = "verified"
+        return result
 
     _PASSWORD_PASTE_SETTLE_MAX_S = 0.45
     _PASSWORD_PASTE_FLOOR_S = 0.25
@@ -1791,7 +2073,35 @@ class Automation:
                 self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
-        return {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if after_node is None and "selector" in params:
+            # Positional ids can shift after the edit (macOS report D14): find the control again.
+            base_sel = {k: v for k, v in params["selector"].items() if k not in ("properties", "text", "value")}
+            matched = self._select_matches(after_tree, base_sel)[0] if base_sel else []
+            index = params.get("index", base_sel.get("index"))
+            if index is not None and index < len(matched):
+                after_node = matched[index]
+            elif len(matched) == 1:
+                after_node = matched[0]
+        result = {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if is_password or after_node is None:
+            result["value_verification"] = "unverified"
+            return result
+        shown = after_node.get("value") if after_node.get("value") is not None else after_node.get("text")
+        before_shown = node.get("value") if node.get("value") is not None else node.get("text")
+        if not isinstance(shown, str) or (not shown and not text):
+            result["value_verification"] = "unverified"
+        elif shown.replace("\r\n", "\n") == (text if replace else (before_shown or "") + text) or (
+                replace and shown.strip() == text.strip()):
+            result["value_verification"] = "verified"
+        elif shown == before_shown:
+            # Nothing changed: the control did not take the value (a Win32 combo kept "10", Windows report D6).
+            result["applied"] = False
+            result["value_verification"] = "unchanged"
+            result["value"] = shown[:self.TEXT_READBACK_LIMIT]
+        else:
+            result["value_verification"] = "different"
+            result["value"] = shown[:self.TEXT_READBACK_LIMIT]
+        return result
 
     def _scoped_text(self, name, params):
         verified_replace = getattr(self.driver, "replace_text", None)
@@ -1824,6 +2134,11 @@ class Automation:
         pasted_text = str(clean.get("text", "")) if name in ("text.insert", "text.replace") else ""
         if is_password and pasted_text:
             clean["_sensitive"] = True
+        text_mode = None if is_password else self._desktop_text_mode(name, params)
+        before_field = None
+        if text_mode and _is_editable_node(node):
+            before_value = self._field_value(node)
+            before_field = (node["id"], before_value) if before_value is not None else None
         paste_consumed = False
         try:
             res = self.driver.execute(name, clean)
@@ -1832,7 +2147,131 @@ class Automation:
         finally:
             if is_password:
                 self._clear_password_clipboard_after_paste(node, pasted_text, paste_consumed=paste_consumed)
+        if is_password and self._desktop_text_mode(name, params):
+            res = {**(res or {}), "text_verification": "unverified"}
+        elif text_mode:
+            res = self._verify_desktop_text(text_mode, params, res, before_field, node_id=node.get("id"))
         return res
+
+    # Desktop text read-back (#92). The desktop driver clears and replaces with the platform select-all chord,
+    # which some controls bind differently (the X11 Tk Entry moves the caret instead). The field is read back
+    # from the accessibility tree so a clear or replace that left old text fails instead of reporting success.
+    TEXT_READBACK_LIMIT = 2000
+    TEXT_READBACK_TIMEOUT_S = 1.0
+
+    def _desktop_text_mode(self, name, params):
+        if getattr(self.session, "target", None) not in ("linux", "windows", "macos"):
+            return None
+        if params.get("verify_text", True) is False or params.get("_sensitive"):
+            return None
+        if name == "text.clear":
+            return "clear"
+        if name == "text.replace" or (name == "text.insert" and params.get("replace")):
+            return "replace" if str(params.get("text", "")) else "clear"
+        return None
+
+    @staticmethod
+    def _field_value(node):
+        value = node.get("value")
+        if value is None:
+            value = node.get("text")
+        return value if isinstance(value, str) else None
+
+    def _read_field(self, node_id=None):
+        """The target (or focused) editable field as (id, value), or None when it cannot be read back.
+
+        Password fields, values at the tree's read limit and trees without a focused editable answer None.
+        """
+        try:
+            tree = self.capture_tree(force_refresh=True, _record_history=False)
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        nodes = tree.get("nodes") or []
+        node = next((n for n in nodes if node_id is not None and n.get("id") == node_id), None)
+        if node is None or not _is_editable_node(node):
+            editable = [n for n in nodes if _is_editable_node(n)]
+            focused_id = tree.get("focused_element_id")
+            node = (next((n for n in editable if focused_id is not None and n.get("id") == focused_id), None)
+                    or next((n for n in editable if (n.get("properties") or {}).get("focused")), None))
+        if node is None or (node.get("properties") or {}).get("password"):
+            return None
+        value = self._field_value(node)
+        if value is None or len(value) >= self.TEXT_READBACK_LIMIT:
+            return None
+        return node.get("id"), value
+
+    def _await_field(self, node_id, done):
+        deadline = time.monotonic() + self.TEXT_READBACK_TIMEOUT_S
+        while True:
+            field = self._read_field(node_id)
+            if field is None or done(field[1]) or time.monotonic() >= deadline:
+                return field
+            time.sleep(0.15)
+
+    def _clear_by_line_selection(self, value):
+        """Select the whole value without the select-all chord, then delete it."""
+        mac = getattr(self.session, "target", None) == "macos"
+        if mac:
+            steps = (["meta", "up"], ["meta", "shift", "down"])
+        elif "\n" in value or "\r" in value:
+            steps = (["ctrl", "home"], ["ctrl", "shift", "end"])
+        else:
+            steps = (["home"], ["shift", "end"])
+        for keys in (*steps, ["backspace"]):
+            self.driver.execute("keyboard.press", {"keys": keys})
+        time.sleep(0.1)
+
+    def _verify_desktop_text(self, mode, params, result, before_field, node_id=None):
+        result = dict(result or {})
+        expected = "" if mode == "clear" else str(params.get("text", ""))
+
+        def matches(value):
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+            return value == expected or ("\n" in expected and value == expected.replace("\n", ""))
+
+        node_id = node_id if node_id is not None else (before_field[0] if before_field else None)
+        before = before_field[1] if before_field else None
+        after = self._await_field(node_id, matches)
+        if after is None:
+            result["text_verification"] = "unverified"
+            return result
+        node_id, value = after
+        if mode == "clear" and value == "":
+            # A field that read empty before may be one whose value the platform does not expose.
+            result["text_verification"] = "verified" if before else "unverified"
+            return result
+        if mode == "replace" and matches(value):
+            result["text_verification"] = "verified"
+            return result
+        if mode == "replace" and value == "" and not before:
+            result["text_verification"] = "unverified"
+            return result
+        # The select-all chord did not select the old text: it is still there (clear), or the new text was
+        # inserted next to it (replace). Select it by line instead and retry once.
+        if mode == "clear" or (expected and expected in value):
+            self._clear_by_line_selection(value)
+            if mode == "replace":
+                self.driver.execute("text.insert", {"text": expected})
+            retry = self._await_field(node_id, matches)
+            if retry is not None and (matches(retry[1]) if mode == "replace" else retry[1] == ""):
+                result["text_verification"] = "verified"
+                result["text_fallback"] = "line_selection"
+                return result
+            if retry is not None:
+                value = retry[1]
+        if mode == "clear":
+            reason, message = "not_cleared", "The field still holds text after the clear."
+        elif before is not None and value == before:
+            reason, message = "unchanged", "The field did not change; the replacement text reached no field."
+        else:
+            reason, message = "different", (
+                "The field does not hold the replacement text. Pass verify_text: false for a field that reformats its input.")
+        raise CommandError(
+            "text_mismatch", message, 409,
+            details={"requested": expected[:256], "field_value": value[:256], "field": str(node_id)[:256],
+                     "method": "desktop", "reason": reason},
+            retryable=False,
+        )
 
     def perform_element_action(self, params):
         action = params["action"]
@@ -1866,6 +2305,12 @@ class Automation:
             getattr(self.session, "target", None) in ("macos", "windows", "linux")
             and "pointer.scroll" in self.capabilities()
         )
+
+    def _drag_params(self, params):
+        """Leaves out the `steps` hint for a driver that interpolates gestures itself (x86sim refuses it)."""
+        if getattr(self.driver, "controls_gesture_interpolation", False) is True:
+            return {key: value for key, value in params.items() if key != "steps"}
+        return params
 
     def _scroll_inside_bounds(self, bounds, direction, distance=0.65, duration_ms=400, *, target_point=None):
         width, height = self.session.size
@@ -1918,6 +2363,12 @@ class Automation:
                 "start": [start_x, start_y],
                 "end": [end_x, end_y],
             }
+        if getattr(self.driver, "controls_gesture_interpolation", False) is True:
+            # A held drag would pick an item up instead of scrolling the list.
+            self.dispatch("pointer.swipe", {
+                "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y, "duration_ms": duration_ms,
+            })
+            return {"method": "swipe", "start": [start_x, start_y], "end": [end_x, end_y]}
         self.dispatch("pointer.drag", {
             "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y,
             "duration_ms": duration_ms, "steps": 30,
@@ -1925,7 +2376,7 @@ class Automation:
         return {"method": "drag", "start": [start_x, start_y], "end": [end_x, end_y]}
 
     def scroll_element(self, params):
-        if "id" in params or "selector" in params:
+        if "id" in params or "selector" in params or "ref" in params:
             node, current = self._resolve_target_node(params, require_actionable=False)
             bounds = self._effective_scroll_bounds(current, node, node)
             if not node.get("bounds"):
@@ -2177,7 +2628,7 @@ class Automation:
         }
         if "hold_ms" in params:
             drag_params["hold_ms"] = params["hold_ms"]
-        return self.dispatch("pointer.drag", drag_params)
+        return self.dispatch("pointer.drag", self._drag_params(drag_params))
 
     @staticmethod
     def _rect_contains_point(rect, x, y, *, pad=0):
@@ -2277,11 +2728,25 @@ class Automation:
         nodes = snapshot["nodes"]
         windows = snapshot.get("windows", [])
         by_id, children_by_id = build_index(nodes)
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+
+        def _role(n):
+            # AT-SPI trees keep native role names ("label", "push button"); compare canonical ones. A name that
+            # is already canonical stays (UI Automation's static "text" is not the AT-SPI "text" entry).
+            role = n.get("role")
+            if not desktop or role in ("text", "heading", "button", "menuitem", "alert", "dialog", "sheet", "popover"):
+                return role
+            return normalize_desktop_role(role)
+
+        desktop_target = getattr(self.session, "target", None) in ("linux", "windows", "macos")
 
         def _is_modal_node(n):
             return (
-                (n.get("role") in ("alert", "popover", "sheet", "dialog")
-                 or n.get("properties", {}).get("modal") is True)
+                (_role(n) in ("alert", "popover", "sheet", "dialog")
+                 or n.get("properties", {}).get("modal") is True
+                 # macOS names system prompt windows (UserNotificationCenter) "alert".
+                 or (desktop_target and _role(n) == "window"
+                     and str(n.get("label") or n.get("name") or "").strip().lower() == "alert"))
                 and not n.get("occluded")
             )
 
@@ -2313,7 +2778,14 @@ class Automation:
 
         inferred_dialog = False
         w, h = self.session.size
-        if not modal_node and not modal_win and nodes and w > 0 and h > 0:
+        if not modal_node and not modal_win and getattr(self.session, "target", None) == "android":
+            modal_node = self._android_alert_dialog_root(nodes, by_id)
+            inferred_dialog = modal_node is not None
+        # A floating root means a dialog over a phone screen. On a desktop every window that is not maximized
+        # floats, so the Settings window was reported as a dialog (macOS report D10). Desktop modals are marked
+        # by role or `properties.modal` instead.
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+        if not modal_node and not modal_win and nodes and w > 0 and h > 0 and not desktop:
             root_b = nodes[0].get("bounds")
             if (
                 root_b and root_b["x"] >= 20 and root_b["y"] >= 40
@@ -2372,7 +2844,7 @@ class Automation:
         buttons = []
         seen_btn_labels = set()
         for n in scope_nodes:
-            if not (n.get("role") in ("button", "menuitem") or n.get("properties", {}).get("clickable")):
+            if not (_role(n) in ("button", "menuitem") or n.get("properties", {}).get("clickable")):
                 continue
             if not n.get("visible"):
                 continue
@@ -2383,22 +2855,34 @@ class Automation:
             if key in seen_btn_labels:
                 continue
             seen_btn_labels.add(key)
-            buttons.append({
+            button = {
                 "id": n["id"], "label": lbl,
                 "enabled": n.get("enabled", True), "bounds": n.get("bounds"),
-            })
+            }
+            if n.get("resource_id") in _ANDROID_DIALOG_BUTTONS:
+                button["kind"] = _ANDROID_DIALOG_BUTTONS[n["resource_id"]]
+            buttons.append(button)
         btn_label_set = {b["label"] for b in buttons}
         texts = []
         seen_texts = set()
         for n in scope_nodes:
-            if n.get("role") not in ("text", "statictext", "heading") or not n.get("visible"):
+            if _role(n) not in ("text", "statictext", "heading") or not n.get("visible"):
                 continue
             txt = unified_label(n.get("label"), n.get("name"), n.get("text"))
             if not txt or txt in btn_label_set or txt in seen_texts:
                 continue
             seen_texts.add(txt)
             texts.append(txt)
-        kind = ("dialog" if inferred_dialog else (modal_node.get("role") if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
+        kind = ("dialog" if inferred_dialog else (_role(modal_node) if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
+        if not desktop and kind == "group":
+            # An iOS presented layer (a UIKit page sheet) is a plain group flagged modal (iOS report D5).
+            kind = "sheet"
+        if desktop and modal_node and not inferred_dialog:
+            # A desktop message box names itself ("Save File") and holds its message in a label.
+            own = unified_label(modal_node.get("label"), modal_node.get("name"), modal_node.get("text"))
+            if (own and own not in texts and own not in btn_label_set
+                    and own.strip().lower() not in ("alert", "dialog", "window")):
+                texts.insert(0, own)
         has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close", "dismiss popup") for b in buttons)
 
         # Compute union bounds across modal_node, modal_win, and all visible non-backdrop modal content
@@ -2440,7 +2924,8 @@ class Automation:
             "present": True,
             "type": kind,
             "title": texts[0] if texts else (modal_win.get("title") if modal_win else ""),
-            "message": " ".join(texts[1:]) if len(texts) > 1 else "",
+            # A sheet can hold a whole list (467 rows in Wikipedia's language picker): keep the message bounded.
+            "message": " ".join(texts[1:])[:self.ALERT_MESSAGE_LIMIT] if len(texts) > 1 else "",
             "buttons": buttons,
             "has_cancel": has_cancel,
             "modal_cancel": "present" if has_cancel else "absent",
@@ -2451,6 +2936,31 @@ class Automation:
             "owner_app": (modal_node.get("owner_app") if modal_node else "") or (modal_win.get("owner_app") if modal_win else ""),
             "snapshot_id": snapshot["snapshot_id"],
         }
+
+    @staticmethod
+    def _android_alert_dialog_root(nodes, by_id):
+        """The root of an app-drawn Android AlertDialog, or None.
+
+        Android draws an app's AlertDialog in an ordinary application window, so neither the window type nor a
+        node role marks it modal. Its layout does: framework button ids android:id/button1..3 next to the
+        dialog's title, message or panel ids, in one window. Bottom sheets and in-page buttons use app ids.
+        """
+        buttons = [n for n in nodes if n.get("resource_id") in _ANDROID_DIALOG_BUTTONS
+                   and n.get("visible", True) and not n.get("occluded")]
+        if not buttons:
+            return None
+        window_id = buttons[-1].get("window_id")
+        if not any(n.get("window_id") == window_id and str(n.get("resource_id") or "").endswith(_ANDROID_DIALOG_MARKERS)
+                   for n in nodes):
+            return None
+        root, seen = buttons[-1], set()
+        while root.get("parent_id") and root["parent_id"] not in seen:
+            seen.add(root["parent_id"])
+            parent = by_id.get(root["parent_id"])
+            if parent is None or parent.get("window_id") != window_id:
+                break
+            root = parent
+        return root
 
     def handle_alert(self, name, params):
         info = self._inspect_alert()
@@ -2474,11 +2984,18 @@ class Automation:
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
                     break
+        if chosen is None and not explicit and name in ("alert.accept", "alert.deny"):
+            # An Android AlertDialog names its buttons in the app's words ("EXIT", "Later"); its framework ids
+            # still say which one is positive and which negative.
+            kind = "positive" if name == "alert.accept" else "negative"
+            chosen = next((b for b in buttons if b.get("kind") == kind and b["enabled"]), None)
         elif name == "alert.dismiss":
             for cand in ("Cancel", "Close", "Dismiss", "Done", "Dismiss popup"):
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
                     break
+            if chosen is None:
+                chosen = next((b for b in buttons if b.get("kind") == "negative" and b["enabled"]), None)
             if chosen is None and info.get("outside_tap_point"):
                 pt = info["outside_tap_point"]
                 self.dispatch("pointer.click", {"x": pt["x"], "y": pt["y"]})

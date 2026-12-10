@@ -1,0 +1,38 @@
+# Two independent sessions held in one job, driven together through a manifest.
+name: Two-seat session group
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  group:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check out the matching ui-test-actions clients
+        uses: actions/checkout@v4
+        with:
+          repository: ui-test-actions/ui-test-actions
+          ref: v5
+          path: .uita
+          persist-credentials: false
+      - name: Start the two apps
+        run: bash ci/start-two-seats.sh               # e.g. boot two emulators or two x86sim devices
+      - uses: ui-test-actions/ui-test-actions/group@v5
+        with:
+          transport: local
+          duration-minutes: '20'
+          devices: |
+            [
+              {"name": "seat_a", "target": "android", "device": "emulator-5554", "app_ids": "com.example.chat"},
+              {"name": "seat_b", "target": "android", "device": "emulator-5556", "app_ids": "com.example.chat"}
+            ]
+          run-command: |
+            python3 .uita/ui.py --sessions "$UI_TEST_SESSIONS_MANIFEST" sessions
+            python3 tests/run_two_seats.py "$UI_TEST_SESSIONS_MANIFEST"

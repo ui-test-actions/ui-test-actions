@@ -64,6 +64,8 @@ MAC_KEYS = {
 }
 WINDOWS_KEYS = {"meta": "winleft", "menu": "apps", "printscreen": "printscreen"}
 MODIFIERS = ("ctrl", "alt", "shift", "meta")
+LINUX_EMPTY_TREE_RETRIES = 3
+LINUX_EMPTY_TREE_WAIT_S = 0.3
 
 
 def os_command(*args, timeout=12, input_data=None, env=None, read=True):
@@ -190,36 +192,110 @@ class DesktopDriver:
                 return {"windows": self._ui_windows()}
             case "ui.active_window":
                 wins = self._ui_windows()
-                active = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
-                return {"window": active}
+                return {"window": next((w for w in wins if w.get("active")), None)}
             case "ui.active_application":
                 wins = self._ui_windows()
-                active = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
-                return {"owner_app": active["title"] if active else "", "pid": active["pid"] if active else None,
-                        "window_id": active["id"] if active else None}
+                active = next((w for w in wins if w.get("active")), None)
+                if active is not None:
+                    return {"owner_app": active["owner_app"], "pid": active["pid"], "window_id": active["id"]}
+                pid = self._foreground_pid()
+                return {"owner_app": self._process_name(pid) if pid else "", "pid": pid, "window_id": None}
             case "device.info":
                 return self.device_info()
-            case "windows.focus" | "windows.move_resize" | "windows.close":
+            case "windows.close":
+                return self._close_window(params)
+            case "windows.focus" | "windows.move_resize":
                 return self.window_action(command, params) or {}
         return {}
 
+    WINDOW_CLOSE_WAIT_S = 2.0
+
+    def _close_window(self, params):
+        """Ask a window to close and report whether it did. An app can keep a window open (an unsaved
+        document asks first, a sheet blocks it), so a sent close request alone is not success (macOS D11)."""
+        window_id = params["id"]
+        self.window_action("windows.close", params)
+        deadline = time.monotonic() + self.WINDOW_CLOSE_WAIT_S
+        while True:
+            time.sleep(0.15)
+            still = next((w for w in self._ui_windows() if w["id"] == window_id), None)
+            if still is None:
+                return {"closed": True, "window_id": window_id}
+            if time.monotonic() >= deadline:
+                break
+        result = {"closed": False, "window_id": window_id, "reason": "still_open",
+                  "hint": "The app kept the window open. Look for a prompt with alert.present or a screenshot."}
+        if still.get("blocked"):
+            result["blocked"] = True
+        return result
+
+    def _foreground(self):
+        """Return (window_id, pid) of the foreground window, either part None when it cannot be read."""
+        try:
+            if self.win:
+                return self.win.foreground()
+            if self.ax:
+                return self.ax.foreground()
+            # The session installs xdotool and wmctrl, not xprop. xdotool reads _NET_ACTIVE_WINDOW in decimal.
+            listing = os_command("xdotool", "getactivewindow", timeout=2).decode("ascii", "replace").strip()
+            return (f"0x{int(listing):08x}" if listing.isdigit() and int(listing) else None), None
+        except Exception:
+            return None, None
+
+    def _foreground_pid(self):
+        window_id, pid = self._foreground()
+        if pid is None and window_id is not None:
+            pid = next((w.get("process_id") for w in self.windows() if _same_window_id(w["id"], window_id)), None)
+        return pid
+
+    def _process_name(self, pid):
+        cache = self.__dict__.setdefault("_process_names", {})
+        if not pid:
+            return ""
+        if pid not in cache:
+            name = ""
+            try:
+                if self.win:
+                    name = self.win.process_name(pid)
+                elif self.ax:
+                    name = self.ax.process_name(pid)
+                else:
+                    name = Path(f"/proc/{int(pid)}/comm").read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                name = ""
+            if len(cache) > 256:
+                cache.clear()
+            cache[pid] = name
+        return cache[pid]
+
     def _ui_windows(self):
+        """Describe the top-level windows. `owner_app` is the application name and only the foreground window is
+        `active` and `focused`. They used to be the pid and the last window listed (macOS D2, Windows D8)."""
         wins = self.windows()
+        fg_id, fg_pid = self._foreground()
         result = []
         for idx, win in enumerate(wins):
+            pid = win.get("process_id")
+            active = fg_id is not None and _same_window_id(win["id"], fg_id)
             result.append({
                 "id": win["id"],
                 "title": win.get("title", ""),
-                "owner_app": str(win.get("process_id", "")),
-                "pid": win.get("process_id"),
+                "owner_app": win.get("owner_app") or self._process_name(pid) or str(pid or ""),
+                "pid": pid,
                 "type": "application",
                 "bounds": win.get("bounds"),
                 "z_order": idx,
-                "active": idx == len(wins) - 1,
-                "focused": idx == len(wins) - 1,
-                "modal": False,
+                "active": active,
+                "focused": active,
+                "modal": bool(win.get("modal")),
+                "blocked": bool(win.get("blocked")),
                 "dismissible": True,
             })
+        if fg_id is None and fg_pid is not None:
+            # macOS can name the frontmost app before its focused window: mark that app's first window.
+            first = next((w for w in result if w["pid"] == fg_pid), None)
+            if first is not None:
+                first["active"] = first["focused"] = True
         return result
 
     def device_info(self):
@@ -499,19 +575,20 @@ class DesktopDriver:
             return self.win.windows()
         if self.ax:
             return self.ax.windows()
-        listing = os_command("wmctrl", "-lpG").decode("utf-8", errors="replace")
+        listing = os_command("wmctrl", "-lpGx").decode("utf-8", errors="replace")
         result = []
         for row in listing.splitlines():
-            values = row.split(maxsplit=8)
-            if len(values) >= 8:
-                window_id, _desktop, pid, x, y, width, height, _host, *title = values
-                if int(pid) <= 0:
-                    # Some clients omit _NET_WM_PID; their X11 window remains addressable.
-                    pid = "0"
-                result.append({
-                    "id": window_id, "process_id": int(pid), "title": title[0] if title else "",
+            values = row.split(maxsplit=9)
+            if len(values) >= 9:
+                window_id, _desktop, pid, x, y, width, height, wm_class, _host, *title = values
+                window = {
+                    "id": window_id, "process_id": max(int(pid), 0), "title": title[0] if title else "",
                     "bounds": box(x, y, width, height),
-                })
+                }
+                if int(pid) <= 0 and wm_class != "N/A":
+                    # Some clients (Tk) omit _NET_WM_PID: name the app by its WM_CLASS class instead.
+                    window["owner_app"] = wm_class.rsplit(".", 1)[-1]
+                result.append(window)
         return result
 
     def window_action(self, command, params):
@@ -532,6 +609,11 @@ class DesktopDriver:
         else:
             values = ",".join(str(params[key]) for key in ("x", "y", "width", "height"))
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
+            # The window manager places the frame, so the client area it reports can be offset by the
+            # decorations (Openbox: +1, +20). Answer the geometry it ended at.
+            time.sleep(0.15)
+            moved = next((window for window in self.windows() if window["id"] == window_id), None)
+            return {"window_id": window_id, "bounds": moved["bounds"]} if moved else {"window_id": window_id}
         return {}
 
     @staticmethod
@@ -842,23 +924,30 @@ class DesktopDriver:
                         "Bundle jdk.accessibility and enable Java Access Bridge (`jabswitch -enable`) for full semantics."
                     )
         elif self.ax:
-            data = self.ax.tree(limit=limit)
+            data = self.ax.tree(limit=limit, window_id=params.get("window_id"))
             if (
                 os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0"
                 and isinstance(data, dict)
                 and _find_macos_host_network_prompt_deny_button(data.get("nodes") or ()) is not None
             ):
                 if dismiss_macos_host_network_prompt(ax=self.ax, driver=self, nodes=data.get("nodes")):
-                    data = self.ax.tree(limit=limit)
+                    data = self.ax.tree(limit=limit, window_id=params.get("window_id"))
             t1 = time.monotonic()
             engine = "macos_ax"
         else:
-            data = self._query_line_worker(
-                "_linux_worker",
-                ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
-                limit,
-                timeout=12.0,
-            )
+            # Right after an app maps its window, the accessibility registry can still list no application,
+            # and the worker answers an empty tree. An empty desktop is never the real state of a session,
+            # so read it again briefly before answering (Linux report D6).
+            for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
+                data = self._query_line_worker(
+                    "_linux_worker",
+                    ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                    limit,
+                    timeout=12.0,
+                )
+                if data is None or not isinstance(data, dict) or data.get("nodes") or attempt == LINUX_EMPTY_TREE_RETRIES:
+                    break
+                time.sleep(LINUX_EMPTY_TREE_WAIT_S)
             if data is not None:
                 t1 = time.monotonic()
                 engine = "linux_atspi_worker"
@@ -881,6 +970,18 @@ class DesktopDriver:
                 "cache_hit": False,
             }
         return data
+
+
+def _same_window_id(a, b):
+    """Compare window ids, treating X11 and Windows hex ids with different zero padding as equal."""
+    if a == b:
+        return True
+    try:
+        if str(a).lower().startswith("0x") and str(b).lower().startswith("0x"):
+            return int(str(a), 16) == int(str(b), 16)
+    except ValueError:
+        pass
+    return False
 
 
 class WindowsDesktop:
@@ -911,6 +1012,13 @@ class WindowsDesktop:
             (self.user, "GetForegroundWindow", wt.HWND),
             (self.user, "MoveWindow", wt.BOOL, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.BOOL),
             (self.user, "PostMessageW", wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM),
+            (self.user, "GetWindow", wt.HWND, wt.HWND, wt.UINT),
+            (self.user, "GetAncestor", wt.HWND, wt.HWND, wt.UINT),
+            (self.user, "IsWindowEnabled", wt.BOOL, wt.HWND),
+            (self.memory, "OpenProcess", wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD),
+            (self.memory, "QueryFullProcessImageNameW", wt.BOOL, wt.HANDLE, wt.DWORD, wt.LPWSTR,
+             ctypes.POINTER(wt.DWORD)),
+            (self.memory, "CloseHandle", wt.BOOL, wt.HANDLE),
             (self.user, "mouse_event", None, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t),
             (self.memory, "GetModuleHandleW", wt.HMODULE, wt.LPCWSTR),
             (self.memory, "GlobalAlloc", wt.HGLOBAL, wt.UINT, ctypes.c_size_t),
@@ -1027,14 +1135,48 @@ class WindowsDesktop:
                 return True
             pid = wintypes.DWORD()
             self.user.GetWindowThreadProcessId(window, ctypes.byref(pid))
-            result.append({
+            # A modal dialog disables the window that owns it (MessageBox, a Save prompt).
+            owner = self.user.GetWindow(window, 4)  # GW_OWNER
+            modal = bool(owner) and not self.user.IsWindowEnabled(owner)
+            entry = {
                 "id": f"0x{window:x}", "title": title.value, "process_id": pid.value,
                 "bounds": box(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top),
-            })
+                "modal": modal,
+            }
+            if modal:
+                entry["owner_id"] = f"0x{owner:x}"
+            result.append(entry)
             return len(result) < 100
 
         self.user.EnumWindows(collect, 0)
+        blocked = {w["owner_id"] for w in result if w.get("owner_id")}
+        for w in result:
+            if w["id"] in blocked:
+                w["blocked"] = True
         return result
+
+    def foreground(self):
+        hwnd = self.user.GetForegroundWindow()
+        if not hwnd:
+            return None, None
+        root = self.user.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
+        pid = wintypes.DWORD(0)
+        self.user.GetWindowThreadProcessId(root, ctypes.byref(pid))
+        return f"0x{root:x}", (int(pid.value) or None)
+
+    def process_name(self, pid):
+        handle = self.memory.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if not self.memory.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return ""
+            name = buffer.value.replace("/", "\\").rsplit("\\", 1)[-1]
+            return name[:-4] if name.lower().endswith(".exe") else name
+        finally:
+            self.memory.CloseHandle(handle)
 
     def window_action(self, command, params):
         window_id = params["id"]
@@ -1065,83 +1207,287 @@ class WindowsDesktop:
         return {}
 
 
-WINDOWS_TREE = r"""
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+WINDOWS_TREE_CORE = r"""
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $elementType = [System.Windows.Automation.AutomationElement]
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $desktop = $elementType::RootElement
-$root = $elementType::FocusedElement
-while ($root) {
-    $parent = $walker.GetParent($root)
-    if (-not $parent -or [System.Windows.Automation.Automation]::Compare($parent, $desktop)) { break }
-    $root = $parent
-}
-$nodes = [System.Collections.Generic.List[object]]::new()
-$queue = [System.Collections.Queue]::new()
-if ($root) { $queue.Enqueue(@($root, $null)) }
-$limit = 300
-$truncated = $false
-while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
-    $pair = $queue.Dequeue()
-    $element = $pair[0]
-    $parentId = $pair[1]
-    try {
-        $current = $element.Current
-        $role = $current.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
-        $rect = $current.BoundingRectangle
-        $bounds = $null
-        if (-not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
-            $bounds = @{x = [int]$rect.X; y = [int]$rect.Y; width = [int]$rect.Width; height = [int]$rect.Height}
-        }
-        $name = [string]$current.Name
-        $value = ''
-        if ($current.IsPassword) {
-            $name = ''
-        } else {
-            try {
-                $pattern = $null
-                if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-                    $value = [string]$pattern.Current.Value
-                } elseif ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
-                    $value = [string]$pattern.DocumentRange.GetText(2048)
-                }
-            } catch {}
-        }
-        if ($value.Length -gt 2048) { $value = $value.Substring(0, 2048) }
-        if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
-        $identity = $element.GetRuntimeId() -join '.'
-        $nodeId = "win:$($current.ProcessId):$identity"
-        $node = @{
-            id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
-            enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
-        }
-        if ($current.IsPassword) { $node.properties = @{ password = $true } }
-        $nodes.Add($node)
-        if (-not $current.IsPassword) {
-            $child = $walker.GetFirstChild($element)
-            while ($child -and $nodes.Count + $queue.Count -lt $limit) {
-                $queue.Enqueue(@($child, $nodeId))
-                $child = $walker.GetNextSibling($child)
+# The managed UIA client has no proxies for classic Win32 controls: a Button, Edit or Static is a bare "pane" with
+# no state, and menus and list rows are missing (Windows report D3, D5, D9, D10). MSAA (oleacc) describes them.
+$msaa = $false
+try {
+    Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Accessibility;
+public static class UitaMsaa {
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IAccessible acc);
+    [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible parent, int start, int count, [Out] object[] children, out int obtained);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    static Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+    public class Item { public int Role; public int State; public string Name = ""; public string Value = ""; public int X; public int Y; public int W; public int H; public int ChildId; }
+    static IAccessible FromWindow(long hwnd, uint objid) {
+        IAccessible acc;
+        try { return AccessibleObjectFromWindow(new IntPtr(hwnd), objid, ref iid, out acc) == 0 ? acc : null; } catch { return null; }
+    }
+    static Item Describe(IAccessible acc, object child) {
+        var item = new Item();
+        try { object role = acc.get_accRole(child); if (role is int) item.Role = (int)role; } catch {}
+        try { object state = acc.get_accState(child); if (state is int) item.State = (int)state; } catch {}
+        try { item.Name = acc.get_accName(child) ?? ""; } catch {}
+        try { item.Value = acc.get_accValue(child) ?? ""; } catch {}
+        try { int x, y, w, h; acc.accLocation(out x, out y, out w, out h, child); item.X = x; item.Y = y; item.W = w; item.H = h; } catch {}
+        return item;
+    }
+    public static Item Self(long hwnd) {
+        var acc = FromWindow(hwnd, 0xFFFFFFFC);
+        return acc == null ? null : Describe(acc, 0);
+    }
+    // Rows, tabs and menu items are simple MSAA children of their control, not windows that UIA walks.
+    public static List<Item> Children(long hwnd, bool menuBar, bool objects, int limit) {
+        var result = new List<Item>();
+        var acc = FromWindow(hwnd, menuBar ? 0xFFFFFFFD : 0xFFFFFFFC);
+        if (acc == null) return result;
+        int count = 0;
+        try { count = Math.Min(acc.accChildCount, limit); } catch { return result; }
+        if (count <= 0) return result;
+        var children = new object[count];
+        int got;
+        try { if (AccessibleChildren(acc, 0, count, children, out got) != 0) return result; } catch { return result; }
+        for (int i = 0; i < got && result.Count < limit; i++) {
+            if (children[i] is int) {
+                var item = Describe(acc, children[i]);
+                item.ChildId = (int)children[i];
+                result.Add(item);
+            } else if (objects && children[i] is IAccessible) {
+                // A menu entry that opens a submenu is a child object, not a simple child id.
+                var item = Describe((IAccessible)children[i], 0);
+                item.ChildId = i + 1;
+                result.Add(item);
             }
-            if ($child) { $truncated = $true }
         }
-    } catch [System.Windows.Automation.ElementNotAvailableException] {}
+        return result;
+    }
+    public static long Foreground() {
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero) return 0;
+        var root = GetAncestor(hwnd, 2);
+        return (root == IntPtr.Zero ? hwnd : root).ToInt64();
+    }
 }
-ConvertTo-Json -InputObject @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)} -Depth 5 -Compress
+'@
+    $msaa = $true
+} catch {}
+$msaaRoles = @{
+    2 = 'menubar'; 9 = 'window'; 11 = 'menu'; 12 = 'menuitem'; 18 = 'dialog'; 20 = 'group'; 22 = 'toolbar'; 23 = 'statusbar'
+    24 = 'table'; 25 = 'columnheader'; 28 = 'row'; 29 = 'cell'; 30 = 'link'; 33 = 'list'; 34 = 'listitem'; 35 = 'tree'
+    36 = 'treeitem'; 37 = 'tabitem'; 41 = 'text'; 42 = 'edit'; 43 = 'button'; 44 = 'checkbox'; 45 = 'radiobutton'
+    46 = 'combobox'; 48 = 'progressbar'; 51 = 'slider'; 52 = 'spinner'; 56 = 'splitbutton'; 57 = 'button'; 60 = 'tab'
+    62 = 'button'
+}
+$msaaContainers = @('list', 'tree', 'tab', 'toolbar', 'statusbar', 'menu', 'table')
+function Get-MsaaState($node, [int]$state, [string]$role) {
+    $props = @{}
+    if ($node.properties) { $props = $node.properties }
+    if ($role -eq 'checkbox' -or $role -eq 'radiobutton') {
+        $props.checkable = $true
+        $props.checked = [bool]($state -band 0x10)
+    }
+    if ($state -band 0x2) { $props.selected = $true }
+    if ($state -band 0x4) { $props.focused = $true }
+    if ($state -band 0x200) { $props.expanded = $true } elseif ($state -band 0x400) { $props.expanded = $false }
+    if ($role -eq 'edit' -and -not ($state -band 0x40)) { $props.editable = $true }
+    if ($props.Count -gt 0) { $node.properties = $props }
+    if ($state -band 0x1) { $node.enabled = $false }
+}
+function Add-MsaaItems($nodes, [long]$hwnd, [bool]$menuBar, [string]$parentId, [int]$room, [bool]$objects = $false) {
+    if ($room -le 0) { return }
+    foreach ($item in [UitaMsaa]::Children($hwnd, $menuBar, ($menuBar -or $objects), [Math]::Min($room, 400))) {
+        $role = $msaaRoles[$item.Role]
+        if (-not $role) { $role = 'pane' }
+        $bounds = $null
+        if ($item.W -gt 0 -and $item.H -gt 0) { $bounds = @{x = $item.X; y = $item.Y; width = $item.W; height = $item.H} }
+        $child = @{
+            id = "$parentId.m$($item.ChildId)"; parent_id = $parentId; role = $role; name = [string]$item.Name
+            text = [string]$item.Value; enabled = $true; visible = -not ($item.State -band 0x8000) -and $bounds -ne $null
+            bounds = $bounds; source = 'msaa'
+        }
+        Get-MsaaState $child $item.State $role
+        $nodes.Add($child)
+    }
+}
+function Get-UitaTree([int]$limit) {
+    $nodes = [System.Collections.Generic.List[object]]::new()
+    $queue = [System.Collections.Queue]::new()
+    $truncated = $false
+    $root = $null
+    # Start from the foreground window. Climbing from the focused element reached the desktop while a menu was open.
+    if ($msaa) {
+        try {
+            $fg = [UitaMsaa]::Foreground()
+            if ($fg -ne 0) { $root = $elementType::FromHandle([IntPtr]$fg) }
+        } catch { $root = $null }
+    }
+    if (-not $root) { $root = $elementType::FocusedElement }
+    while ($root) {
+        $parent = $walker.GetParent($root)
+        if (-not $parent -or [System.Windows.Automation.Automation]::Compare($parent, $desktop)) { break }
+        $root = $parent
+    }
+    $roots = @()
+    if ($root) { $roots += $root }
+    if ($root -and $msaa) {
+        # An open popup menu is a top-level #32768 window of its own.
+        try {
+            $rootPid = $root.Current.ProcessId
+            $cond = [System.Windows.Automation.PropertyCondition]::new($elementType::ClassNameProperty, '#32768')
+            foreach ($menu in $desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)) {
+                if ($menu.Current.ProcessId -eq $rootPid -and -not $menu.Current.IsOffscreen) { $roots += $menu }
+            }
+        } catch {}
+    }
+    foreach ($r in $roots) { $queue.Enqueue(@($r, $null)) }
+    $first = $true
+    try {
+    while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
+        $pair = $queue.Dequeue()
+        $element = $pair[0]
+        $parentId = $pair[1]
+        try {
+            $current = $element.Current
+            $role = $current.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
+            $rect = $current.BoundingRectangle
+            $bounds = $null
+            if (-not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
+                $bounds = @{x = [int]$rect.X; y = [int]$rect.Y; width = [int]$rect.Width; height = [int]$rect.Height}
+            }
+            $name = [string]$current.Name
+            $value = ''
+            $hwnd = [long]$current.NativeWindowHandle
+            $item = $null
+            $editable = $false
+            if ($msaa -and $hwnd -ne 0 -and $role -eq 'pane') {
+                $item = [UitaMsaa]::Self($hwnd)
+                if ($item -and $msaaRoles[$item.Role]) {
+                    $role = $msaaRoles[$item.Role]
+                    if ($role -eq 'edit') {
+                        # MSAA names an edit box by its label; its content is the value. UIA gave the content as the name.
+                        $name = [string]$item.Name
+                        if (-not ($item.State -band 0x20000000)) { $value = [string]$item.Value }
+                    }
+                } else { $item = $null }
+            }
+            $isPassword = $current.IsPassword -or ($item -and ($item.State -band 0x20000000))
+            if ($isPassword) {
+                $name = ''
+                $value = ''
+            } elseif (-not $item) {
+                try {
+                    $pattern = $null
+                    if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+                        $value = [string]$pattern.Current.Value
+                        $editable = -not $pattern.Current.IsReadOnly -and ($role -eq 'edit' -or $role -eq 'document' -or $role -eq 'combobox')
+                    } elseif ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+                        $value = [string]$pattern.DocumentRange.GetText(2048)
+                    }
+                } catch {}
+            }
+            if ($value.Length -gt 2048) { $value = $value.Substring(0, 2048) }
+            if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
+            $identity = $element.GetRuntimeId() -join '.'
+            $nodeId = "win:$($current.ProcessId):$identity"
+            $node = @{
+                id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
+                enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
+            }
+            if ($current.IsPassword) { $node.properties = @{ password = $true } }
+            elseif ($isPassword) { $node.properties = @{ password = $true } }
+            if ($item -and -not $isPassword) {
+                Get-MsaaState $node $item.State $role
+            } elseif (-not $isPassword) {
+                $props = @{}
+                if ($current.HasKeyboardFocus) { $props.focused = $true }
+                if ($editable) { $props.editable = $true }
+                if ($role -eq 'pane' -and $name) {
+                    # A named pane that can be invoked is a button. Task dialog buttons (Notepad's save prompt) expose
+                    # no pattern to the managed client, so a small, focusable, named leaf pane counts as one as well.
+                    try {
+                        $pattern = $null
+                        $invokable = $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)
+                        if (-not $invokable -and $current.IsKeyboardFocusable -and $bounds -and $bounds.height -le 48 -and -not $walker.GetFirstChild($element)) {
+                            $invokable = $true
+                        }
+                        if ($invokable) {
+                            $node.role = 'button'
+                            $props.clickable = $true
+                        }
+                    } catch {}
+                }
+                try {
+                    $pattern = $null
+                    if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+                        $toggle = [string]$pattern.Current.ToggleState
+                        $props.checkable = $true
+                        if ($toggle -eq 'On') { $props.checked = $true } elseif ($toggle -eq 'Off') { $props.checked = $false }
+                    }
+                    if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+                        $props.selected = [bool]$pattern.Current.IsSelected
+                    }
+                    if ($element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) {
+                        $state = [string]$pattern.Current.ExpandCollapseState
+                        if ($state -eq 'Expanded') { $props.expanded = $true } elseif ($state -eq 'Collapsed') { $props.expanded = $false }
+                    }
+                    if ($role -eq 'window' -and $element.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$pattern)) {
+                        if ($pattern.Current.IsModal) { $props.modal = $true }
+                    }
+                } catch {}
+                if ($props.Count -gt 0) { $node.properties = $props }
+            }
+            $nodes.Add($node)
+            if ($msaa -and $hwnd -ne 0 -and -not $isPassword) {
+                if ($first -and $current.FrameworkId -eq 'Win32') {
+                    $bar = @{ id = "$nodeId.menubar"; parent_id = $nodeId; role = 'menubar'; name = ''; text = ''; enabled = $true; visible = $true; bounds = $null; source = 'msaa' }
+                    $before = $nodes.Count
+                    $nodes.Add($bar)
+                    Add-MsaaItems $nodes $hwnd $true $bar.id ($limit - $nodes.Count)
+                    if ($nodes.Count -eq $before + 1) { $nodes.RemoveAt($before) }
+                }
+                if ($item -and $msaaContainers -contains $role) {
+                    Add-MsaaItems $nodes $hwnd $false $nodeId ($limit - $nodes.Count) ($role -eq 'menu')
+                }
+            }
+            $first = $false
+            if (-not $isPassword) {
+                $child = $walker.GetFirstChild($element)
+                while ($child -and $nodes.Count + $queue.Count -lt $limit) {
+                    $queue.Enqueue(@($child, $nodeId))
+                    $child = $walker.GetNextSibling($child)
+                }
+                if ($child) { $truncated = $true }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+    } catch { $truncated = $true }
+    if ($nodes.Count -gt $limit) { $nodes.RemoveRange($limit, $nodes.Count - $limit); $truncated = $true }
+    return @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)}
+}
+"""
+
+WINDOWS_TREE = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+""" + WINDOWS_TREE_CORE + r"""
+ConvertTo-Json -InputObject (Get-UitaTree 300) -Depth 5 -Compress
 """
 
 WINDOWS_TREE_SERVER = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-$elementType = [System.Windows.Automation.AutomationElement]
-$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-$desktop = $elementType::RootElement
+""" + WINDOWS_TREE_CORE + r"""
 [Console]::Out.WriteLine('READY')
 [Console]::Out.Flush()
 while ($true) {
@@ -1153,65 +1499,12 @@ while ($true) {
     if ($trimmed -match '^SNAPSHOT\s+(\d+)$') {
         $limit = [Math]::Max(1, [Math]::Min([int]$Matches[1], 2500))
     }
-    $nodes = [System.Collections.Generic.List[object]]::new()
-    $queue = [System.Collections.Queue]::new()
-    $truncated = $false
     try {
-        $root = $elementType::FocusedElement
-        while ($root) {
-            $parent = $walker.GetParent($root)
-            if (-not $parent -or [System.Windows.Automation.Automation]::Compare($parent, $desktop)) { break }
-            $root = $parent
-        }
-        if ($root) { $queue.Enqueue(@($root, $null)) }
-        while ($queue.Count -gt 0 -and $nodes.Count -lt $limit) {
-            $pair = $queue.Dequeue()
-            $element = $pair[0]
-            $parentId = $pair[1]
-            try {
-                $current = $element.Current
-                $role = $current.ControlType.ProgrammaticName.Split('.')[-1].ToLowerInvariant()
-                $rect = $current.BoundingRectangle
-                $bounds = $null
-                if (-not $rect.IsEmpty -and $rect.Width -gt 0 -and $rect.Height -gt 0) {
-                    $bounds = @{x = [int]$rect.X; y = [int]$rect.Y; width = [int]$rect.Width; height = [int]$rect.Height}
-                }
-                $name = [string]$current.Name
-                $value = ''
-                if ($current.IsPassword) {
-                    $name = ''
-                } else {
-                    try {
-                        $pattern = $null
-                        if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-                            $value = [string]$pattern.Current.Value
-                        } elseif ($element.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
-                            $value = [string]$pattern.DocumentRange.GetText(2048)
-                        }
-                    } catch {}
-                }
-                if ($value.Length -gt 2048) { $value = $value.Substring(0, 2048) }
-                if ($name.Length -gt 512) { $name = $name.Substring(0, 512) }
-                $identity = $element.GetRuntimeId() -join '.'
-                $nodeId = "win:$($current.ProcessId):$identity"
-                $node = @{
-                    id = $nodeId; parent_id = $parentId; role = $role; name = $name; text = $value
-                    enabled = $current.IsEnabled; visible = -not $current.IsOffscreen; bounds = $bounds
-                }
-                if ($current.IsPassword) { $node.properties = @{ password = $true } }
-                $nodes.Add($node)
-                if (-not $current.IsPassword) {
-                    $child = $walker.GetFirstChild($element)
-                    while ($child -and $nodes.Count + $queue.Count -lt $limit) {
-                        $queue.Enqueue(@($child, $nodeId))
-                        $child = $walker.GetNextSibling($child)
-                    }
-                    if ($child) { $truncated = $true }
-                }
-            } catch [System.Windows.Automation.ElementNotAvailableException] {}
-        }
-    } catch {}
-    $out = ConvertTo-Json -InputObject @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)} -Depth 5 -Compress
+        $result = Get-UitaTree $limit
+    } catch {
+        $result = @{nodes = @(); truncated = $false}
+    }
+    $out = ConvertTo-Json -InputObject $result -Depth 5 -Compress
     [Console]::Out.WriteLine($out)
     [Console]::Out.Flush()
 }
@@ -1379,12 +1672,21 @@ class MacAccessibility:
         y2 = min(a[3], b[3])
         return (x1, y1, x2, y2)
 
-    def tree(self, limit=600, *, pid=None):
+    def tree(self, limit=600, *, pid=None, window_id=None):
         from collections import deque
 
         limit = max(1, min(int(limit or 600), 2500))
         with self.objc.autorelease_pool():
             owner_app = ""
+            requested_window = None
+            if window_id is not None and pid is None:
+                # A window from ui.windows can belong to an app behind the frontmost one (macOS report D3).
+                known = self.known_windows.get(window_id)
+                if known is not None:
+                    pid, requested_window = known
+                else:
+                    match = re.fullmatch(r"mac:(\d+):[0-9a-f]+", str(window_id))
+                    pid = int(match.group(1)) if match else None
             if pid is None:
                 readings = self._frontmost_readings()
                 pid = readings["pid"]
@@ -1406,7 +1708,7 @@ class MacAccessibility:
             app = self.app(pid)
             if not owner_app:
                 owner_app = self.string(app, "AXTitle", 256)
-            root = self.value(app, "AXFocusedWindow") or self.value(app, "AXMainWindow")
+            root = requested_window or self.value(app, "AXFocusedWindow") or self.value(app, "AXMainWindow")
             if root is None:
                 app_wins = self.value(app, "AXWindows") or ()
                 root = app_wins[0] if len(app_wins) > 0 else app
@@ -1415,12 +1717,21 @@ class MacAccessibility:
             seen = {}
             self._element_seen(root, seen)
             queue = deque([(None, "0", root, None)])
+            # The menu bar belongs to the app, not the window, so the walk from the window never reached it and no
+            # menu or menu item could be found (macOS report D1). It is read after the window, with only open
+            # menus expanded, so a closed menu bar costs its top-level items only.
+            pending_roots = []
+            menubar = self.value(app, "AXMenuBar")
+            if menubar is not None and not self._element_seen(menubar, seen):
+                pending_roots.append((None, "m", menubar, None))
             pressable = {}
             nodes = []
             truncated = False
             popup_or_root_roles = ("window", "sheet", "dialog", "popover", "menu", "menuitem")
             try:
-                while queue and len(nodes) < limit and time.monotonic() < deadline:
+                while (queue or pending_roots) and len(nodes) < limit and time.monotonic() < deadline:
+                    if not queue:
+                        queue.append(pending_roots.pop(0))
                     parent_id, key, item, clip_rect = queue.popleft()
                     role = self.string(item, "AXRole", 128)
                     role_norm = role.removeprefix("AX").lower()
@@ -1477,6 +1788,9 @@ class MacAccessibility:
                         if aid:
                             node["resource_id"] = aid
                             node["accessibility_id"] = aid
+                    if role == "AXWindow" and (subrole == "AXSystemDialog" or self.value(item, "AXModal")):
+                        # An NSAlert or app-modal panel: alert.present reads this (macOS report D10).
+                        node["properties"] = {"modal": True}
                     if secure:
                         node["properties"] = {"password": True}
                     elif role in MAC_CHECKABLE_ROLES:
@@ -1502,8 +1816,15 @@ class MacAccessibility:
                         elif role_norm == "scrollarea":
                             child_clip = self._intersect_rects(clip_rect, own_rect)
 
-                    if not secure:
+                    in_menu_bar = key == "m" or key.startswith("m.")
+                    if in_menu_bar and role in ("AXMenuBarItem", "AXMenuItem") and not self.value(item, "AXSelected"):
+                        # A closed menu: its items exist in AX but are not on screen.
+                        raw_children = ()
+                    elif not secure:
                         raw_children = self._iter_children(item, role)
+                    else:
+                        raw_children = ()
+                    if raw_children:
                         child_idx = 0
                         for child in raw_children:
                             if child is None or self._element_seen(child, seen):
@@ -1520,7 +1841,7 @@ class MacAccessibility:
             kept = {k: v for k, v in getattr(self, "_pressable", {}).items() if not k.startswith(prefix)}
             kept.update(pressable)
             self._pressable = kept
-            return {"nodes": nodes, "truncated": truncated or bool(queue)}
+            return {"nodes": nodes, "truncated": truncated or bool(queue) or bool(pending_roots)}
 
     def press_checkable(self, node, settle_s=None):
         """Press a checkbox or radio button from the latest tree through AXPress and report its value change.
@@ -1651,11 +1972,37 @@ class MacAccessibility:
                         continue
                     identifier = f"mac:{pid}:{hash(window) & 0xffffffffffffffff:x}"
                     self.known_windows[identifier] = (pid, window)
+                    sheets = self.value(window, "AXSheets") or ()
+                    has_sheet = len(sheets) > 0 or any(
+                        self.value(child, "AXRole") == "AXSheet" for child in (self.value(window, "AXChildren") or ()))
                     result.append({
                         "id": identifier, "process_id": pid, "title": self.string(window, "AXTitle", 512),
-                        "bounds": self.bounds(window),
+                        "bounds": self.bounds(window), "owner_app": self.process_name(pid),
+                        "modal": bool(self.value(window, "AXModal")),
+                        # A sheet blocks its window: close and input wait for the sheet (macOS D11).
+                        "blocked": has_sheet,
                     })
         return result
+
+    def process_name(self, pid):
+        try:
+            running = self.appkit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+            if running is not None:
+                return str(running.localizedName() or running.bundleIdentifier() or "")
+        except Exception:
+            pass
+        return ""
+
+    def foreground(self):
+        """The frontmost app's focused window, with the id `windows()` gives it."""
+        with self.objc.autorelease_pool():
+            pid = self._frontmost_readings().get("pid")
+            if pid is None:
+                return None, None
+            window = self.value(self.app(pid), "AXFocusedWindow")
+            if window is None:
+                return None, pid
+            return f"mac:{pid}:{hash(window) & 0xffffffffffffffff:x}", pid
 
     def set_dimensions(self, window, name, kind, coordinates):
         value = self.native.AXValueCreate(kind, ctypes.byref(coordinates))

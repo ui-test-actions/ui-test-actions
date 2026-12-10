@@ -2,6 +2,44 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.4.0] - 2026-12-10
+
+Fixes from driving real apps (Windows, macOS, Linux desktop, the iOS Simulator and iOS on Linux through x86Sim) with external agents through Live View, plus agent skill packages. Each fix has a regression test in `tests/test_real_app_findings.py`, `tests/test_real_app_findings_desktop.py` or `tests/test_real_app_findings_ios.py`.
+
+### Added
+- **Agent skills (`skills/`):** `ui-test-actions-drive-session` (driving a live session: snapshots, refs, verified actions, platform specifics, a session-token script) and `ui-test-actions-ci-sessions` (starting sessions from CI: a decision tree, transports, workflow templates for every target, `fetch-connection.sh`). Linked from `README.md` and `docs/README.md`.
+- **Windows Win32 controls through MSAA (#108):** classic controls report their roles and checked, selected, focused and expanded state, edit labels and values, menus, list, tab and status items. UI Automation pattern state is read, and the walk starts at the foreground window and includes open popup menus.
+- **macOS app menu bar (#111):** the menu bar is in the tree, open menus are expanded, and `window_id` walks that window's own app.
+- **Steppers and spin boxes:** `element.adjust` clicks a macOS stepper's arrows and verifies the value (#104). It types into a desktop spin box or presses its arrows, and reads the box back (#98).
+- **iOS (AXe) sheets (#113):** a UIKit page or form sheet is a modal. Controls under it answer `422 behind_modal`, and `alert.present` reports `type: sheet` with its title, a message bounded to 2048 characters, and its buttons.
+- **Android app-drawn dialogs (#95):** `AlertDialog`s are alerts (`type: dialog`) with positive and negative buttons.
+- **`element.scroll` by `ref` (#120):** a `ref` names the container, like `id` + `snapshot_id` or `selector`.
+- **x86Sim icons (#119):** home-screen, dock and folder icons are interactive and get refs.
+
+### Changed
+- **Stale refs (#94):** an unpinned ref from an older snapshot answers `409 stale_snapshot` instead of `404 element_not_found`.
+- **Assertions (#103):** `element.assert` and `element.wait` honour `index`. A `checked`, `unchecked`, `selected` or `unselected` state and every `expected` check must hold for every distinct matching control; otherwise they fail with `mismatches.reason: not_all_matches`.
+- **Toggles (#109, #115):** `element.toggle` with `target_state` refuses an unreadable control (`422 state_unreadable`) instead of flipping it, answers `409 state_mismatch` when it ends in the wrong state, and reports `changed: false` for a readable control that did not move. `element.set_value` reads the value back (`value_verification`) and finds a moved node again.
+- **Text (#92):** desktop `text.clear`, `text.replace` and `replace: true` read the field back, fall back to selecting the line, and answer `409 text_mismatch` or `unverified`.
+- **Windows (#105, #106):** `ui.windows`, `ui.active_window` and `ui.active_application` report the real `owner_app`, mark only the foreground window `active`, and report `modal` and `blocked` on Windows and macOS. `windows.close` waits and answers `closed: true`, or `closed: false` with `still_open` and `blocked`.
+- **Desktop `alert.present` (#110):** only modal or dialog windows are reported; ordinary windows are no longer inferred to be dialogs. Windows message boxes are found.
+- **x86Sim transports (#117):** the x86Sim backend accepts only `transport: local` or `private` and refuses any other transport at startup, before the guest boots.
+- **x86Sim gestures (#118):** scrolls are swipes (`method: swipe`) and drags are sent without the `steps` hint, so `element.scroll`, `scroll_into_view`, `scroll_to_start`/`scroll_to_end`, `element.drag` and slider `element.adjust` work instead of answering `400`.
+- **Python client (#112, #114):** `ClientError` text names the schema field and reason (`HTTP 400 (invalid_arguments: params.keys[1] invalid_pattern)`). A recovered read whose ledger entry failed raises `ClientError` with the ledger's HTTP status instead of returning `ok: false`.
+
+### Fixed
+- **Android orientation (#91):** `device.orientation` reports the rotated viewport only after the frame follows the rotation.
+- **Selector misses (#93):** a miss is confirmed against a freshly read tree before `404 element_not_found`.
+- **Desktop `window_id` (#97):** a `window_id` from `ui.windows` scopes the tree instead of returning an empty success.
+- **Linux (#99, #100, #101):** an empty AT-SPI tree is read again before answering; `alert.present` reads a message box's title and message; `windows.move_resize` answers the bounds the window ended at. The active window and Tk application names are reported correctly.
+- **Compact snapshots (#107):** text is printed in pre-order, so indentation matches the hierarchy on macOS and Windows.
+- **Session dependencies (#121):** a package pip installs into a new user site is importable in the same process, so the first x86Sim session no longer fails to import Pillow.
+
+### Documentation
+- Android key names, `pointer.swipe` parameters, the `element.find` response and `window_id` forms (#96); key names, `screenshot.capture` region and `base64`, reference targeting, null bounds and chain matches (#112); `text.insert` `unverified` also covers keys that reached no field (#116); the x86Sim `local`/`private` transport rule (#117).
+
+---
+
 ## [v5.3.0] - 2026-12-10
 
 ### Added

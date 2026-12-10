@@ -1,0 +1,4 @@
+{
+  "desktop": {"connection": "live-ui/connection.json", "token_file": "tokens/desktop.token"},
+  "android": {"connection": "live-android/connection.json", "token_file": "tokens/android.token"}
+}

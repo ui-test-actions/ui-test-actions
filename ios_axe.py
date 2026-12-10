@@ -306,6 +306,7 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
             queue.extend((f"{identifier}.{idx}", identifier, child, window_id, owner_app)
                          for idx, child in enumerate(item["children"]))
 
+    _mark_presented_layers(nodes, (width, height))
     top_level_windows = [w for w in windows if str(w.get("id", "")).startswith("ios:win:")]
     if len(top_level_windows) > 1 and any(w.get("modal") for w in top_level_windows):
         annotate_modal_occlusion(nodes, top_level_windows)
@@ -315,6 +316,45 @@ def source_tree(roots, viewport, limit=2500, *, pid_map=None, include_hidden=Tru
     if focused_id is not None:
         result["focused_element_id"] = focused_id
     return result
+
+
+def _mark_presented_layers(nodes, viewport):
+    """UIKit adds a presented view controller (a page or form sheet, a popover, a modal) as a later full-screen
+    sibling of the presenting view, directly under the window. AXe reports both as plain groups and keeps the
+    presenting view's controls visible, so `element.click` by selector tapped through an open sheet onto
+    whatever lay over the hidden control, and `alert.present` missed the sheet (iOS report D4, D5).
+    Under each window node (a child of an application root), the last of two or more full-screen children is
+    marked modal when it shows content; annotate_modal_occlusion then occludes the layers beneath it.
+    Deeper full-screen overlays, such as a floating toolbar container, are not presentations."""
+    width, height = viewport or (0, 0)
+    if not width or not height or not nodes:
+        return
+    children = {}
+    for node in nodes:
+        children.setdefault(node.get("parent_id"), []).append(node)
+
+    def full_screen(node):
+        box = node.get("raw_bounds") or {}
+        return (abs(box.get("x", 1e9)) <= 1 and abs(box.get("y", 1e9)) <= 1
+                and box.get("width", 0) >= width - 1 and box.get("height", 0) >= height - 1)
+
+    def shows_content(node):
+        stack = list(children.get(node["id"], ()))
+        while stack:
+            item = stack.pop()
+            if item.get("role") == "keyboard":
+                return False
+            if item.get("visible") and item.get("role") not in ("group", "application") and (
+                    item.get("name") or (item.get("properties") or {}).get("clickable")):
+                return True
+            stack.extend(children.get(item["id"], ()))
+        return False
+
+    for root in children.get(None, ()):
+        for window in children.get(root["id"], ()):
+            layers = [child for child in children.get(window["id"], ()) if full_screen(child)]
+            if len(layers) >= 2 and shows_content(layers[-1]):
+                layers[-1].setdefault("properties", {})["modal"] = True
 
 
 MASK_CHARACTERS = frozenset("•●∙*")

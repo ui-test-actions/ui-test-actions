@@ -71,7 +71,7 @@ inputs:
     description: Optional direct private/VPN remote physical iOS host IP for PC-free portable-pairing testing
     default: ''
   ios-backend:
-    description: iOS backend selection (auto, native, hybrid, xctest, or x86sim on Linux)
+    description: iOS backend selection (auto, native, hybrid, xctest, or x86sim on Linux; x86sim needs transport local or private)
     default: auto
   ios-x86sim-path:
     description: Optional path or binary name for the Linux x86Sim CLI when using ios-backend=x86sim

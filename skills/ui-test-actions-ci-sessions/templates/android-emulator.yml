@@ -1,0 +1,55 @@
+# Live Android emulator session (API 35, x86_64, KVM) on ubuntu-24.04.
+name: Live Android session
+on:
+  workflow_dispatch:
+    inputs:
+      token_sha256:
+        description: SHA-256 digest of the locally generated session token
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the APK
+        run: ./gradlew :app:assembleDebug            # adjust for your project
+      - name: Boot the emulator
+        shell: bash
+        run: |
+          sudo chmod a+rw /dev/kvm
+          image='system-images;android-35;google_apis;x86_64'
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" emulator "$image" 'platforms;android-35' 'build-tools;35.0.0'
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avds"; mkdir -p "$ANDROID_AVD_HOME"
+          adb start-server
+          echo no | "$tools/avdmanager" create avd --force --name ci --package "$image" --path "$ANDROID_AVD_HOME/ci.avd"
+          "$ANDROID_HOME/emulator/emulator" -avd ci -port 5554 -no-window -no-audio -no-snapshot \
+            -no-boot-anim -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 360 bash -c 'until [[ "$(adb -s emulator-5554 shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done' \
+            || { cat emulator.log; exit 1; }
+          adb -s emulator-5554 shell input keyevent KEYCODE_WAKEUP
+          adb -s emulator-5554 shell wm dismiss-keyguard
+      - uses: ui-test-actions/ui-test-actions@v5
+        with:
+          target: android
+          device: emulator-5554
+          token-sha256: ${{ inputs.token_sha256 }}
+          duration-minutes: '60'
+          live-view: 'true'
+          app-ids: com.example.app
+          app-installs: '{"com.example.app":"app/build/outputs/apk/debug/app-debug.apk"}'
+          launch: |
+            adb -s emulator-5554 install -r app/build/outputs/apk/debug/app-debug.apk
+            adb -s emulator-5554 shell am start -W -n com.example.app/.MainActivity
+          ready: adb -s emulator-5554 shell dumpsys activity activities | grep -q 'ResumedActivity.*com.example.app'

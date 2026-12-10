@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ui-test-actions": {
+      "command": "python3",
+      "args": [
+        "/absolute/path/to/ui-test-actions/mcp_server.py",
+        "--sessions", "/absolute/private/path/sessions.json",
+        "--output-root", "/absolute/private/path/ui-evidence"
+      ]
+    }
+  }
+}

@@ -20,6 +20,8 @@ _GENERIC_RES_ID_RE = re.compile(r"^[A-Za-z0-9_.]+:id/[A-Za-z0-9_.-]+$")
 INTERACTIVE_ROLES = frozenset({
     "button", "switch", "checkbox", "radio", "slider", "tab", "textbox",
     "menuitem", "combobox", "link", "chip",
+    # Desktop drivers keep native role names: macOS menu bar items and popup buttons, Windows MSAA controls.
+    "menubaritem", "popupbutton", "radiobutton", "tabitem", "splitbutton", "menubutton",
 })
 SCROLL_ROLES = frozenset({"scrollarea", "list", "webview"})
 STRUCTURAL_CONTAINER_ROLES = frozenset({
@@ -147,6 +149,38 @@ def _in_viewport(bounds: dict | None, viewport: tuple[int, int] | None) -> str:
     if x >= vw:
         return "right"
     return "visible"
+
+
+def _preorder(kept_nodes: list[tuple], by_id: dict) -> list[tuple]:
+    """Order kept nodes depth-first under their nearest kept ancestor, keeping sibling order."""
+    kept_by_id = {entry[0]["id"]: entry for entry in kept_nodes}
+    children: dict[str | None, list[str]] = {}
+    for entry in kept_nodes:
+        node = entry[0]
+        anchor = None
+        cur = node.get("parent_id")
+        seen = {node["id"]}
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in kept_by_id:
+                anchor = cur
+                break
+            parent = by_id.get(cur)
+            cur = parent.get("parent_id") if parent else None
+        children.setdefault(anchor, []).append(node["id"])
+    ordered: list[tuple] = []
+    stack = list(reversed(children.get(None, [])))
+    visited: set[str] = set()
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        ordered.append(kept_by_id[nid])
+        stack.extend(reversed(children.get(nid, [])))
+    if len(ordered) != len(kept_nodes):
+        ordered.extend(entry for entry in kept_nodes if entry[0]["id"] not in visited)
+    return ordered
 
 
 def _compute_depths(nodes: list[dict]) -> dict[str, int]:
@@ -312,6 +346,10 @@ def build_compact_snapshot(
 
         kept_nodes.append((n, lbl, val, interactive, scrollable))
         kept_ids.add(nid)
+
+    # The indented text reads as a tree only in pre-order. macOS AX and Windows UIA trees arrive breadth-first,
+    # which printed children after all of their parent's siblings, under the wrong parent (macOS report D8).
+    kept_nodes = _preorder(kept_nodes, by_id)
 
     # 4. Recompute compacted display depths and assign stable/dense @eN refs
     display_depths = {}
@@ -921,6 +959,11 @@ class SnapshotHistory:
                 raise KeyError("no_active_snapshot")
         nid = entry["ref_to_node_id"].get(body)
         if not nid:
+            if pinned_gen is None:
+                # An unpinned ref that an older retained snapshot minted is stale, not missing (#94).
+                for older in reversed(self._entries.values()):
+                    if older is not entry and body in older["ref_to_node_id"]:
+                        raise KeyError(f"ref_from_older_snapshot:{body}:{older['generation']}")
             raise LookupError(f"ref_not_found:{body}")
         node = next((n for n in entry["raw"]["nodes"] if n.get("id") == nid), None)
         if node is None:

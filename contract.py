@@ -194,7 +194,7 @@ COMMANDS = {
                        verify_focus=BOOLEAN, verify_text=BOOLEAN, **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
     "text.replace": obj(("text",), text=TEXT, method=TEXT_METHOD, verify_focus=BOOLEAN, verify_text=BOOLEAN,
                         **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
-    "text.clear": obj(**ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
+    "text.clear": obj(verify_text=BOOLEAN, **ELEMENT_TARGET_FIELDS, **POST_ACTION_FIELDS),
     "clipboard.get": obj(),
     "clipboard.set": obj(("text",), text=TEXT),
 

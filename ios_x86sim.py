@@ -106,6 +106,10 @@ def _native_metadata(element):
 
 
 class X86Sim:
+    # x86sim interpolates touch gestures itself and refuses a `steps` hint, and its drag holds before it moves
+    # (a drag-and-drop gesture). Automation scrolls here with pointer.swipe and sends drags without `steps`.
+    controls_gesture_interpolation = True
+
     def __init__(self, executable, device, app_ids):
         path = shutil.which(executable)
         if path is None:
@@ -412,7 +416,8 @@ class X86Sim:
                 properties["editable"] = True
             elif role == "adjustable":
                 properties["adjustable"] = True
-            elif role == "key":
+            elif role == "key" or role == "icon" and layer.lower() != "status":
+                # Home-screen, dock and folder icons open their app when tapped; status-bar icons do nothing.
                 properties["clickable"] = True
             if node["focused"]:
                 properties["focused"] = True

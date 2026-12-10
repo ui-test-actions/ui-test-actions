@@ -138,6 +138,31 @@ class AndroidDriverTest(unittest.TestCase):
         ])
 
 
+    def test_orientation_reports_the_rotated_frame_not_the_one_before_it(self):
+        # Issue #91: the display can report the new rotation while the framebuffer still has the old size.
+        def frame(width, height):
+            return b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", width, height)
+
+        self.driver.legacy.capture.side_effect = [frame(320, 640), frame(320, 640), frame(640, 320)]
+        rotations = iter(["portrait", "landscape", "landscape"])
+        with patch.object(self.driver, "_android_display_rotation", side_effect=lambda: next(rotations)), \
+                patch("mobile_driver.time.sleep"):
+            result = self.driver.execute("device.orientation", {"orientation": "landscape", "wait_settled_ms": 3000})
+        self.assertEqual(result, {"orientation": "landscape", "viewport": [640, 320], "verified": True})
+
+    def test_orientation_does_not_capture_before_the_rotation_is_confirmed(self):
+        self.driver.legacy.capture.side_effect = [
+            b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 320, 640),
+            b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 640, 320),
+        ]
+        rotations = iter(["portrait", "portrait", "landscape"])
+        with patch.object(self.driver, "_android_display_rotation", side_effect=lambda: next(rotations)), \
+                patch("mobile_driver.time.sleep"):
+            result = self.driver.execute("device.orientation", {"orientation": "landscape", "wait_settled_ms": 3000})
+        self.assertEqual(result["viewport"], [640, 320])
+        self.assertEqual(self.driver.legacy.capture.call_count, 2)
+
+
 class UnicodeTest(unittest.TestCase):
     text = "العربية English ٢٠٢٦،\n🙂"
 

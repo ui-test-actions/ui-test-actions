@@ -103,7 +103,7 @@ The official Tailscale Action currently installs on hosted Linux. If you already
 
 ### Same-runner access
 
-When only a process on the runner needs UI access, use `local`. A process elsewhere cannot reach a GitHub runner using its advertised loopback URL. Start the observer before the action because the action holds its caller's step open. The [hosted transport workflow](../.github/workflows/transports.yml) includes a working Bash example with a background observer and a private bearer generated in that job.
+When only a process on the runner needs UI access, use `local`. The Linux `x86Sim` iOS backend (`ios-backend: x86sim`) accepts only `local` and `private`, and refuses a public tunnel at startup. A process elsewhere cannot reach a GitHub runner using its advertised loopback URL. Start the observer before the action because the action holds its caller's step open. The [hosted transport workflow](../.github/workflows/transports.yml) includes a working Bash example with a background observer and a private bearer generated in that job.
 
 ```yaml
 - uses: ui-test-actions/ui-test-actions@v4.2.1

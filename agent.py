@@ -308,14 +308,33 @@ class ClientError(Exception):
         err = payload.get("error", {}) if isinstance(payload, dict) else {}
         if isinstance(err, dict):
             self.code = err.get("code")
+            self.message = err.get("message")
             self.details = err.get("details")
             self.retryable = err.get("retryable")
             self.retry_after_ms = err.get("retry_after_ms")
         else:
             self.code = None
+            self.message = None
             self.details = None
             self.retryable = None
             self.retry_after_ms = None
+
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9_.\[\]-]{1,80}")
+
+
+def _error_summary(status, code, payload):
+    """`HTTP 400 (invalid_arguments: params.id incomplete_reference)`. Only the schema field and reason are shown:
+    they are identifiers, and the message stays on `ClientError.message` (macOS report D7)."""
+    err = payload.get("error") if isinstance(payload, dict) else None
+    details = err.get("details") if isinstance(err, dict) else None
+    hints = []
+    if isinstance(details, dict):
+        for key in ("field", "reason"):
+            value = details.get(key)
+            if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value):
+                hints.append(value)
+    return f"HTTP {status} ({code}: {' '.join(hints)})" if hints else f"HTTP {status} ({code})"
 
 
 class Client:
@@ -436,7 +455,7 @@ class Client:
                         "code": "session_disconnected",
                         "message": "The tunnel origin is unreachable (HTTP 530).",
                     }}
-                raise ClientError(f"HTTP {error.code} ({code})", error.code, error_payload) from None
+                raise ClientError(_error_summary(error.code, code, error_payload), error.code, error_payload) from None
             except (URLError, TimeoutError, HTTPException, ConnectionError) as error:
                 if body is not None:
                     raise uncertain_action(body=body) from None
@@ -578,7 +597,14 @@ class Client:
             except ClientError as error:
                 if error.code == "action_outcome_unknown" and path == "/v2/action" and command in RECOVERABLE_READS:
                     recovered = self.recover_read(current_body)
+                    if recovered is not None and recovered["ok"] is False:
+                        # A failed read raises like any other failure. It used to come back as {"ok": false} with no
+                        # result, and callers that read ["result"] failed with KeyError (iOS report D9).
+                        status = recovered.pop("http_status", None) or 500
+                        code = recovered["error"].get("code") if isinstance(recovered.get("error"), dict) else None
+                        raise ClientError(_error_summary(status, code, recovered), status, recovered) from None
                     if recovered is not None:
+                        recovered.pop("http_status", None)
                         return recovered
                 if can_retry_transient and attempt + 1 < max_attempts:
                     err_obj = (error.payload or {}).get("error") if isinstance(error.payload, dict) else None
@@ -616,6 +642,8 @@ class Client:
                     outcome["result"] = entry.get("result", {})
                 else:
                     outcome["error"] = entry.get("error") or {"code": "driver_error", "message": "The command failed."}
+                    if isinstance(entry.get("http_status"), int):
+                        outcome["http_status"] = entry["http_status"]
                 return outcome
             if state != "running" or time.monotonic() >= deadline:
                 return None
