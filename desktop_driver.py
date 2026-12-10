@@ -64,6 +64,8 @@ MAC_KEYS = {
 }
 WINDOWS_KEYS = {"meta": "winleft", "menu": "apps", "printscreen": "printscreen"}
 MODIFIERS = ("ctrl", "alt", "shift", "meta")
+LINUX_EMPTY_TREE_RETRIES = 3
+LINUX_EMPTY_TREE_WAIT_S = 0.3
 
 
 def os_command(*args, timeout=12, input_data=None, env=None, read=True):
@@ -532,6 +534,11 @@ class DesktopDriver:
         else:
             values = ",".join(str(params[key]) for key in ("x", "y", "width", "height"))
             os_command("wmctrl", "-ir", window_id, "-e", "0," + values, read=False)
+            # The window manager places the frame, so the client area it reports can be offset by the
+            # decorations (Openbox: +1, +20). Answer the geometry it ended at.
+            time.sleep(0.15)
+            moved = next((window for window in self.windows() if window["id"] == window_id), None)
+            return {"window_id": window_id, "bounds": moved["bounds"]} if moved else {"window_id": window_id}
         return {}
 
     @staticmethod
@@ -853,12 +860,19 @@ class DesktopDriver:
             t1 = time.monotonic()
             engine = "macos_ax"
         else:
-            data = self._query_line_worker(
-                "_linux_worker",
-                ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
-                limit,
-                timeout=12.0,
-            )
+            # Right after an app maps its window, the accessibility registry can still list no application,
+            # and the worker answers an empty tree. An empty desktop is never the real state of a session,
+            # so read it again briefly before answering (Linux report D6).
+            for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
+                data = self._query_line_worker(
+                    "_linux_worker",
+                    ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                    limit,
+                    timeout=12.0,
+                )
+                if data is None or not isinstance(data, dict) or data.get("nodes") or attempt == LINUX_EMPTY_TREE_RETRIES:
+                    break
+                time.sleep(LINUX_EMPTY_TREE_WAIT_S)
             if data is not None:
                 t1 = time.monotonic()
                 engine = "linux_atspi_worker"

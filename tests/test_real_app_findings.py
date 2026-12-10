@@ -341,5 +341,193 @@ class AndroidAppDialogTest(unittest.TestCase):
             self.assertFalse(reply["result"]["present"], screen["snapshot_id"])
 
 
+class DesktopWindowFilterTest(unittest.TestCase):
+    """Linux report D1: a window id from ui.windows matched no AT-SPI node, so the snapshot was silently empty."""
+
+    WINDOWS = [{"id": "0x00400007", "title": "document.txt - Notepad Next", "process_id": 3187,
+                "bounds": {"x": 213, "y": 104, "width": 855, "height": 646}},
+               {"id": "0x0040005f", "title": "Find - Notepad Next", "process_id": 3187,
+                "bounds": {"x": 400, "y": 300, "width": 420, "height": 260}},
+               {"id": "0x00600003", "title": "Terminal", "process_id": 99,
+                "bounds": {"x": 0, "y": 0, "width": 300, "height": 200}}]
+
+    def screens(self, params):
+        main = {"x": 214, "y": 124, "width": 855, "height": 626}
+        find = {"x": 401, "y": 320, "width": 420, "height": 240}
+        return {"nodes": [
+            _node("atspi:0", None, "frame", "document.txt", 0, bounds=main, raw_bounds=main, owner_app="NotepadNext"),
+            _node("atspi:0.0", "atspi:0", "button", "Open", 140, owner_app="NotepadNext"),
+            _node("atspi:1", None, "dialog", "Find", 0, bounds=find, raw_bounds=find, owner_app="NotepadNext"),
+            _node("atspi:1.0", "atspi:1", "button", "Find Next", 330, owner_app="NotepadNext",
+                  bounds={"x": 700, "y": 330, "width": 100, "height": 30},
+                  raw_bounds={"x": 700, "y": 330, "width": 100, "height": 30}),
+        ]}
+
+    def auto(self):
+        driver = FakeDriver(self.screens)
+        original = driver.execute
+
+        def execute(command, params):
+            if command == "windows.list":
+                driver.calls.append((command, dict(params)))
+                return {"windows": self.WINDOWS}
+            return original(command, params)
+
+        driver.execute = execute
+        return _desktop(driver)
+
+    def labels(self, reply):
+        return {n.get("label") for n in reply["result"]["nodes"]}
+
+    def test_a_ui_windows_id_scopes_the_snapshot_to_that_window(self):
+        status, reply = self.auto().execute(
+            {"command": "tree.snapshot", "params": {"format": "compact", "window_id": "0x0040005f"}})
+        self.assertEqual(status, 200, reply)
+        self.assertIn("Find Next", self.labels(reply))
+        self.assertNotIn("Open", self.labels(reply))
+
+    def test_an_unknown_window_id_is_404_not_an_empty_tree(self):
+        status, reply = self.auto().execute(
+            {"command": "tree.snapshot", "params": {"format": "compact", "window_id": "0x0badf00d"}})
+        self.assertEqual(status, 404, reply)
+        self.assertEqual(reply["error"]["details"]["reason"], "window_not_found")
+
+    def test_a_window_outside_the_tree_says_to_focus_it(self):
+        status, reply = self.auto().execute(
+            {"command": "tree.snapshot", "params": {"format": "compact", "window_id": "0x00600003"}})
+        self.assertEqual(status, 404, reply)
+        self.assertEqual(reply["error"]["details"]["reason"], "window_not_in_tree")
+
+
+class FakeSpinDriver:
+    def __init__(self, value="1", *, inert=False):
+        self.value, self.inert, self.calls = value, inert, []
+
+    def capabilities(self):
+        return ["tree.snapshot", "keyboard.press", "text.insert", "pointer.click", "pointer.drag"]
+
+    def execute(self, command, params):
+        self.calls.append((command, dict(params)))
+        if command == "tree.snapshot":
+            frame = {"x": 0, "y": 0, "width": 1280, "height": 800}
+            return {"nodes": [
+                _node("atspi:0", None, "dialog", "Go to line", 0, bounds=frame, raw_bounds=frame),
+                _node("atspi:0.1", "atspi:0", "spin button", "Line Number (1 - 4)", 200, native_role="spin button",
+                      text=self.value, value=self.value,
+                      properties={"editable": True, "focused": True, "enabled": True}, actions=["click"]),
+            ]}
+        if self.inert:
+            return {}
+        if command == "keyboard.press":
+            self.value = str(int(self.value) + (1 if params["keys"] == ["up"] else -1))
+        elif command == "text.insert":
+            self.value = params["text"]
+        return {}
+
+
+class SpinBoxAdjustTest(unittest.TestCase):
+    """Linux report D2: element.adjust read value 3 as 3 % and dragged a Qt spin box, then reported success."""
+
+    def run_adjust(self, driver, params):
+        auto = _desktop(driver)
+        with patch("automation.time.sleep"):
+            return auto.execute({"command": "element.adjust",
+                                 "params": {"selector": {"role": "spin button"}, **params}})
+
+    def test_a_value_is_typed_as_the_number_to_show(self):
+        driver = FakeSpinDriver("1")
+        status, reply = self.run_adjust(driver, {"value": 3})
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(driver.value, "3")
+        self.assertEqual(reply["result"]["after_value"], 3)
+        self.assertEqual(reply["result"]["value_verification"], "verified")
+        self.assertFalse([c for c, _ in driver.calls if c == "pointer.drag"])
+
+    def test_a_direction_steps_with_the_arrow_keys(self):
+        driver = FakeSpinDriver("1")
+        status, reply = self.run_adjust(driver, {"direction": "increment", "steps": 2})
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(driver.value, "3")
+
+    def test_a_spin_box_that_does_not_change_is_409(self):
+        driver = FakeSpinDriver("1", inert=True)
+        status, reply = self.run_adjust(driver, {"value": 3})
+        self.assertEqual(status, 409, reply)
+        self.assertEqual(reply["error"]["code"], "value_mismatch")
+        self.assertEqual(reply["error"]["details"]["after_value"], 1)
+
+
+class LinuxEmptyTreeRetryTest(unittest.TestCase):
+    """Linux report D6: the first snapshot of a session answered an empty tree with ok: true."""
+
+    def driver(self, replies):
+        from desktop_driver import DesktopDriver
+
+        drv = object.__new__(DesktopDriver)
+        drv.win = drv.ax = None
+        drv._query_line_worker = Mock(side_effect=list(replies))
+        return drv
+
+    def test_an_empty_tree_is_read_again(self):
+        drv = self.driver([{"nodes": []}, {"nodes": [{"id": "atspi:0"}]}])
+        with patch("desktop_driver.time.sleep"):
+            data = drv.tree({"limit": 50})
+        self.assertEqual([n["id"] for n in data["nodes"]], ["atspi:0"])
+        self.assertEqual(drv._query_line_worker.call_count, 2)
+
+    def test_a_desktop_that_stays_empty_answers_after_a_bounded_number_of_reads(self):
+        drv = self.driver([{"nodes": []}] * 10)
+        with patch("desktop_driver.time.sleep"):
+            data = drv.tree({"limit": 50})
+        self.assertEqual(data["nodes"], [])
+        self.assertEqual(drv._query_line_worker.call_count, 4)
+
+
+class DesktopMessageBoxTest(unittest.TestCase):
+    """Linux report D10: a Qt message box answered alert.present with an empty title and message."""
+
+    def screens(self, params):
+        frame = {"x": 0, "y": 0, "width": 1280, "height": 800}
+        box = {"x": 500, "y": 300, "width": 300, "height": 140}
+        return {"nodes": [
+            _node("atspi:0", None, "alert", "Save File", 0, bounds=box, raw_bounds=box, text=""),
+            _node("atspi:0.0", "atspi:0", "label", "Save changes to New 1?", 320, text="",
+                  bounds={"x": 520, "y": 320, "width": 200, "height": 20},
+                  raw_bounds={"x": 520, "y": 320, "width": 200, "height": 20}),
+            *[_node(f"atspi:0.{i}", "atspi:0", "push button", name, 400, text="", actions=["press"],
+                    bounds={"x": 510 + 90 * i, "y": 400, "width": 80, "height": 28},
+                    raw_bounds={"x": 510 + 90 * i, "y": 400, "width": 80, "height": 28})
+              for i, name in ((1, "Save"), (2, "Discard"), (3, "Cancel"))],
+        ]}
+
+    def test_the_title_and_label_message_are_reported(self):
+        auto = _desktop(FakeDriver(self.screens))
+        status, reply = auto.execute({"command": "alert.present", "params": {}})
+        self.assertEqual(status, 200, reply)
+        info = reply["result"]
+        self.assertEqual((info["present"], info["type"]), (True, "alert"))
+        self.assertEqual(info["title"], "Save File")
+        self.assertEqual(info["message"], "Save changes to New 1?")
+        self.assertEqual([b["label"] for b in info["buttons"]], ["Save", "Discard", "Cancel"])
+
+
+class LinuxMoveResizeTest(unittest.TestCase):
+    """Linux report D11: windows.move_resize answered {} while the window manager offset the window."""
+
+    def test_the_geometry_the_window_ended_at_is_returned(self):
+        from desktop_driver import DesktopDriver
+
+        drv = object.__new__(DesktopDriver)
+        drv.win = drv.ax = None
+        listing = [[{"id": "0x00400007", "bounds": {"x": 213, "y": 104, "width": 855, "height": 646}}],
+                   [{"id": "0x00400007", "bounds": {"x": 1, "y": 20, "width": 1280, "height": 800}}]]
+        drv.windows = Mock(side_effect=listing)
+        with patch("desktop_driver.os_command") as command, patch("desktop_driver.time.sleep"):
+            result = drv.window_action("windows.move_resize",
+                                       {"id": "0x00400007", "x": 0, "y": 0, "width": 1280, "height": 800})
+        command.assert_called_once()
+        self.assertEqual(result["bounds"], {"x": 1, "y": 20, "width": 1280, "height": 800})
+
+
 if __name__ == "__main__":
     unittest.main()

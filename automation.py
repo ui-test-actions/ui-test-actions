@@ -22,6 +22,7 @@ from semantics import (
     evaluate_node_expectation,
     is_actionable,
     match_node,
+    normalize_desktop_role,
     parse_numeric_value,
     unified_label,
 )
@@ -86,6 +87,11 @@ def error_result(error):
     if getattr(error, "retry_after_ms", None) is not None:
         payload["retry_after_ms"] = int(error.retry_after_ms)
     return payload
+
+
+def _is_spin_box(node):
+    roles = (str(node.get("role") or "") + " " + str(node.get("native_role") or "")).lower()
+    return "spin" in roles
 
 
 def _is_editable_node(node):
@@ -873,6 +879,60 @@ class Automation:
             self._sync_screen_size(result)
         return result
 
+    def _tag_desktop_window(self, nodes, window_id):
+        """Tag the accessibility subtree of the `ui.windows` window [window_id] with that id.
+
+        Desktop accessibility nodes (AT-SPI, UI Automation) carry no window id of their own, so a `window_id`
+        from `ui.windows` or `windows.list` matched no node and the snapshot came back empty with `ok: true`.
+        The window is matched to the tree root whose bounds overlap its frame most.
+        """
+        if any(n.get("window_id") == window_id or n.get("owner_app") == window_id for n in nodes):
+            return nodes
+        try:
+            listing = self.driver.execute("windows.list", {})
+        except (CommandError, LookupError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return nodes
+        windows = listing.get("windows") if isinstance(listing, dict) else listing
+        window = next((w for w in windows or [] if str(w.get("id")) == str(window_id)), None)
+        if window is None:
+            raise CommandError("element_not_found", "No window has that id; read the ids from ui.windows.", 404,
+                               details={"window_id": window_id, "reason": "window_not_found",
+                                        "windows": [str(w.get("id")) for w in windows or []][:32]})
+        frame = window.get("bounds") or {}
+        ids = {n.get("id") for n in nodes}
+        roots = [n for n in nodes if n.get("parent_id") not in ids]
+
+        def overlap(node):
+            b = node.get("bounds") or node.get("raw_bounds") or {}
+            if not b or not frame:
+                return 0.0
+            x0, y0 = max(b["x"], frame["x"]), max(b["y"], frame["y"])
+            x1 = min(b["x"] + b["width"], frame["x"] + frame["width"])
+            y1 = min(b["y"] + b["height"], frame["y"] + frame["height"])
+            inter = max(0, x1 - x0) * max(0, y1 - y0)
+            union = b["width"] * b["height"] + frame["width"] * frame["height"] - inter
+            return inter / union if union > 0 else 0.0
+
+        scored = sorted(((overlap(n), n) for n in roots), key=lambda pair: pair[0], reverse=True)
+        if not scored or scored[0][0] < 0.5:
+            raise CommandError(
+                "element_not_found",
+                "That window is not in the accessibility tree, which holds the active window. "
+                "Focus it with windows.focus first.", 404,
+                details={"window_id": window_id, "reason": "window_not_in_tree", "title": str(window.get("title", ""))[:256]})
+        root_id = scored[0][1].get("id")
+        children = {}
+        for n in nodes:
+            children.setdefault(n.get("parent_id"), []).append(n.get("id"))
+        inside, stack = set(), [root_id]
+        while stack:
+            current = stack.pop()
+            if current in inside:
+                continue
+            inside.add(current)
+            stack.extend(children.get(current, ()))
+        return [{**n, "window_id": window_id} if n.get("id") in inside else n for n in nodes]
+
     def _sync_screen_size(self, result=None):
         if isinstance(result, dict):
             vp = result.get("viewport")
@@ -924,6 +984,8 @@ class Automation:
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
             raise RuntimeError("Invalid observation")
         nodes = data["nodes"][:limit]
+        if window_id is not None and getattr(self.session, "target", None) in ("linux", "windows", "macos"):
+            nodes = self._tag_desktop_window(nodes, window_id)
         perf = dict(data.get("performance") or {})
         perf.setdefault("total_ms", total_ms)
         self.snapshot_timings.append({
@@ -1628,6 +1690,9 @@ class Automation:
         before_val = node.get("numeric_value")
         if before_val is None:
             before_val = parse_numeric_value(node.get("value") or node.get("text"))
+        if "percent" not in params and _is_spin_box(node) and getattr(self.session, "target", None) in (
+                "linux", "windows", "macos"):
+            return self._adjust_spin_box(node, current, params, before_val)
 
         if "percent" in params:
             target_pct = float(params["percent"])
@@ -1671,7 +1736,7 @@ class Automation:
             after_val = after_node.get("numeric_value")
             if after_val is None:
                 after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
-        return {
+        result = {
             "method": method,
             "target_percent": round(target_pct, 2),
             "before_value": before_val,
@@ -1679,6 +1744,49 @@ class Automation:
             "node": after_node,
             "snapshot_id": after_tree["snapshot_id"],
         }
+        if before_val is not None and after_val is not None:
+            result["changed"] = after_val != before_val
+        return result
+
+    def _adjust_spin_box(self, node, current, params, before_val):
+        """Set or step a desktop spin box. `value` is the number to show, not a percent, and the
+        box is typed into or stepped with the arrow keys: a pointer drag does nothing to a spin box."""
+        if "value" in params:
+            number = float(params["value"])
+            text = str(int(number)) if number.is_integer() else repr(number)
+            node, _current, _sem = self._activate_for_focus({"id": node["id"]}, resolved=(node, current))
+            time.sleep(0.1)
+            self.dispatch("text.insert", {"text": text, "replace": True, "verify_text": False})
+            method, expected = "type", number
+        else:
+            node, _current, _sem = self._activate_for_focus({"id": node["id"]}, resolved=(node, current))
+            key = "up" if params["direction"] == "increment" else "down"
+            for _ in range(int(params.get("steps", 1))):
+                self.dispatch("keyboard.press", {"keys": [key]})
+            method, expected = "keys", None
+        time.sleep(0.15)
+        after_tree = self.capture_tree()
+        after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+        after_val = None
+        if after_node:
+            after_val = after_node.get("numeric_value")
+            if after_val is None:
+                after_val = parse_numeric_value(after_node.get("value") or after_node.get("text") or after_node.get("name"))
+        result = {"method": method, "before_value": before_val, "after_value": after_val,
+                  "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
+        if after_val is None:
+            result["value_verification"] = "unverified"
+            return result
+        wanted_change = expected is None or before_val is None or expected != before_val
+        if (expected is not None and after_val != expected) or (wanted_change and before_val is not None and after_val == before_val):
+            raise CommandError(
+                "value_mismatch", "The spin box does not show the requested value.", 409,
+                details={"requested": expected, "direction": params.get("direction"), "before_value": before_val,
+                         "after_value": after_val, "element_id": node.get("id"), "method": method},
+                retryable=False,
+            )
+        result["value_verification"] = "verified"
+        return result
 
     _PASSWORD_PASTE_SETTLE_MAX_S = 0.45
     _PASSWORD_PASTE_FLOOR_S = 0.25
@@ -2431,10 +2539,19 @@ class Automation:
         nodes = snapshot["nodes"]
         windows = snapshot.get("windows", [])
         by_id, children_by_id = build_index(nodes)
+        desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
+
+        def _role(n):
+            # AT-SPI trees keep native role names ("label", "push button"); compare canonical ones. A name that
+            # is already canonical stays (UI Automation's static "text" is not the AT-SPI "text" entry).
+            role = n.get("role")
+            if not desktop or role in ("text", "heading", "button", "menuitem", "alert", "dialog", "sheet", "popover"):
+                return role
+            return normalize_desktop_role(role)
 
         def _is_modal_node(n):
             return (
-                (n.get("role") in ("alert", "popover", "sheet", "dialog")
+                (_role(n) in ("alert", "popover", "sheet", "dialog")
                  or n.get("properties", {}).get("modal") is True)
                 and not n.get("occluded")
             )
@@ -2529,7 +2646,7 @@ class Automation:
         buttons = []
         seen_btn_labels = set()
         for n in scope_nodes:
-            if not (n.get("role") in ("button", "menuitem") or n.get("properties", {}).get("clickable")):
+            if not (_role(n) in ("button", "menuitem") or n.get("properties", {}).get("clickable")):
                 continue
             if not n.get("visible"):
                 continue
@@ -2551,14 +2668,19 @@ class Automation:
         texts = []
         seen_texts = set()
         for n in scope_nodes:
-            if n.get("role") not in ("text", "statictext", "heading") or not n.get("visible"):
+            if _role(n) not in ("text", "statictext", "heading") or not n.get("visible"):
                 continue
             txt = unified_label(n.get("label"), n.get("name"), n.get("text"))
             if not txt or txt in btn_label_set or txt in seen_texts:
                 continue
             seen_texts.add(txt)
             texts.append(txt)
-        kind = ("dialog" if inferred_dialog else (modal_node.get("role") if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
+        kind = ("dialog" if inferred_dialog else (_role(modal_node) if modal_node else None)) or (modal_win.get("type") if modal_win else "alert")
+        if desktop and modal_node and not inferred_dialog:
+            # A desktop message box names itself ("Save File") and holds its message in a label.
+            own = unified_label(modal_node.get("label"), modal_node.get("name"), modal_node.get("text"))
+            if own and own not in texts and own not in btn_label_set:
+                texts.insert(0, own)
         has_cancel = any(b["label"].lower() in ("cancel", "dismiss", "close", "dismiss popup") for b in buttons)
 
         # Compute union bounds across modal_node, modal_win, and all visible non-backdrop modal content
