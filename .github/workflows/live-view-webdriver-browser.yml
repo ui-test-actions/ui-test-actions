@@ -43,7 +43,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/appium" --no-audit --no-fund appium@3.9.1
           appium="$RUNNER_TEMP/appium/node_modules/.bin/appium"
           "$appium" driver install --source=npm appium-uiautomator2-driver@8.7.3
-          "$appium" --address 127.0.0.1 --port 4723 --log-level warn > live-webdriver-appium.log 2>&1 &
+          "$appium" --address 127.0.0.1 --port 4723 --log-level info > live-webdriver-appium.log 2>&1 &
           curl --fail --silent --show-error --retry 10 --retry-connrefused http://127.0.0.1:4723/status
       - name: Measure the WebDriver live view
         shell: bash

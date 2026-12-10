@@ -44,7 +44,7 @@ inputs:
     description: Enable the temporary Unicode input method on an Android emulator
     default: '1'
   android-a11y-daemon:
-    description: Enable the persistent on-device Android Accessibility daemon for sub-second UI queries
+    description: Enable the persistent on-device Android Accessibility daemon for sub-second UI queries (off with webdriver-url, where UiAutomator2 owns UiAutomation)
     default: '1'
   webdriver-url:
     description: Optional runner-local Appium URL for native mobile accessibility and multitouch

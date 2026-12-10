@@ -1221,6 +1221,9 @@ def main(control):
                 driver = backend = remote_ios_driver
             elif target == "android":
                 from mobile import Android
+                if webdriver_url:
+                    # Android allows one UiAutomation client. UiAutomator2 needs it, so the daemon must not take it.
+                    os.environ["UI_TEST_ANDROID_A11Y_DAEMON"] = "0"
                 backend = android_backend or Android(device)
                 driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
             else:

@@ -44,6 +44,8 @@ def serve(state_file, cpu_percent):
     endpoint = os.environ["LIVE_WEBDRIVER_URL"]
     capabilities = json.loads(os.environ["LIVE_WEBDRIVER_CAPS"])
     device = os.environ.get("LIVE_WEBDRIVER_DEVICE", "")
+    # As session.py does for webdriver-url: UiAutomator2 owns the device's single UiAutomation client.
+    os.environ["UI_TEST_ANDROID_A11Y_DAEMON"] = "0"
     mobile = Android(device)
     driver = load_driver(mobile, "android")
     driver = WebDriverMobile(endpoint, capabilities, driver, "android")
