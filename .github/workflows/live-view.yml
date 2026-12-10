@@ -36,7 +36,12 @@ jobs:
           if [[ "${{ matrix.target }}" == macos ]]; then deps+=(pyobjc-framework-Quartz==12.1); fi
           python -m pip install --disable-pip-version-check "${deps[@]}"
           if [[ "${{ matrix.target }}" == linux ]]; then
-            sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends xvfb python3-tk
+            # Retry after refreshing the image's package index, which goes stale when Ubuntu supersedes a package (#122).
+            apt=(sudo apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=2)
+            if ! "${apt[@]}" install -y --no-install-recommends xvfb python3-tk; then
+              "${apt[@]}" update
+              "${apt[@]}" install -y --no-install-recommends xvfb python3-tk
+            fi
           fi
       - name: Measure idle and watched cost
         shell: bash

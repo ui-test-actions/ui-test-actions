@@ -34,6 +34,7 @@ Fixes from driving real apps (Windows, macOS, Linux desktop, the iOS Simulator a
 - **Linux (#99, #100, #101):** an empty AT-SPI tree is read again before answering; `alert.present` reads a message box's title and message; `windows.move_resize` answers the bounds the window ended at. The active window and Tk application names are reported correctly.
 - **Compact snapshots (#107):** text is printed in pre-order, so indentation matches the hierarchy on macOS and Windows.
 - **Session dependencies (#121):** a package pip installs into a new user site is importable in the same process, so the first x86Sim session no longer fails to import Pillow.
+- **CI (#122):** the Linux live view workflows refresh the runner image's package index and retry when `apt-get install` fails, as the action already does.
 
 ### Documentation
 - Android key names, `pointer.swipe` parameters, the `element.find` response and `window_id` forms (#96); key names, `screenshot.capture` region and `base64`, reference targeting, null bounds and chain matches (#112); `text.insert` `unverified` also covers keys that reached no field (#116); the x86Sim `local`/`private` transport rule (#117).
