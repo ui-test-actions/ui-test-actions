@@ -1,0 +1,50 @@
+name: Live view on the synthetic x86sim CLI
+on:
+  push:
+    paths:
+      - 'live.py'
+      - 'session.py'
+      - 'agent.py'
+      - 'contract.py'
+      - 'ios_x86sim.py'
+      - 'verification/live_view_x86sim.py'
+      - 'verification/fake_x86sim.py'
+      - 'tests/test_live_view_x86sim.py'
+      - '.github/workflows/live-view-x86sim.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install Pillow for the synthetic framebuffer
+        run: python -m pip install --disable-pip-version-check Pillow==12.2.0
+      - name: Run the x86sim live-view unit tests
+        run: python -m unittest discover -s tests -p 'test_live_view_x86sim.py' -v
+      - name: Measure the synthetic x86Sim live-view path
+        run: >-
+          python verification/live_view_x86sim.py
+          --output live-view-x86sim.json
+          --calls-log live-view-x86sim-calls.jsonl
+          --seconds 5
+          --cpu-percent 10
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: live-view-x86sim
+          path: live-view-x86sim.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: live-view-x86sim-calls
+          path: live-view-x86sim-calls.jsonl
+          if-no-files-found: warn
