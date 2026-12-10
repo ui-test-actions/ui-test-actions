@@ -1,6 +1,6 @@
 # Documentation Hub
 
-Welcome to the `ui-test-actions` documentation (`v5.2.0`).
+Welcome to the `ui-test-actions` documentation (`v5.3.0`).
 
 ---
 

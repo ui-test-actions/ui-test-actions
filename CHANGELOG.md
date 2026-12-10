@@ -2,7 +2,7 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
-## [Unreleased]
+## [v5.3.0] - 2026-12-10
 
 ### Added
 - **Live View (`live.py`, `dashboard_assets/live.js`):** Watch any session's screen in real time. `GET /v2/live/frame` serves ACK-paced, latest-frame-wins long-poll frames (`application/vnd.uita.live-frame`) with dirty-rect JPEG deltas, damage detection, and capture pacing bounded by the backend's duty share and the `live-cpu-percent` encoding budget. Capture starts with the first waiting viewer and stops about 1.5 s after the last, releasing frame memory. Adds `/v2/live/status`, `/v2/live/overlay` (element bounds from the cached snapshot), `/v2/live/leave`, and `/v2/live/input`.
@@ -12,11 +12,26 @@ All notable changes to `ui-test-actions` are documented in this file.
 - **Clients:** `Client.live_frame`, `live_leave`, `live_input`, `live_overlay`, `live_status`; `LiveUI.watch()`, `live_frame()`, `live_input()`; `ui.py --sessions … watch`.
 - **Action inputs:** `live-view` (default `true`), `live-max-viewers` (default `4`, up to 8), `live-cpu-percent` (default `10`), also forwarded per seat by session groups.
 - **Live view benchmark workflow** (`.github/workflows/live-view.yml`) measuring idle and watched CPU, memory, frame rate, latency and command latency on Linux, Windows and macOS runners.
+- **MCP `ui_live` and TypeScript `liveStatus` / `liveWatch`:** report a device's live-view state, or return a loopback dashboard link (`#access=…&device=…`) that a person can open to watch, for example during Human Takeover. Frames are never streamed into the model's context; use `ui_screenshot` when the model must see the screen. The dashboard starts only when a watch link is requested.
+- **Per-backend live view workflows:**
+  - Android emulator plus a two-seat session group and the dashboard relay (`live-view-android.yml`).
+  - Appium/WebDriver plus headless-Chrome checks of the session page and dashboard on three OSes (`live-view-webdriver-browser.yml`).
+  - iOS Simulator with AXe and XCTest, plus a macOS desktop baseline (`live-view-ios-simulator.yml`).
+  - Linux x86Sim against a synthetic CLI (`live-view-x86sim.yml`).
+  - A three-OS torture soak with a token-leak scanner (`live-view-torture.yml`).
 
 ### Changed
 - A command that finds the session lock held by a live frame capture waits for that frame instead of returning `429 session_busy`.
 - The session page shows a live view and sends input only during Human Takeover. Its earlier ungated click and type form is removed; use Take over, the API, or the SDK for input.
 - The dashboard's live screen uses canvases (`#frame`, `#surface`) instead of periodic screenshot polling.
+- The dashboard explains runner errors in its own words. For example, live input without Human Takeover shows "Press Take over before sending input to this device." instead of a generic runner error.
+- `dashboard.js` accepts `#access=…&device=…` and opens that device's live view.
+
+### Fixed
+- **Appium sessions on Android:** with `webdriver-url`, the Android accessibility daemon took the device's only UiAutomation connection, so UiAutomator2 could not create its session (HTTP 500). The daemon now stays off while Appium drives the session.
+- **AXe text replacement:** `text.insert` with `replace: true` and `method: native` appended to the field instead of replacing it, and the read-back still reported `verified`. The field is now cleared first.
+- **Startup check:** `ios-xctest-run` without `ios-axe-path` started a session without a screen backend; it is now rejected at startup.
+- **Health:** `/v1/health` counted live viewers that had vanished without leaving; they now expire before they are counted.
 
 ---
 

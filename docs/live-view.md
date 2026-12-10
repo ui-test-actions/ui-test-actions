@@ -112,9 +112,94 @@ Measured by [`verification/live_view_benchmark.py`](../verification/live_view_be
 
 Every run started no capture thread and made no capture before the first viewer, stopped capturing after the last viewer left, and had no failed or busy `/v2` command. About 99% of the frames were deltas. Four viewers share one capture, so the cost rises little over one viewer. Latency is the age of the frame when it reached the viewer, including capture and encoding. The resident memory that remains after watching is the Pillow code and allocator memory kept by the process; it does not grow with more viewers or longer watching. Windows timings have a 15.6 ms clock resolution. A full-size live frame matched a same-moment screenshot with a mean per-channel difference of 0.0 (Linux), 0.65 (macOS) and 4.17 (Windows, JPEG on a photo wallpaper) out of 255.
 
-These numbers are for the desktop backends. The Android, iOS Simulator, x86Sim, XCTest and WebDriver capture hooks and policies are covered by unit tests without devices; their live frame rates and cost are not measured on hosted runners yet.
-
 Run: [live view workflow run 48455183322](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48455183322).
+
+### Other backends
+
+Each backend has its own workflow. Every one of them fails on a correctness check, never on a slow number:
+
+- No capture before a viewer.
+- Capture stops after the last viewer.
+- No `/v2` command fails as `session_busy`, 503 or 504 because of live view.
+- Frames arrive.
+
+CPU is a share of one core for the session's Python process only; emulators, simulators, Appium, AXe and the XCTest runner are separate processes. Frame age is the frame's age when it reached the viewer. A screen that does not change sends no new frames, so a still screen reads as a low frame rate.
+
+**Android emulator** (ubuntu-24.04, API 35, 320×640, raw framebuffer to JPEG; [run 48467212260](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48467212260)). Commands are tree reads, taps, text and swipes. Their p95 of about 2.1 s is text insertion through the test IME, with or without a viewer.
+
+| Phase | CPU | Memory | Frame rate | Frame age p50 / p95 | Bandwidth | Command p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| No viewer | 0.10% | 39.0 MiB | – | – | – | – |
+| Commands, no viewer | 0.71% | 39.2 MiB | – | – | – | 284 / 2162 ms |
+| 1 viewer, still screen | 0.84% | 46.9 MiB | 0.3 fps | 149 / 149 ms | 13 kb/s | – |
+| 1 viewer + commands | 1.12% | 47.8 MiB | 1.2 fps | 133 / 215 ms | 121 kb/s | 124 / 2098 ms |
+| 4 viewers + commands | 1.32% | 48.5 MiB | 1.0 fps each | 137 / 164 ms | 99 kb/s | 104 / 2116 ms |
+| After the last viewer | 0.10% | 45.6 MiB | – | – | – | – |
+
+The same run checked that:
+
+- A fifth viewer received `429 live_viewers_full`.
+- The raw framebuffer decoded to JPEG frames.
+- A session without Pillow sent PNG frames.
+- In a two-seat [session group](multi-device.md) (this emulator and an Xvfb desktop):
+  - Each seat rejected the other seat's token with 401.
+  - The dashboard relay delivered 5.7 fps to each seat over three connections.
+  - The relay process used 1.8% CPU and 42 MiB.
+  - Relay round trips were 392 / 738 ms p50 / p95 for the emulator and 9 / 15 ms for the desktop.
+
+**Appium / WebDriver** (UiAutomator2 on the same emulator; [run 48467212393](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48467212393)). WebDriver capture takes the command lock for each frame, and commands never received `session_busy`.
+
+| Phase | CPU | Memory | Frame rate | Frame age p50 / p95 | Bandwidth | Command p50 / p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| No viewer | 0.0% | 37.2 MiB | – | – | – | – |
+| Commands, no viewer | 0.81% | 37.3 MiB | – | – | – | 449 / 1012 ms |
+| 1 viewer | 1.25% | 42.5 MiB | 2.2 fps | 24 / 27 ms | 31 kb/s | – |
+| 1 viewer + commands | 1.48% | 43.9 MiB | 1.9 fps | 35 / 70 ms | 181 kb/s | 111 / 967 ms |
+| 4 viewers + commands | 2.23% | 45.2 MiB | 8.4 fps in total | 31 / 43 ms | 241 kb/s in total | 91 / 474 ms |
+| After the last viewer | 0.0% | 43.7 MiB | – | – | – | – |
+
+The same workflow drives the session page and the dashboard in headless Chrome on ubuntu-24.04, windows-2025 and macos-15, and checked that:
+
+- No token reached a request URL.
+- The `#access=` fragment never reached the server.
+- A hidden tab stopped capture within 3.5 s, and frames resumed when it became visible.
+- Input without Human Takeover showed "Press Take over before sending input to this device."
+- With takeover, a click, typed text, Enter, Backspace and ArrowLeft reached the device; after release, input was rejected again.
+- Twenty rapid focus switches in **Watch all** caused no console errors and held at most three frame requests.
+
+**Linux x86Sim, synthetic** ([run 48467502540](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48467502540)). Hosted runners have no x86Sim, so [`verification/fake_x86sim.py`](../verification/fake_x86sim.py) answers the exact CLI calls of the real `X86Sim` backend with a 393×852 animated framebuffer. These numbers measure the session's side of the path, not x86Sim itself.
+
+| Phase | CPU | Memory | Frame rate | Command p50 / p95 |
+| --- | --- | --- | --- | --- |
+| No viewer | 0.0% | 37.8 MiB | – | – |
+| Commands, no viewer | 0.50% | 38.1 MiB | – | 24 / 116 ms |
+| 1 viewer | 1.92% | 40.2 MiB | 3.9 fps | – |
+| 1 viewer + commands | 2.15% | 40.5 MiB | 3.6 fps | 25 / 118 ms |
+| 4 viewers + commands | 3.13% | 43.4 MiB | 15.9 fps in total | 1.7 / 60 ms |
+| 150 ms screenshots | 0.62% | 43.5 MiB | 1.4 fps | – |
+| Injected capture failures | 0.50% | 41.3 MiB | 0.2 fps | – |
+| Recovered | 1.94% | 43.8 MiB | 3.9 fps | – |
+| After the last viewer | 0.33% | 43.8 MiB | – | – |
+
+Live frames ran only `x86sim screenshot`, never the accessibility pass. Capture failures backed off without calling the backend's recovery, and frames resumed with status `ok` once screenshots worked again.
+
+<!-- ios-simulator-benchmarks -->
+
+**Torture and leaks** ([`verification/live_view_torture.py`](../verification/live_view_torture.py), ubuntu-24.04, windows-2025 and macos-15). The soak ran:
+
+- 500 connect, abrupt-disconnect and leave cycles.
+- 8 viewers for 120 s, alongside two status readers and one automation client.
+- 20 rounds of starting takeover, sending input with a wrong hold, sending valid input, and releasing.
+- A 150-request burst against a backend without live view.
+
+It then required:
+
+- No 5xx and no `session_busy`.
+- Every request slot returned.
+- No capture thread left.
+- Stable file descriptors (Linux).
+- A flat traced-memory plateau.
+- A token scan of every log and report that found no raw, encoded or archived token.
 
 The independent consumer repository also ran the action at this feature's commit with default inputs on all three runners ([run 48456691064](https://github.com/ui-test-actions/ui-test-actions-consumer-acceptance/actions/runs/48456691064)). Its verifier checked each of these:
 

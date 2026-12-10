@@ -6,7 +6,7 @@
 
 Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners—or connect directly to remote physical iPhones and Android devices—over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v5.2.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.2.0)
+[![Release v5.3.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.3.0)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#supported-platforms--backends)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -52,7 +52,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 
 ## Quick Start
 
-Pin **`@v5.2.0`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
+Pin **`@v5.3.0`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
 
 ### 1. Add the Action to a Workflow
 
@@ -235,8 +235,14 @@ python3 ui.py --sessions sessions.json watch
 - Automation commands keep priority. A command never receives `session_busy` because of a frame.
 - Browser input is accepted only while the viewer holds Human Takeover (`423` otherwise).
 - Action inputs: `live-view` (default `true`), `live-max-viewers` (`4`), `live-cpu-percent` (`10`).
+- Agents: MCP `ui_live` (TypeScript `liveStatus` / `liveWatch`) reports live state or returns a loopback dashboard link for a person to watch. It never streams frames into the model's context.
+- Measured on hosted runners:
+  - Desktop with one viewer: 4–6% of a core.
+  - Android emulator: about 1.3%.
+  - Appium/WebDriver: about 2.2%.
+  - Any backend with no viewer: about 0%.
 
-See **[Live View](docs/live-view.md)** for the API, backends, security model, and measured cost.
+See **[Live View](docs/live-view.md)** for the API, backends, security model, and per-backend benchmarks.
 
 ---
 
