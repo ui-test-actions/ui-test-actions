@@ -58,7 +58,16 @@ Configure the agent to launch this local subprocess with stdio. Use absolute pat
 }
 ```
 
-Start with `ui_sessions` and `ui_capabilities`. Use `ui_inspect` (with `format: "compact" | "summary" | "full"`, `interactive_only`, `max_depth`), `ui_diff`, `ui_settle`, `ui_devices`, `ui_reserve_device`, `ui_release_device`, `ui_takeover`, or `ui_screenshot` for an image. Send one command through `ui_action`, or use `ui_batch`, `ui_assert`, `ui_workflow`, and `ui_coordinate`. An action returns a structured result or a tool error with an HTTP status and driver code when available. Tool calls select only configured device names. Replay files and screenshots go to the local client. MCP starts no listener and sends no session secret to the agent as a tool result.
+Start with `ui_sessions` and `ui_capabilities`. Use `ui_inspect` (with `format: "compact" | "summary" | "full"`, `interactive_only`, `max_depth`), `ui_diff`, `ui_settle`, `ui_devices`, `ui_reserve_device`, `ui_release_device`, `ui_takeover`, `ui_live`, or `ui_screenshot` for an image. Send one command through `ui_action`, or use `ui_batch`, `ui_assert`, `ui_workflow`, and `ui_coordinate`. An action returns a structured result or a tool error with an HTTP status and driver code when available. Tool calls select only configured device names. Replay files and screenshots go to the local client. MCP sends no session token to the agent as a tool result.
+
+`ui_live` is for handing a live screen to a person, not for streaming frames into the model's context:
+
+- `{"action": "status"}` returns whether the device supports live view, whether it is enabled, the viewer count and limit, whether it is capturing, and the frame rate.
+- `{"action": "watch", "open_browser": false}` starts the [dashboard](dashboard.md) on `127.0.0.1` inside the MCP process, once per process. It returns a link that opens that device's live screen, for example while the agent holds Human Takeover for a person.
+  - The link carries the dashboard's own access key in its `#fragment`, never a session token. It works only on that machine while the MCP process runs, so show it only to the person there.
+  - Devices without live view (remote physical iOS, or `live-view: false`) return the tool error `live_unavailable`.
+
+Use `ui_screenshot` when the model itself needs to see the screen.
 
 This adapter negotiates the 2025-11-25, 2025-06-18, and 2025-03-26 MCP revisions over stdio. The reported verification covers the negotiated 2025-11-25 revision. [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
@@ -83,6 +92,6 @@ try {
 }
 ```
 
-The TypeScript methods return typed live-device information, binary PNGs, structured command results, and `UiError` details. Configure `timeoutMs` for a longer workflow. A timed-out caller can query the live state and reuse an action request ID before trying again.
+`client.liveStatus(device)` and `client.liveWatch(device, { openBrowser })` wrap `ui_live` with the typed `LiveStatus` and `LiveWatch` results. The TypeScript methods return typed live-device information, binary PNGs, structured command results, and `UiError` details. Configure `timeoutMs` for a longer workflow. A timed-out caller can query the live state and reuse an action request ID before trying again.
 
 The external verification used the official Python MCP SDK 1.30.0 and Node 24.20 against the published action pin `b57a9501805d6b75f94c6fa7ac1df4e37726a959`. It verified the live fixture transition through MCP on Linux and through the TypeScript SDK on Windows. The Python SDK and CLI observed both sessions, and a coordinated scenario read back exact mixed Arabic text from both clipboards. An unknown action returned a structured 404. [Linux run 44762120952](https://github.com/ui-test-actions/ui-test-actions/actions/runs/44762120952) · [Windows run 44762129782](https://github.com/ui-test-actions/ui-test-actions/actions/runs/44762129782) · [Evidence](../verification/sdk/)

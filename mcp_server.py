@@ -7,9 +7,11 @@ from pathlib import Path
 import re
 import sys
 from tempfile import mkdtemp
+import threading
+from urllib.parse import quote
 
 from agent import ClientError
-from contract import BATCH_REQUEST, COMMANDS, OPERATION_REQUEST, choice, integer, obj, string, validate
+from contract import BATCH_REQUEST, BOOLEAN, COMMANDS, OPERATION_REQUEST, choice, integer, obj, string, validate
 from explore import ASSERTION
 from ui_sdk import SessionGroup
 
@@ -54,6 +56,12 @@ TOOLS = {
         obj(("device", "action"), device=DEVICE, action=choice("start", "release", "status"),
             reason=string(512), hold_id=string(128)),
     ),
+    "ui_live": (
+        "Live view for a person, not for the model: `status` reports whether the device can be watched and who is "
+        "watching; `watch` starts the local dashboard on 127.0.0.1 and returns a private link that opens this "
+        "device's live screen, for example to hand control to a person during Human Takeover. No frames are returned.",
+        obj(("device", "action"), device=DEVICE, action=choice("status", "watch"), open_browser=BOOLEAN),
+    ),
     "ui_screenshot": ("Capture the current UI as a PNG image.", obj(("device",), device=DEVICE)),
     "ui_action": ("Execute a typed action from ui_capabilities.", obj(("device", "command"), device=DEVICE, **ACTION_FIELDS)),
     "ui_batch": ("Execute up to 64 typed actions in order on one device with per-step tracking.",
@@ -84,6 +92,28 @@ class MCP:
         self.sessions = sessions
         self.output_root = output_root
         self.phase = "new"
+        self.dashboard = None
+        self.dashboard_lock = threading.Lock()
+
+    def watch_link(self, device_name):
+        """Start the loopback dashboard once per MCP process. Session tokens stay in this process."""
+        with self.dashboard_lock:
+            if self.dashboard is None:
+                from dashboard import create_server
+                server = create_server(self.sessions, Path(mkdtemp(prefix="ui-dashboard-")))
+                threading.Thread(target=server.serve_forever, name="uita-mcp-dashboard", daemon=True).start()
+                self.dashboard = server
+            server = self.dashboard
+        return (f"http://127.0.0.1:{server.server_port}/#access={server.dashboard.token}"
+                f"&device={quote(device_name, safe='')}")
+
+    def close(self):
+        with self.dashboard_lock:
+            server, self.dashboard = self.dashboard, None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+            server.dashboard.executor.shutdown(wait=False, cancel_futures=True)
 
     def output(self):
         if self.output_root is not None:
@@ -109,6 +139,23 @@ class MCP:
                 return tool_result({"device": params["device"], "bytes": len(image)},
                                    content=[{"type": "image", "mimeType": "image/png",
                                              "data": base64.b64encode(image).decode("ascii")}])
+            if name == "ui_live":
+                status = device.live_status()
+                summary = {"device": params["device"], **{key: status.get(key) for key in (
+                    "supported", "enabled", "viewers", "max_viewers", "capturing", "fps")}}
+                if params["action"] == "status":
+                    return tool_result(summary)
+                if not status.get("enabled"):
+                    return tool_result({**summary, "code": "live_unavailable",
+                                        "message": "Live view is not available on this device."}, error=True)
+                link = self.watch_link(params["device"])
+                opened = False
+                if params.get("open_browser"):
+                    import webbrowser
+                    opened = bool(webbrowser.open(link))
+                return tool_result({**summary, "url": link, "opened": opened,
+                                    "note": "Loopback only. The link works on this machine while this MCP server "
+                                            "runs. Give it only to the person at this machine."})
             if name == "ui_workflow":
                 output = self.output()
                 report = device.run(params["workflow"], output, inputs=params.get("inputs"))
@@ -223,11 +270,16 @@ def main():
     parser.add_argument("--sessions", type=Path, required=True)
     parser.add_argument("--output-root", type=Path)
     args = parser.parse_args()
+    server = None
     try:
-        MCP(SessionGroup.open(args.sessions), args.output_root).serve(sys.stdin.buffer, sys.stdout.buffer)
+        server = MCP(SessionGroup.open(args.sessions), args.output_root)
+        server.serve(sys.stdin.buffer, sys.stdout.buffer)
     except (ClientError, OSError, ValueError, KeyError) as error:
         print(str(error), file=sys.stderr)
         return 1
+    finally:
+        if server is not None:
+            server.close()
     return 0
 
 

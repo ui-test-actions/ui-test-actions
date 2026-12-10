@@ -1,7 +1,10 @@
 import { LivePlayer, bindInput, drawOverlay } from "/live.js"
 
 const $ = (id) => document.getElementById(id)
-const fragment = new URLSearchParams(location.hash.slice(1)).get("access")
+const linkParams = new URLSearchParams(location.hash.slice(1))
+const fragment = linkParams.get("access")
+// A link may name a device to open live at once (MCP `ui_live` watch links do).
+let preferred = linkParams.get("device")
 if (fragment) {
   sessionStorage.setItem("ui-inspector-access", fragment)
   history.replaceState(null, "", location.pathname)
@@ -131,6 +134,14 @@ async function listDevices() {
   })
   $("devices").replaceChildren(...items)
   renderWall()
+  if (preferred && !active && available.includes(preferred)) {
+    const name = preferred
+    preferred = null
+    live = true
+    $("live").setAttribute("aria-pressed", "true")
+    choose(name).catch(handle)
+    return
+  }
   if (available.length === 0) notice("There are no reachable sessions")
   else if (!active) notice("Select a device · " + available.length + " available")
 }
@@ -171,7 +182,8 @@ async function choose(name) {
   $("inspect").disabled = !capabilities["tree.snapshot"]
   $("search").disabled = $("inspect").disabled
   renderTakeover()
-  notice("Connected · " + name)
+  notice(liveInfo?.supported === false ? name + " · " + (liveInfo.reason || "Live view is not available on this device.")
+    : "Connected · " + name)
   if (live && liveInfo?.enabled) startFocus()
   else await capture()
   await listDevices()

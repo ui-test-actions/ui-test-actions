@@ -10,6 +10,17 @@ export type LiveDevice =
   | { device: string; available: false; http_status: number | null }
 export type Capabilities = { api_version: number; target: Target; commands: Record<string, Params> }
 export type Result = { ok: boolean; command?: string; result?: Params; error?: Params }
+export type LiveStatus = {
+  device: string
+  supported: boolean
+  enabled: boolean
+  viewers: number
+  max_viewers: number
+  capturing: boolean
+  fps: number
+}
+/** A private loopback link for a person. It is a local credential: show it only to the person at this machine. */
+export type LiveWatch = LiveStatus & { url: string; opened: boolean; note: string }
 export type Options = {
   sessions: string
   server: string
@@ -231,6 +242,21 @@ export class UiTestClient {
     options: { reason?: string; hold_id?: string } = {},
   ): Promise<Result> {
     return (await this.tool("ui_takeover", { device, action, ...options })).structuredContent as Result
+  }
+
+  /** Whether the device can be watched live, and how many viewers are watching. Returns no frames. */
+  async liveStatus(device: string): Promise<LiveStatus> {
+    return (await this.tool("ui_live", { device, action: "status" })).structuredContent as LiveStatus
+  }
+
+  /**
+   * Start the local dashboard (127.0.0.1, session tokens stay in the server process) and return a private link that
+   * opens this device's live screen, for example to hand over during Human Takeover. Throws `UiError` with code
+   * `live_unavailable` on devices without live view (remote physical iOS) or when `live-view` is off.
+   */
+  async liveWatch(device: string, options: { openBrowser?: boolean } = {}): Promise<LiveWatch> {
+    const args = { device, action: "watch", open_browser: options.openBrowser ?? false }
+    return (await this.tool("ui_live", args)).structuredContent as LiveWatch
   }
 
   async action(device: string, command: string, params: Params = {}, requestId?: string): Promise<Result> {
