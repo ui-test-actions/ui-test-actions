@@ -1,26 +1,13 @@
 name: Live view on the iOS Simulator and macOS
 "on":
   push:
+    # Two macOS jobs per run: only the live stream, its harness and the simulator capture paths trigger them.
     paths:
       - '.github/workflows/live-view-ios-simulator.yml'
       - 'verification/live_view_ios_simulator.py'
-      - 'verification/live_view_benchmark.py'
       - 'live.py'
-      - 'session.py'
-      - 'agent.py'
-      - 'automation.py'
-      - 'contract.py'
       - 'ios_axe.py'
       - 'ios_xctest.py'
-      - 'ios_sim_bridge.py'
-      - 'mobile.py'
-      - 'mobile_driver.py'
-      - 'mobile_environment.py'
-      - 'desktop_driver.py'
-      - 'dashboard_assets/live.js'
-      - 'fixtures/ios/**'
-      - 'ios_xctest/**'
-      - 'ios_sim_bridge/**'
   workflow_dispatch:
 permissions:
   contents: read
