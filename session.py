@@ -1121,6 +1121,9 @@ def main(control):
                 raise ValueError("ios-axe-path requires an iOS Simulator without Appium.")
             if (xctest_url or xctest_run) and target != "ios":
                 raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
+            if xctest_run and not axe_path:
+                # The runner is started only alongside AXe; alone it would leave the session without a screen backend.
+                raise ValueError("ios-xctest-run requires ios-axe-path.")
             native_ios = target == "ios" and bool(
                 linux_ios or remote_physical_ios or webdriver_url or axe_path or xctest_url or xctest_run
             )
