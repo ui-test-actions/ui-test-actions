@@ -5,11 +5,18 @@
 <title>Live UI test session</title>
 <style>
   [hidden] { display: none !important; }
-  body { font: 1rem system-ui, sans-serif; max-width: 85rem; margin: 2rem auto; padding: 0 1rem; color: #18243a; }
-  form { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: .7rem 0; }
-  input, button { font: inherit; padding: .4rem .6rem; }
+  :root { color-scheme: light dark; --line: #9aa7b8; --muted: #5d6b7e; }
+  body { font: 1rem system-ui, sans-serif; max-width: 85rem; margin: 2rem auto; padding: 0 1rem; }
+  form, .bar { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin: .7rem 0; }
+  input, button, select { font: inherit; padding: .4rem .6rem; }
   button { cursor: pointer; }
-  img { display: block; max-width: 100%; max-height: 75vh; touch-action: none; cursor: crosshair; }
+  button[aria-pressed="true"] { outline: 2px solid #3a8be0; }
+  #stage { display: grid; justify-content: start; }
+  #stage canvas { grid-area: 1 / 1; max-width: 100%; max-height: 75vh; width: auto; height: auto; }
+  #frame { background: #0b1220; }
+  #surface { touch-action: none; }
+  #surface.controllable { cursor: crosshair; outline: 2px solid #e0a23a; }
+  #badge { color: var(--muted); font: .85rem ui-monospace, monospace; }
 </style>
 <h1>Live UI test session</h1>
 <form id="connect">
@@ -17,112 +24,136 @@
   <input id="token" type="password" autocomplete="off" spellcheck="false" required pattern="[0-9a-f]{64}" size="30">
   <button>Connect</button>
 </form>
-<form id="controls" hidden>
-  <button type="button" id="refresh">Refresh screenshot</button>
-  <label for="entry">Type into focused field</label>
-  <textarea id="entry" maxlength="8192" required dir="auto" rows="2"></textarea>
-  <button>Send text</button>
-</form>
-<p role="status" id="status">Enter the token to view the live screen.</p>
-<img id="screen" alt="Runner screenshot" hidden>
-<script>
-  const $ = id => document.getElementById(id);
-  const screen = $('screen');
-  let token = '', imageURL, start, busy = false, unicode = false;
+<div class="bar" id="controls" hidden>
+  <button type="button" id="pause" aria-pressed="false">Pause</button>
+  <label>Quality
+    <select id="quality"><option value="640">Low</option><option value="960" selected>Standard</option><option value="1440">High</option></select>
+  </label>
+  <button type="button" id="overlay" aria-pressed="false">Element bounds</button>
+  <button type="button" id="takeover" aria-pressed="false">Take over</button>
+  <span id="badge" aria-live="off"></span>
+</div>
+<p role="status" id="status">Enter the token to watch the live screen.</p>
+<div id="stage" hidden>
+  <canvas id="frame" width="16" height="9" aria-label="Live application screen"></canvas>
+  <canvas id="surface" width="16" height="9" aria-hidden="true"></canvas>
+</div>
+<script type="module">
+  import { LivePlayer, bindInput, drawOverlay } from '/live.js'
+  const $ = id => document.getElementById(id)
+  let token = '', player, hold = null, overlay = null, overlayGeneration
+  const status = text => { $('status').textContent = text }
 
-  async function request(path, body) {
-    const headers = { Authorization: 'Bearer ' + token };
-    const options = { headers, cache: 'no-store', redirect: 'error', mode: 'same-origin' };
+  async function request(path, body, { signal, keepalive } = {}) {
+    const headers = { Authorization: 'Bearer ' + token }
+    const options = { headers, cache: 'no-store', redirect: 'error', mode: 'same-origin', signal, keepalive }
     if (body) {
-      headers['Content-Type'] = 'application/json';
-      Object.assign(options, { method: 'POST', body: JSON.stringify(body) });
+      headers['Content-Type'] = 'application/json'
+      Object.assign(options, { method: 'POST', body: JSON.stringify(body) })
     }
-    const response = await fetch(path.startsWith('/') ? path : '/v1/' + path, options);
+    const response = await fetch(path, options)
     if (!response.ok) {
-      const details = await response.json().catch(() => ({}));
-      throw new Error(details.error?.message || details.error || 'Request failed (HTTP ' + response.status + ').');
+      const details = await response.json().catch(() => ({}))
+      const error = new Error(details.error?.message || 'Request failed (HTTP ' + response.status + ').')
+      error.status = response.status
+      throw error
     }
-    return response;
+    return response
   }
 
-  async function snapshot() {
-    const image = await (await request('screenshot')).blob();
-    const next = URL.createObjectURL(image);
-    screen.src = next;
-    screen.hidden = false;
-    if (imageURL) URL.revokeObjectURL(imageURL);
-    imageURL = next;
+  function paintOverlay() {
+    drawOverlay($('surface'), $('frame'), $('overlay').getAttribute('aria-pressed') === 'true' ? overlay : null)
   }
 
-  async function perform(action) {
-    if (busy) return;
-    busy = true;
-    try { await action(); }
-    catch (error) { $('status').textContent = error.message; }
-    finally { busy = false; }
+  async function refreshOverlay(generation) {
+    overlayGeneration = generation
+    overlay = await (await request('/v2/live/overlay')).json().catch(() => null)
+    paintOverlay()
   }
 
-  $('connect').onsubmit = event => {
-    event.preventDefault();
-    perform(async () => {
-      token = $('token').value.trim();
-      $('token').value = '';
-      $('controls').hidden = true;
-      screen.hidden = true;
-      const session = await (await request('session')).json();
-      const capabilities = await request('/v2/capabilities').then(result => result.json()).catch(() => ({}));
-      unicode = !!capabilities.commands?.['text.insert'];
-      $('entry').maxLength = unicode ? 8192 : 256;
-      await snapshot();
-      $('controls').hidden = false;
-      $('status').textContent = 'Connected to ' + session.target + '. Click or drag on the screenshot.';
-    });
-  };
-
-  $('refresh').onclick = () => perform(snapshot);
-  async function send(body) {
-    await request('input', body);
-    await new Promise(resolve => setTimeout(resolve, 250));
-    await snapshot();
+  function renderHold() {
+    $('takeover').setAttribute('aria-pressed', String(!!hold))
+    $('takeover').textContent = hold ? 'Release' : 'Take over'
+    $('surface').classList.toggle('controllable', !!hold)
   }
-  $('controls').onsubmit = event => {
-    event.preventDefault();
-    perform(async () => {
-      if (unicode) {
-        await request('/v2/action', { command: 'text.insert', params: { text: $('entry').value } });
-        await new Promise(resolve => setTimeout(resolve, 250));
-        await snapshot();
+
+  function onFrame(meta) {
+    $('badge').textContent = player.badge()
+    // A frame requested before the hold started still reports the old state.
+    if (hold && !meta.takeover && player.requested > hold.since) {
+      hold = null
+      status('Human Takeover ended. Input is disabled again.')
+    }
+    renderHold()
+    if ($('overlay').getAttribute('aria-pressed') === 'true' && meta.gen !== overlayGeneration) {
+      refreshOverlay(meta.gen).catch(() => {})
+    } else if ($('surface').width !== $('frame').width || $('surface').height !== $('frame').height) paintOverlay()
+  }
+
+  $('connect').onsubmit = async event => {
+    event.preventDefault()
+    try {
+      token = $('token').value.trim()
+      $('token').value = ''
+      const session = await (await request('/v1/session')).json()
+      const capabilities = await (await request('/v2/capabilities')).json()
+      if (!capabilities.live?.enabled) throw new Error(capabilities.live?.reason || 'Live view is disabled for this session.')
+      player?.stop()
+      player = new LivePlayer({
+        canvas: $('frame'),
+        edge: Number($('quality').value),
+        fetchFrame: async ({ after, edge, fps, wait, viewer, signal }) => {
+          const query = new URLSearchParams({ viewer, after, edge, fps, wait })
+          return (await request('/v2/live/frame?' + query, null, { signal })).arrayBuffer()
+        },
+        leave: viewer => request('/v2/live/leave', { viewer }, { keepalive: true }),
+        onFrame,
+        onStatus: error => status(error.message),
+      })
+      player.start()
+      $('connect').hidden = true
+      $('controls').hidden = false
+      $('stage').hidden = false
+      status('Watching ' + session.target + '. Take over to send input.')
+    } catch (error) { status(error.message) }
+  }
+
+  $('pause').onclick = () => {
+    const paused = $('pause').getAttribute('aria-pressed') !== 'true'
+    $('pause').setAttribute('aria-pressed', String(paused))
+    $('pause').textContent = paused ? 'Resume' : 'Pause'
+    paused ? player.stop() : player.start()
+  }
+  $('quality').onchange = () => player.setProfile({ edge: Number($('quality').value) })
+  $('overlay').onclick = () => {
+    const on = $('overlay').getAttribute('aria-pressed') !== 'true'
+    $('overlay').setAttribute('aria-pressed', String(on))
+    on ? refreshOverlay(player.meta?.gen).catch(error => status(error.message)) : paintOverlay()
+  }
+  $('takeover').onclick = async () => {
+    try {
+      if (hold) {
+        await request('/v1/takeover/release', { hold_id: hold.id })
+        hold = null
+        status('Released. Automation resumes.')
       } else {
-        await send({ action: 'type', text: $('entry').value });
+        const result = await (await request('/v1/takeover/start', { reason: 'Live viewer takeover', ttl_ms: 600000 })).json()
+        hold = { id: result.hold_id, since: performance.now() }
+        status('Human Takeover active. Automation is paused. Click, drag or type on the screen.')
       }
-      $('entry').value = '';
-    });
-  };
-
-  function point(event) {
-    const rect = screen.getBoundingClientRect();
-    return {
-      x: Math.max(0, Math.min(screen.naturalWidth - 1, Math.floor((event.clientX - rect.left) * screen.naturalWidth / rect.width))),
-      y: Math.max(0, Math.min(screen.naturalHeight - 1, Math.floor((event.clientY - rect.top) * screen.naturalHeight / rect.height)))
-    };
+    } catch (error) { status(error.message) }
+    renderHold()
   }
-  screen.ondragstart = event => event.preventDefault();
-  screen.onpointerdown = event => {
-    if (busy || event.button !== 0) return;
-    start = { ...point(event), time: performance.now() };
-    screen.setPointerCapture(event.pointerId);
-  };
-  screen.onpointercancel = () => { start = null; };
-  screen.onpointerup = event => {
-    if (!start) return;
-    const { x, y, time } = start;
-    const end = point(event);
-    start = null;
-    const drag = Math.hypot(end.x - x, end.y - y) > 10;
-    const body = drag
-      ? { action: 'swipe', x, y, end_x: end.x, end_y: end.y, duration_ms: Math.round(Math.max(100, Math.min(3000, performance.now() - time))) }
-      : { action: 'click', x, y };
-    perform(() => send(body));
-  };
+  bindInput($('surface'), {
+    toScreen: (event, element) => player.toScreen(event, element),
+  }, {
+    enabled: () => !!hold,
+    send: body => request('/v2/live/input', { ...body, hold_id: hold.id }),
+    onError: error => status(error.message),
+  })
+  addEventListener('pagehide', () => {
+    if (hold) request('/v1/takeover/release', { hold_id: hold.id }, { keepalive: true }).catch(() => {})
+    player?.stop()
+  })
 </script>
 </html>

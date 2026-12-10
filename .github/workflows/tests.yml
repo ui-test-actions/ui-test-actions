@@ -32,6 +32,7 @@ jobs:
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           node --check dashboard_assets/dashboard.js
+          node --check dashboard_assets/live.js
           node --check sdk/typescript/index.ts
       - name: Test mobile LAN relay and packet filtering
         if: matrix.runner == 'ubuntu-24.04'

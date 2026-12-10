@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import select
 import socket
 import ssl
 import signal
@@ -18,11 +19,13 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qsl, urlsplit
 
 from automation import Automation, CACHE_SIZE, HARNESS_REVISION, LEDGER_SIZE, REQUEST_ID_LIMIT, error_result
-from contract import CommandError, REQUEST_ID, validate
+from contract import COMMANDS, CommandError, REQUEST_ID, validate
 from exchange import Exchange
 from lease import HoldLease
+from live import FRAME_TYPE, LiveStream
 from transports import prepare_transport
 
 
@@ -144,6 +147,44 @@ class Desktop:
         image.save(buffer, "PNG")
         return buffer.getvalue()
 
+    # Live view grabs the screen without encoding PNG. Screen grabs do not interfere with input or accessibility
+    # calls, so frames continue while a command runs, at a reduced rate.
+    live_policy = {"exclusive": False, "min_interval": 0.066, "duty": 0.5, "busy_interval": 0.5}
+
+    def live_capture(self, _max_edge):
+        if self.target in ("macos", "ios"):
+            image = self.quartz_frame()
+            if image is not None:
+                return image
+        from PIL import ImageGrab
+        return ImageGrab.grab()
+
+    def quartz_frame(self):
+        """Read the main display through Quartz instead of a `screencapture` process, when permitted."""
+        q = getattr(self, "quartz", None)
+        if q is None or getattr(self, "quartz_unavailable", False):
+            return None
+        try:
+            from PIL import Image
+            if hasattr(q, "CGPreflightScreenCaptureAccess") and not q.CGPreflightScreenCaptureAccess():
+                raise PermissionError("Screen capture access is not granted.")
+            frame = q.CGDisplayCreateImage(q.CGMainDisplayID())
+            info = q.CGImageGetBitmapInfo(frame) if frame is not None else 0
+            # Accept only 32-bit little-endian pixels with the alpha or padding byte first, which is BGRX in memory.
+            if (frame is None or q.CGImageGetBitsPerPixel(frame) != 32 or info & 0x7000 != 0x2000
+                    or info & 0x1F not in (2, 4, 6)):
+                raise ValueError("Unsupported display pixel format.")
+            width, height = q.CGImageGetWidth(frame), q.CGImageGetHeight(frame)
+            stride = q.CGImageGetBytesPerRow(frame)
+            data = bytes(q.CGDataProviderCopyData(q.CGImageGetDataProvider(frame)))
+            if len(data) < stride * height:
+                raise ValueError("Incomplete display frame.")
+            return Image.frombuffer("RGB", (width, height), data, "raw", "BGRX", stride, 1)
+        except Exception:
+            # Fall back to Pillow's screencapture path for the rest of the session.
+            self.quartz_unavailable = True
+            return None
+
     def pointer(self, kind, points, duration):
         x, y = points[0]
         if self.target == "windows":
@@ -200,7 +241,7 @@ class Desktop:
 
 class Session(ThreadingHTTPServer):
     def __init__(self, digest, backend, target, driver=None, exchange=None, network=None, diagnostics=None,
-                 *, transport=None, isolation_store=None, isolation_lease=None):
+                 *, transport=None, isolation_store=None, isolation_lease=None, live=None):
         super().__init__(transport.bind if transport else ("127.0.0.1", 0), Handler)
         self.context = transport.context if transport else None
         self.expected_host = None
@@ -226,6 +267,21 @@ class Session(ThreadingHTTPServer):
             isolation_store=isolation_store, isolation_lease=isolation_lease,
         )
         self.workers = threading.BoundedSemaphore(48)
+        # Last time a command started or finished, for capture paths that wait for a quiet link.
+        self.command_activity = 0.0
+        self.live = LiveStream(self, **(live or {}))
+
+    def acquire_command_lock(self):
+        """Take the session lock for a command. A live frame capture yields to it instead of causing `session_busy`."""
+        # Command activity delays exclusive live captures that wait for a quiet link.
+        self.command_activity = time.monotonic()
+        if self.lock.acquire(blocking=False):
+            return True
+        return self.live.acquire_for_command(self.lock)
+
+    def release_command_lock(self):
+        self.command_activity = time.monotonic()
+        self.lock.release()
 
     def seconds_remaining(self):
         return max(0, round(self.deadline - time.monotonic()))
@@ -378,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
                          "connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(payload)
@@ -439,13 +495,22 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, self.server.id.encode("ascii"), "text/plain")
         elif self.path == "/":
             self.reply(200, (ROOT / "client.html").read_bytes(), "text/html; charset=utf-8")
+        elif self.path == "/live.js":
+            self.reply(200, (ROOT / "dashboard_assets" / "live.js").read_bytes(), "text/javascript; charset=utf-8")
         elif self.authorized():
-            if self.path == "/v2/capabilities":
+            if self.path.startswith("/v2/live/"):
+                self.live_get()
+            elif self.path == "/v2/capabilities":
                 self.reply(200, {
                     "api_version": 2, "id": self.server.id, "target": self.server.target,
                     "harness_revision": HARNESS_REVISION,
                     "screen": {"width": self.server.size[0], "height": self.server.size[1]},
                     "commands": self.server.automation.capabilities(),
+                    "live": {"enabled": self.server.live.enabled and not self.server.live.unsupported,
+                             "supported": not self.server.live.unsupported,
+                             **({"reason": self.server.live.unsupported} if self.server.live.unsupported else {}),
+                             "max_viewers": self.server.live.max_viewers,
+                             "input": "human_takeover", "frame_type": FRAME_TYPE},
                     "limits": {"max_batch_steps": 64, "replay_window": CACHE_SIZE,
                                "ledger_window": LEDGER_SIZE, "max_request_bytes": 131072,
                                "max_request_ids": REQUEST_ID_LIMIT},
@@ -499,6 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                     "active_action_id": self.server.automation.active_action_id,
                     **{key: value for key, value in self.server.automation.busy_details().items()
                        if key != "active_action_id"},
+                    "live_viewers": self.server.live.viewer_count(),
                     "driver_ready": True,
                 })
             elif self.path == "/v1/session":
@@ -512,7 +578,7 @@ class Handler(BaseHTTPRequestHandler):
                     "harness_revision": HARNESS_REVISION,
                 })
             elif self.path == "/v1/screenshot":
-                if not self.server.lock.acquire(blocking=False):
+                if not self.server.acquire_command_lock():
                     # The legacy string stays for older clients; the fields say what holds the session (#50).
                     self.reply(429, {"error": "The session is busy", "retry_after_ms": BUSY_RETRY_AFTER_MS,
                                      **self.server.automation.busy_details()})
@@ -528,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(502, {"error": "Screenshot failed"})
                         return
                 finally:
-                    self.server.lock.release()
+                    self.server.release_command_lock()
                 self.reply(200, screenshot, "image/png")
             else:
                 self.reply(404, {"error": "Unknown endpoint"})
@@ -612,6 +678,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/v2/action", "/v2/batch"):
             self.execute_v2()
             return
+        if self.path in ("/v2/live/leave", "/v2/live/input"):
+            self.live_post()
+            return
         if self.path != "/v1/input":
             self.reply(404, {"error": "Unknown endpoint"}, close=True)
             return
@@ -622,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
             data = self.read_json(size)
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
-            if not self.server.lock.acquire(blocking=False):
+            if not self.server.acquire_command_lock():
                 raise self.busy_error("Another command is running.")
             try:
                 if time.monotonic() >= self.server.deadline:
@@ -631,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.automation.snapshot = None
                 self.server.automation.trace.legacy(self.guarded_input(data))
             finally:
-                self.server.lock.release()
+                self.server.release_command_lock()
         except CommandError as error:
             self.reply(error.status, {"error": error_result(error)})
             return
@@ -644,6 +713,161 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(502, {"error": "Input failed"})
             return
         self.reply(200, {"ok": True})
+
+    def live_query(self, query):
+        try:
+            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query), max_num_fields=8)
+        except ValueError:
+            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait and delta query parameters.") from None
+        values = dict(pairs)
+        if (len(values) != len(pairs) or set(values) - {"viewer", "after", "edge", "fps", "wait", "delta"}
+                or "viewer" not in values or values.get("delta", "1") not in ("0", "1")):
+            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait and delta query parameters.")
+        numbers = {}
+        for name, default in (("after", 0), ("edge", 960), ("fps", 8), ("wait", 8000)):
+            raw = values.get(name)
+            if raw is None:
+                numbers[name] = default
+            elif re.fullmatch(r"[0-9]{1,16}", raw):
+                numbers[name] = int(raw)
+            else:
+                raise CommandError("invalid_arguments", f"{name} must be a non-negative integer.")
+        numbers["delta"] = values.get("delta", "1") == "1"
+        return values["viewer"], numbers
+
+    def peer_connected(self):
+        """Whether the viewer still waits. A waiting browser sends nothing, so a readable socket means it closed."""
+        connection = self.connection
+        try:
+            readable = select.select([connection], [], [], 0)[0]
+        except (OSError, ValueError):
+            return False
+        if not readable:
+            return True
+        if isinstance(connection, ssl.SSLSocket):
+            return False
+        try:
+            return bool(connection.recv(1, socket.MSG_PEEK))
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+
+    def live_get(self):
+        live = self.server.live
+        parsed = urlsplit(self.path)
+        try:
+            if parsed.path == "/v2/live/frame":
+                viewer, numbers = self.live_query(parsed.query)
+                with live.slot():
+                    data = live.next_frame(viewer, after=numbers["after"], edge=numbers["edge"], fps=numbers["fps"],
+                                           wait_ms=numbers["wait"], delta=numbers["delta"],
+                                           connected=self.peer_connected)
+                    if data is None:
+                        self.close_connection = True
+                        return
+                    self.reply(200, data, FRAME_TYPE)
+                return
+            if parsed.query:
+                raise CommandError("invalid_arguments", "This live endpoint takes no query parameters.")
+            if parsed.path == "/v2/live/status":
+                self.reply(200, live.status_report())
+                return
+            if parsed.path == "/v2/live/overlay":
+                live.require_available()
+                try:
+                    overlay = live.overlay()
+                except RuntimeError:
+                    # A command replaced the snapshot while it was read. The viewer asks again.
+                    raise CommandError("overlay_busy", "The snapshot changed while it was read.", 409,
+                                       retryable=True) from None
+                self.reply(200, overlay)
+                return
+            raise CommandError("unknown_endpoint", "Unknown live endpoint.", 404)
+        except CommandError as error:
+            self.reply(error.status, {"ok": False, "error": error_result(error)})
+
+    def live_post(self):
+        body_read = False
+        try:
+            size = self.body_size()
+            if self.headers.get_content_type() != "application/json":
+                raise CommandError("invalid_media_type", "Expected application/json.", 415)
+            if not 1 <= size <= 16384:
+                raise CommandError("request_too_large", "The request must contain 1–16384 bytes.", 413)
+            body = self.read_json(size)
+            body_read = True
+            if not isinstance(body, dict):
+                raise CommandError("invalid_arguments", "Expected a JSON object.")
+            if self.path == "/v2/live/leave":
+                self.reply(200, self.server.live.leave(body.get("viewer")))
+            else:
+                self.reply(200, self.live_input(body))
+        except CommandError as error:
+            self.reply(error.status, {"ok": False, "error": error_result(error)}, close=not body_read)
+
+    def live_input(self, body):
+        """Forward a viewer's pointer or keyboard input. Accepted only from the holder of an active Human Takeover."""
+        server = self.server
+        automation = server.automation
+        server.live.require_available()
+        hold = automation.local_takeover
+        hold_id = body.get("hold_id")
+        if not (hold.get("active") and isinstance(hold_id, str) and isinstance(hold.get("hold_id"), str)
+                and hmac.compare_digest(hold_id.encode(), hold["hold_id"].encode())):
+            raise CommandError("takeover_required", "Start Human Takeover and send its hold_id before live input.", 423)
+        current = automation.dispatch("takeover.status", {}).get("human_takeover") or {}
+        if not current.get("active") or current.get("hold_id") != hold["hold_id"]:
+            raise CommandError("takeover_expired", "The Human Takeover hold has ended. Start it again.", 423)
+        command, params, legacy = self.live_command(body)
+        if not server.acquire_command_lock():
+            raise self.busy_error("Another command is running.")
+        started = time.monotonic()
+        try:
+            automation.check_live()
+            if command:
+                result = automation.dispatch(command, params)
+                automation.trace.command(command, params, result,
+                                         duration_ms=round((time.monotonic() - started) * 1000))
+            else:
+                result = self.apply_input(legacy)
+                automation.trace.legacy(result)
+        except ValueError as error:
+            raise CommandError("invalid_arguments", str(error)) from None
+        except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as error:
+            print(f"Live input backend error: {type(error).__name__}", flush=True)
+            raise CommandError("input_failed", "The input could not be applied.", 502) from None
+        finally:
+            server.release_command_lock()
+        return {"ok": True, "action": body.get("action"), "command": command or "legacy",
+                "result": result if isinstance(result, dict) else {}}
+
+    def live_command(self, body):
+        """Map a viewer gesture to the session's semantic command, or to the legacy input path."""
+        action = body.get("action")
+        fields = {"click": ("x", "y"), "drag": ("x", "y", "end_x", "end_y", "duration_ms"),
+                  "text": ("text",), "key": ("keys",)}
+        if action not in fields or set(body) - {"hold_id", "action", *fields[action]}:
+            raise CommandError("invalid_arguments", "Send click, drag, text or key input with its fields only.")
+        params = {name: body[name] for name in fields[action] if name in body}
+        driver = self.server.automation.driver
+        provided = set(driver.capabilities()) if driver is not None else set()
+        if action == "click":
+            candidates, legacy = ("pointer.click",), {"action": "click", **params}
+        elif action == "drag":
+            candidates = ("pointer.drag", "pointer.swipe")
+            legacy = {"action": "swipe", **params}
+        elif action == "text":
+            candidates, legacy = ("text.insert",), {"action": "type", **params}
+        else:
+            candidates, legacy = ("keyboard.press",), None
+        for command in candidates:
+            if command in provided:
+                validate(params, COMMANDS[command], "params")
+                return command, params, None
+        if legacy is None or self.server.backend is None:
+            raise CommandError("unsupported_input", "This session cannot forward that input.", 422)
+        return None, None, legacy
 
     def busy_error(self, message):
         """A 429 that names the running action, so a client can wait for it instead of giving up (#50)."""
@@ -661,13 +885,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise CommandError("request_too_large", f"The request must contain 1–{max_bytes} bytes.", 413)
             request = self.read_json(size)
             body_read = True
-            if not self.server.lock.acquire(blocking=False):
+            if not self.server.acquire_command_lock():
                 raise self.busy_error("Another command is running. Retry the same request ID.")
             try:
                 self.server.automation.check_live()
                 status, payload = self.server.automation.execute(request, batch=self.path == "/v2/batch")
             finally:
-                self.server.lock.release()
+                self.server.release_command_lock()
         except CommandError as error:
             status, payload = error.status, {"ok": False, "error": error_result(error)}
         self.reply(status, payload, close=not body_read)
@@ -814,6 +1038,21 @@ def _initial_capture(session, startup_timeout, cancelled):
     raise RuntimeError(f"Initial screenshot capture failed: {last_error}")
 
 
+def live_settings(env):
+    """Live view configuration from the action inputs. Live view costs nothing until a viewer attaches."""
+    enabled = (env.get("UI_TEST_LIVE_VIEW") or "true").strip().lower()
+    if enabled not in ("true", "false", "1", "0"):
+        raise ValueError("live-view must be true or false.")
+    numbers = {}
+    for name, key, default in (("max_viewers", "UI_TEST_LIVE_MAX_VIEWERS", "4"),
+                               ("cpu_percent", "UI_TEST_LIVE_CPU_PERCENT", "10")):
+        raw = (env.get(key) or default).strip()
+        if not re.fullmatch(r"[0-9]{1,3}", raw):
+            raise ValueError(f"{key} must be an integer.")
+        numbers[name] = int(raw)
+    return {"enabled": enabled in ("true", "1"), **numbers}
+
+
 def selected_x86sim(target, system, env):
     """Return explicit x86Sim CLI executable when Linux x86Sim iOS backend is selected (#85)."""
     selector = (env.get("UI_TEST_IOS_BACKEND") or "").strip().lower()
@@ -853,6 +1092,7 @@ def main(control):
         raise ValueError("token-sha256 must be a 64-character lowercase SHA-256 hex digest")
     duration = duration_setting("UI_TEST_DURATION", 1, 180)
     startup = duration_setting("UI_TEST_STARTUP_TIMEOUT", 1, 1800)
+    live = live_settings(os.environ)
     processes = []
     driver = remote_ios_driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
     with tempfile.TemporaryDirectory(prefix="live-ui-") as directory:
@@ -881,6 +1121,9 @@ def main(control):
                 raise ValueError("ios-axe-path requires an iOS Simulator without Appium.")
             if (xctest_url or xctest_run) and target != "ios":
                 raise ValueError("ios-xctest-url/ios-xctest-run requires an iOS target.")
+            if xctest_run and not axe_path:
+                # The runner is started only alongside AXe; alone it would leave the session without a screen backend.
+                raise ValueError("ios-xctest-run requires ios-axe-path.")
             native_ios = target == "ios" and bool(
                 linux_ios or remote_physical_ios or webdriver_url or axe_path or xctest_url or xctest_run
             )
@@ -978,6 +1221,9 @@ def main(control):
                 driver = backend = remote_ios_driver
             elif target == "android":
                 from mobile import Android
+                if webdriver_url:
+                    # Android allows one UiAutomation client. UiAutomator2 needs it, so the daemon must not take it.
+                    os.environ["UI_TEST_ANDROID_A11Y_DAEMON"] = "0"
                 backend = android_backend or Android(device)
                 driver = load_driver(backend, target, checked_ios_device=checked_ios_device)
             else:
@@ -1030,7 +1276,7 @@ def main(control):
                 driver = backend = IosXCTestDriver(xctest_url, driver, token=xctest_token)
             with Session(digest, backend, target, driver, exchange, network, diagnostics,
                          transport=transport, isolation_store=isolation_store,
-                         isolation_lease=isolation_lease) as session:
+                         isolation_lease=isolation_lease, live=live) as session:
                 session.startup = startup_observation
                 if platform.system() == "Darwin" and target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
                     try:
@@ -1092,6 +1338,7 @@ def main(control):
                     with session.deadline_lock:
                         session.deadline = 0
                     session.automation.recording.stop.set()
+                    session.live.close()
                     session.shutdown()
         finally:
             if xctest_proc is not None:

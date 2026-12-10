@@ -23,19 +23,32 @@
       </section>
     </aside>
     <div class="workspace">
+      <section class="panel" id="wall-panel">
+        <div class="heading">
+          <h2>All devices</h2>
+          <button id="wall" type="button" aria-pressed="false">Watch all</button>
+        </div>
+        <div id="wall-grid" class="wall" hidden></div>
+      </section>
       <section class="panel screen-panel">
         <div class="heading screen-toolbar">
           <div><h2 id="screen-title">Live screen</h2><span id="dimensions"></span></div>
           <div class="controls">
             <button id="refresh-screen" type="button" disabled>Capture</button>
-            <button id="live" type="button" aria-pressed="false" disabled>Live preview</button>
+            <button id="live" type="button" aria-pressed="false" disabled>Live view</button>
+            <button id="bounds" type="button" aria-pressed="false" disabled>Element bounds</button>
+            <button id="takeover" type="button" aria-pressed="false" disabled>Take over</button>
             <label><input id="touch" type="checkbox" disabled> Interact</label>
           </div>
         </div>
         <div id="viewport">
           <p id="screen-empty">Select an available device.</p>
-          <img id="screen" alt="Current application screen" hidden>
+          <div id="stage" hidden>
+            <canvas id="frame" width="16" height="9" aria-label="Current application screen"></canvas>
+            <canvas id="surface" width="16" height="9" aria-hidden="true"></canvas>
+          </div>
         </div>
+        <p id="badge" class="muted" aria-live="off"></p>
       </section>
       <div class="details">
         <section class="panel">

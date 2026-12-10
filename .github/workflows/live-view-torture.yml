@@ -1,0 +1,95 @@
+name: Live view torture and token scan
+
+on:
+  push:
+    paths:
+      - 'tests/test_live_view_torture.py'
+      - 'verification/live_view_torture.py'
+      - 'verification/scan_logs_for_tokens.py'
+      - '.github/workflows/live-view-torture.yml'
+      - 'live.py'
+      - 'session.py'
+      - 'automation.py'
+      - 'device_isolation.py'
+      - 'contract.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  torture:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux
+          - runner: windows-2025
+            target: windows
+          - runner: macos-15
+            target: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+
+      - name: Create a session token for the soak
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, secrets
+          from pathlib import Path
+          token = secrets.token_hex(32)
+          print(f"::add-mask::{token}", flush=True)
+          path = Path(os.environ["RUNNER_TEMP"], "live-torture-token")
+          path.write_text(token, encoding="ascii")
+          try:
+              os.chmod(path, 0o600)
+          except OSError:
+              pass
+          PY
+
+      - name: Run the standard-library torture tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -p 'test_live_view_torture.py' -v 2>&1 \
+            | tee "$RUNNER_TEMP/live-torture-unit-${{ matrix.target }}.log"
+
+      - name: Soak churn, viewers, commands, takeover and leaks
+        shell: bash
+        run: |
+          set -o pipefail
+          python verification/live_view_torture.py --cycles 500 --viewers 8 --seconds 120 \
+            --token-file "$RUNNER_TEMP/live-torture-token" \
+            --output "$RUNNER_TEMP/live-view-torture-${{ matrix.target }}.json" 2>&1 \
+            | tee "$RUNNER_TEMP/live-torture-soak-${{ matrix.target }}.log"
+
+      - name: Scan logs and artifacts for the token
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          python verification/scan_logs_for_tokens.py \
+            "$RUNNER_TEMP/live-torture-unit-${{ matrix.target }}.log" \
+            "$RUNNER_TEMP/live-torture-soak-${{ matrix.target }}.log" \
+            "$RUNNER_TEMP/live-view-torture-${{ matrix.target }}.json" \
+            "$RUNNER_TEMP/live-torture-scan-${{ matrix.target }}.log" \
+            --token-file "$RUNNER_TEMP/live-torture-token" --digest-ok 2>&1 \
+            | tee "$RUNNER_TEMP/live-torture-scan-${{ matrix.target }}.log"
+
+      - name: Upload the torture report and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-view-torture-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/live-view-torture-${{ matrix.target }}.json
+            ${{ runner.temp }}/live-torture-*.log
+          if-no-files-found: warn

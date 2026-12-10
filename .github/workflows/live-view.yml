@@ -1,0 +1,55 @@
+name: Live view cost on real desktops
+on:
+  push:
+    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', '.github/workflows/live-view.yml']
+  pull_request:
+    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', '.github/workflows/live-view.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux
+          - runner: windows-2025
+            target: windows
+          - runner: macos-15
+            target: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install the session's desktop dependencies
+        shell: bash
+        run: |
+          deps=(Pillow==12.2.0)
+          if [[ "${{ matrix.target }}" == windows ]]; then deps+=(PyAutoGUI==0.9.54); fi
+          if [[ "${{ matrix.target }}" == macos ]]; then deps+=(pyobjc-framework-Quartz==12.1); fi
+          python -m pip install --disable-pip-version-check "${deps[@]}"
+          if [[ "${{ matrix.target }}" == linux ]]; then
+            sudo apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends xvfb python3-tk
+          fi
+      - name: Measure idle and watched cost
+        shell: bash
+        run: |
+          if [[ "${{ matrix.target }}" == linux ]]; then
+            xvfb-run -a -s "-screen 0 1280x800x24" \
+              python verification/live_view_benchmark.py --target linux --animate-python /usr/bin/python3 --output live-view-${{ matrix.target }}.json
+          else
+            python verification/live_view_benchmark.py --target ${{ matrix.target }} --output live-view-${{ matrix.target }}.json
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: live-view-${{ matrix.target }}
+          path: live-view-${{ matrix.target }}.json
+          if-no-files-found: warn

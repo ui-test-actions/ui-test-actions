@@ -2,7 +2,7 @@
 
 The consumer workflows use `ui-test-actions/ui-test-actions@b57a9501805d6b75f94c6fa7ac1df4e37726a959`. GitHub's job setup logs identify that exact resolved action SHA. The short consumer runs used workflow commit `63613313fb573caec4d72cace62884d51809fa39`. The first hour runs and cancellation runs used workflow commit `4c944299580ab7eb1f515abc7af077a62dba3f3c`. The iOS hour and cancellation reruns used workflow commit `0b50eb7e586a23dc02dced1f3796e14bd5167507` with the `macos-26` image. The desktop and mobile proof workflow definitions were identical at all three commits.
 
-[Setup and external client](../../../README.md#add-the-action-to-a-workflow) · [Full verification report](../README.md) · [Desktop proof workflow](../../../.github/workflows/desktop.yml) · [Mobile proof workflow](../../../.github/workflows/mobile.yml)
+[Setup and external client](../../../README.md#1-add-the-action-to-a-workflow) · [Full verification report](../README.md) · [Desktop proof workflow](../../../.github/workflows/desktop.yml) · [Mobile proof workflow](../../../.github/workflows/mobile.yml)
 
 ## Hosted runs and observations
 

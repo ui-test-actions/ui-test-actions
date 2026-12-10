@@ -102,6 +102,8 @@ class RemotePhysicalIosDriver:
     """First-class public `ui-test-actions` driver for remote physical iOS devices."""
 
     supports_semantic_click_target = True
+    # Live view is not offered here. Frames would share the RSD tunnel with automation and delay commands.
+    live_unsupported = "Live view is not available for remote physical iOS sessions. Use screenshot.capture."
 
     def __init__(
         self,

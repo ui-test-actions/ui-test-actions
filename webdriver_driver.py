@@ -248,6 +248,11 @@ class WebDriverMobile:
         except (TypeError, ValueError, binascii.Error):
             raise RuntimeError("Appium did not return a valid screenshot.") from None
 
+    live_policy = {"exclusive": True, "min_interval": 0.25, "duty": 0.3}
+
+    def live_capture(self, _max_edge):
+        return self.capture_image()
+
     def capture(self):
         image = self.capture_image()
         if not image.startswith(PNG) or len(image) < 24:

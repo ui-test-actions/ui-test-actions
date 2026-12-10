@@ -585,6 +585,13 @@ def looks_like_remote_ios_sheet(tree: dict) -> bool:
     return False
 
 
+def live_scale(capture_size, max_edge):
+    """Runner screenshot scale that yields about `max_edge` pixels on the long side (the runner allows 0.25-1)."""
+    if not capture_size or max(capture_size) <= 0:
+        return 0.5
+    return max(0.25, min(1.0, max_edge / max(capture_size)))
+
+
 class IosXCTestDriver:
     """Standalone iOS driver backed by `UitaXCTestRunner` (supports physical iOS devices & Simulators)."""
 
@@ -633,6 +640,15 @@ class IosXCTestDriver:
             out = BytesIO()
             img.save(out, "PNG")
             return out.getvalue()
+
+    # The runner serves one request at a time, so frames share the session lock with automation.
+    live_policy = {"exclusive": True, "min_interval": 0.25, "duty": 0.3}
+
+    def live_capture(self, max_edge):
+        """A JPEG scaled by the runner, for live view."""
+        if getattr(self.mobile, "is_physical_ios", False):
+            raise NotImplementedError("Physical devices use the standard capture path.")
+        return self.client.screenshot(fmt="jpeg", quality=70, scale=live_scale(self.capture_size, max_edge))
 
     def pointer(self, kind, points, duration):
         x, y = points[0]

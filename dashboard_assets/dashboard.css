@@ -49,8 +49,17 @@ aside, .workspace, .stack { display: grid; gap: .75rem; align-content: start; mi
   min-height: 235px; display: grid; place-items: center; background: #080d16;
   border: 1px solid var(--ui-line); border-radius: 7px; overflow: hidden;
 }
-#screen { width: auto; max-width: 100%; height: auto; max-height: 630px; touch-action: none; }
-#screen.controllable { cursor: crosshair; }
+#stage { display: grid; }
+#stage canvas { grid-area: 1 / 1; width: auto; max-width: 100%; height: auto; max-height: 630px; }
+#surface { touch-action: none; }
+#surface.controllable { cursor: crosshair; }
+#surface.takeover { cursor: crosshair; outline: 2px solid #f0b45c; }
+#badge { margin-top: .45rem; font: .78rem ui-monospace, monospace; min-height: 1em; }
+.wall { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: .6rem; }
+.tile { display: grid; gap: .3rem; padding: .45rem; text-align: left; }
+.tile canvas { width: 100%; height: auto; max-height: 260px; object-fit: contain; background: #080d16; border-radius: 5px; }
+.tile small { color: var(--ui-muted); font-size: .72rem; }
+.tile[aria-pressed="true"] small { color: var(--ui-accent); }
 #screen-empty { padding: .8rem; color: var(--ui-muted); }
 .details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
 .details input[type="search"], .details select, .details textarea { width: 100%; }

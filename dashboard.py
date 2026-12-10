@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -15,17 +16,32 @@ from urllib.parse import urlsplit
 
 from agent import ClientError
 from contract import OPERATION_REQUEST, choice, obj, string, validate
+from live import FRAME_TYPE, LiveStream
 from ui_sdk import SessionGroup
 from workflow import read_mapping
 
 
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"), "/dashboard.css": ("dashboard.css", "text/css"),
-          "/dashboard.js": ("dashboard.js", "text/javascript")}
+          "/dashboard.js": ("dashboard.js", "text/javascript"), "/live.js": ("live.js", "text/javascript")}
 MAX_INPUT = 256 * 1024
 RUN_REQUEST = obj(("mode", "definition"), mode=choice("workflow", "coordinate"), device=string(64),
                   definition={"type": "object"}, inputs={"type": "object"})
 HISTORY_ID = re.compile(r"[a-f0-9]{32}")
 ARTIFACTS = {"before.png", "after.png", "failure.png"}
+
+
+# Local wording for runner errors a person can act on. Runner-supplied text is never shown.
+RUNNER_MESSAGES = {
+    "takeover_required": "Press Take over before sending input to this device.",
+    "takeover_expired": "Human Takeover ended on this device. Press Take over again.",
+    "human_takeover_active": "Another Human Takeover is active on this device. Wait for it to be released.",
+    "session_busy": "The device is running another command. Try again.",
+    "session_ended": "This session has ended.",
+    "live_disabled": "Live view is turned off for this session (live-view: false).",
+    "live_viewers_full": "The live viewer limit for this device is reached. Close another viewer and try again.",
+    "unsupported_command": "This device does not support that action.",
+    "unauthorized": "The runner rejected the session token.",
+}
 
 
 class Dashboard:
@@ -158,9 +174,12 @@ class Handler(BaseHTTPRequestHandler):
             code = data.get("code", "") if isinstance(data, dict) else ""
             if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 code = "runner_unavailable"
-            self.error(error.status or 502, code, "The active runner rejected or could not complete the request.")
+            self.error(error.status or 502, code, RUNNER_MESSAGES.get(code, "The active runner rejected or could not complete the request."))
         except LookupError:
             self.error(404, "not_found", "This device, report, or dashboard action was unavailable.")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The browser stopped waiting, for example when a live view is paused. Nothing is left to answer.
+            self.close_connection = True
         except (ValueError, TypeError, OSError, RecursionError):
             self.error(400, "invalid_request", "The dashboard could not use the supplied input.")
 
@@ -186,9 +205,20 @@ class Handler(BaseHTTPRequestHandler):
                 image = folder / "result" / segments[3]
                 if image.is_file() and image.resolve().is_relative_to(folder):
                     return self.reply(200, image.read_bytes(), "image/png")
+        if len(segments) == 9 and segments[:2] == ["api", "device"] and segments[3] == "live":
+            # /api/device/<name>/live/<after>/<edge>/<fps>/<wait>/<viewer>: relay one live frame.
+            if not all(re.fullmatch(r"[0-9]{1,16}", value) for value in segments[4:8]):
+                raise ValueError("Live frame parameters must be integers.")
+            after, edge, fps, wait = map(int, segments[4:8])
+            LiveStream.validate(segments[8], after, edge, fps, wait)
+            device = state.sessions.device(segments[2])
+            return self.reply(200, device.client.live_frame(segments[8], after, edge=edge, fps=fps, wait_ms=wait),
+                              FRAME_TYPE)
         if len(segments) == 4 and segments[:2] == ["api", "device"]:
             device = state.sessions.device(segments[2])
             operation = segments[3]
+            if operation == "overlay":
+                return self.reply(200, device.live_overlay())
             if operation == "screenshot":
                 return self.reply(200, device.screenshot(), "image/png")
             if operation == "recording":
@@ -226,6 +256,21 @@ class Handler(BaseHTTPRequestHandler):
             started = state.start(body)
             if started:
                 return self.reply(202, started)
+        elif len(segments) == 5 and segments[:2] == ["api", "device"] and segments[3] == "live":
+            device = state.sessions.device(segments[2])
+            if segments[4] == "leave":
+                return self.reply(200, device.client.live_leave(body.get("viewer")))
+            if segments[4] == "input":
+                # Input is accepted by the session only from the holder of an active Human Takeover.
+                return self.reply(200, device.client.live_input(body))
+            raise LookupError
+        elif len(segments) == 4 and segments[:2] == ["api", "device"] and segments[3] == "takeover":
+            device = state.sessions.device(segments[2])
+            if body.get("action") == "start":
+                return self.reply(200, device.client.takeover_start("Dashboard live takeover", ttl_ms=600000))
+            if body.get("action") == "release" and isinstance(body.get("hold_id"), str):
+                return self.reply(200, device.client.takeover_release(body["hold_id"]))
+            raise ValueError("Use start, or release with the hold_id.")
         elif len(segments) == 4 and segments[:2] == ["api", "device"] and segments[3] == "action":
             validate(body, OPERATION_REQUEST, "action")
             if state.writer.acquire(blocking=False):
@@ -252,20 +297,32 @@ def create_server(group, history, port=0):
     return server
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sessions", required=True, type=Path)
-    parser.add_argument("--history", type=Path)
-    parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args()
-    with create_server(SessionGroup.open(args.sessions), args.history or Path(mkdtemp(prefix="ui-dashboard-")), args.port) as server:
-        print(f"http://127.0.0.1:{server.server_port}/#access={server.dashboard.token}", flush=True)
+def serve(group, history=None, port=0, *, open_browser=False):
+    """Serve the dashboard for a SessionGroup until interrupted. Session tokens stay in this process."""
+    with create_server(group, history or Path(mkdtemp(prefix="ui-dashboard-")), port) as server:
+        url = f"http://127.0.0.1:{server.server_port}/#access={server.dashboard.token}"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Keep the dashboard access token out of CI logs.
+            print(f"::add-mask::{server.dashboard.token}", flush=True)
+        print(url, flush=True)
+        if open_browser:
+            import webbrowser
+            webbrowser.open(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             server.dashboard.executor.shutdown(wait=False, cancel_futures=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sessions", required=True, type=Path)
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+    serve(SessionGroup.open(args.sessions), args.history, args.port)
 
 
 if __name__ == "__main__":

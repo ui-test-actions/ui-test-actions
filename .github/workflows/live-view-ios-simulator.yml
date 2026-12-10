@@ -1,0 +1,149 @@
+name: Live view on the iOS Simulator and macOS
+"on":
+  push:
+    # Two macOS jobs per run: only the live stream, its harness and the simulator capture paths trigger them.
+    paths:
+      - '.github/workflows/live-view-ios-simulator.yml'
+      - 'verification/live_view_ios_simulator.py'
+      - 'live.py'
+      - 'ios_axe.py'
+      - 'ios_xctest.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulator:
+    name: iOS Simulator · ${{ matrix.backend }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [axe, xctest]
+    runs-on: macos-15
+    timeout-minutes: 45
+    # The AXe leg gates the run. AXe + UitaXCTestRunner is not yet exercised by any existing workflow, so its first
+    # landing reports measurements and failures without blocking the branch.
+    continue-on-error: ${{ matrix.backend == 'xctest' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install the session's simulator dependencies
+        shell: bash
+        run: python -m pip install --disable-pip-version-check Pillow==12.2.0
+      - name: Prepare AXe, the Simulator, the fixture and the XCTest runner
+        shell: bash
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/live-ios"
+          mkdir -p "$work/axe"
+          asset=AXe-macOS-v2.1.1-universal.tar.gz
+          curl -fsSL --retry 3 "https://github.com/cameroncooke/AXe/releases/download/v2.1.1/$asset" -o "$work/$asset"
+          printf '%s  %s\n' 8788838b1b32059d143cf06541b72fcaead85c16274457cdbff086510a5b17fa "$work/$asset" |
+            shasum -a 256 -c -
+          tar -xzf "$work/$asset" -C "$work/axe"
+          axe=$(find "$work/axe" -name axe -type f -print -quit)
+          test -x "$axe"
+          xcrun simctl list devices available -j > "$work/devices.json"
+          simulator=$(python - "$work/devices.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          devices = json.loads(Path(sys.argv[1]).read_text())["devices"]
+          print(next(item["udid"] for key in reversed(sorted(devices)) if ".iOS-" in key
+                     for item in devices[key] if item["name"].startswith("iPhone")))
+          PY
+          )
+          xcrun simctl bootstatus "$simulator" -b
+          bash fixtures/ios/build.sh "$work/LiveUIFixture.app"
+          xcrun simctl install "$simulator" "$work/LiveUIFixture.app"
+          open -a Simulator --args -CurrentDeviceUDID "$simulator"
+          xcrun simctl launch "$simulator" dev.uitest.fixture
+          # As in ios-ax.yml: let AXe prove it can read the app's tree before the session starts.
+          observed=
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if "$axe" describe-ui --udid "$simulator" > "$work/preflight.json" 2> "$work/preflight.log" &&
+                python -c 'import json, sys; assert len(json.load(open(sys.argv[1]))[0]["children"]) > 0' "$work/preflight.json"; then
+              observed=1
+              break
+            fi
+            echo "AXe preflight attempt $attempt found no app tree yet"
+            sleep 5
+          done
+          test -n "$observed" || { cat "$work/preflight.log" >&2; exit 1; }
+          if [[ "$BACKEND" == xctest ]]; then
+            xcodebuild build-for-testing \
+              -project ios_xctest/UitaXCTestRunner.xcodeproj \
+              -scheme UitaRunnerUITests \
+              -configuration Release \
+              -destination "id=$simulator" \
+              -derivedDataPath "$work/xctest-build" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO
+            xctestrun=$(find "$work/xctest-build" -name '*.xctestrun' -type f -print -quit)
+            test -n "$xctestrun"
+            echo "LIVE_XCTESTRUN=$xctestrun" >> "$GITHUB_ENV"
+          fi
+          echo "LIVE_AXE=$axe" >> "$GITHUB_ENV"
+          echo "LIVE_DEVICE=$simulator" >> "$GITHUB_ENV"
+      - name: Measure idle, commands, viewers and retirement
+        shell: bash
+        run: |
+          args=(--mode ios --backend "${{ matrix.backend }}" --device "$LIVE_DEVICE" --axe "$LIVE_AXE"
+                --app dev.uitest.fixture --output live-view-ios-simulator.json)
+          if [[ -n "${LIVE_XCTESTRUN:-}" ]]; then args+=(--xctestrun "$LIVE_XCTESTRUN"); fi
+          python verification/live_view_ios_simulator.py "${args[@]}"
+      - name: Retain the measurement
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-view-ios-simulator-${{ matrix.backend }}
+          path: live-view-ios-simulator.json
+          if-no-files-found: warn
+      - name: Retain session logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-view-ios-simulator-${{ matrix.backend }}-logs
+          path: |
+            ${{ runner.temp }}/live-bench-*/session.log
+            ${{ runner.temp }}/live-bench-*/metrics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+  desktop:
+    name: macOS desktop baseline
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install the session's desktop dependencies
+        shell: bash
+        run: python -m pip install --disable-pip-version-check Pillow==12.2.0 pyobjc-framework-Quartz==12.1
+      - name: Measure screenshot and command latency without and with a viewer
+        shell: bash
+        run: python verification/live_view_ios_simulator.py --mode desktop --output live-view-macos-desktop.json
+      - name: Retain the measurement
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-view-macos-desktop
+          path: live-view-macos-desktop.json
+          if-no-files-found: warn
+      - name: Retain session logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-view-macos-desktop-logs
+          path: |
+            ${{ runner.temp }}/live-bench-*/session.log
+            ${{ runner.temp }}/live-bench-*/metrics.jsonl
+          if-no-files-found: ignore
+          retention-days: 7

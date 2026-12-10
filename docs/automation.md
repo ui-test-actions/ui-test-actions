@@ -52,6 +52,7 @@ python3 agent.py connection.json --token-file "$TOKEN_FILE" screenshot after.png
 | `GET /v2/action/{request_id}` | Query the session-scoped action ledger for execution state (`running`/`succeeded`/`failed`/`outcome_unknown`) and recorded result without re-executing side effects. |
 | `POST /v2/batch` | Up to 64 ordered commands with per-step `step_id`, `stop_on_error` / `continue_on_error` policy, live ledger progress, and idempotent step replay on resume. |
 | `GET /v2/recording` | The latest finished, session-private GIF recording. |
+| `GET /v2/live/frame` | The next changed live screen frame, after waiting up to `wait` ms. Capture runs only while a viewer waits. See [live view](live-view.md) for `/v2/live/status`, `/v2/live/overlay`, `/v2/live/leave`, and takeover-gated `/v2/live/input`. |
 
 Send the bearer token in the authorization header. Use JSON request bodies encoded as UTF-8. A command request has a name and optional parameters and request ID.
 
