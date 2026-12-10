@@ -85,6 +85,9 @@ def error_result(error):
 
 
 class Automation:
+    # Pause before re-observing a selector that matched nothing, so a screen transition can land (#93).
+    SELECTOR_MISS_RECHECK_S = 0.2
+
     def __init__(self, session, driver, exchange=None, network=None, diagnostics=None,
                  *, isolation_store=None, isolation_lease=None):
         self.session = session
@@ -1192,6 +1195,12 @@ class Automation:
             selector = params["selector"]
             current = self.capture_tree()
             matched, by_id, _ = self._select_matches(current, selector)
+            if not matched:
+                # A cached or mid-transition tree can miss an element that is already on screen (#93).
+                # Confirm the miss against one forced fresh observation before reporting it.
+                time.sleep(self.SELECTOR_MISS_RECHECK_S)
+                current = self.capture_tree(force_refresh=True)
+                matched, by_id, _ = self._select_matches(current, selector)
             if not matched:
                 raise CommandError("element_not_found", "No element matched the selector.", 404,
                                    details={"selector": selector, "snapshot_id": current["snapshot_id"],
