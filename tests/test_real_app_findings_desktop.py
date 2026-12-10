@@ -261,6 +261,17 @@ class CompactPreorderTest(unittest.TestCase):
         self.assertTrue(lines[2].startswith("  "), lines)
 
 
+class DesktopControlRefsTest(unittest.TestCase):
+    """Consumer check: macOS menu bar items and popup buttons were listed in the compact tree without @eN refs."""
+
+    def test_native_desktop_control_roles_get_refs(self):
+        from snapshot_engine import _is_interactive
+
+        for role in ("menubaritem", "popupbutton", "radiobutton", "tabitem", "splitbutton", "menubutton"):
+            self.assertTrue(_is_interactive({"role": role}), role)
+        self.assertFalse(_is_interactive({"role": "menubar"}))
+
+
 class ClientErrorSummaryTest(unittest.TestCase):
     """macOS D7: the SDK raised `HTTP 400 (invalid_arguments)` and hid why."""
 
@@ -339,6 +350,43 @@ class UiWindowsTest(unittest.TestCase):
 
         self.assertTrue(_same_window_id("0x01a00004", "0x1a00004"))
         self.assertFalse(_same_window_id("mac:1:a", "mac:1:b"))
+
+
+class LinuxWindowsTest(unittest.TestCase):
+    """Consumer check: the Linux session has no xprop, so no window was ever active, and Tk windows had no app."""
+
+    LISTING = (
+        "0x00400025  0 0      62   100  560  350  desktop.Desktop  runner Live UI test fixture\n"
+        "0x00a00003  0 4242   0    0    800  600  notepadnext.NotepadNext  runner Untitled - NotepadNext\n"
+    )
+
+    def _linux_driver(self, outputs):
+        from desktop_driver import DesktopDriver
+
+        drv = object.__new__(DesktopDriver)
+        drv.win = drv.ax = None
+        drv.target, drv.x11_clipboard, drv.x11_windows, drv.x11_tree, drv.jab = "linux", False, True, False, None
+        calls = []
+
+        def fake(*args, **_kwargs):
+            calls.append(args)
+            return outputs[args[0]]
+
+        return drv, calls, fake
+
+    def test_active_window_comes_from_xdotool_and_tk_apps_are_named_by_wm_class(self):
+        drv, calls, fake = self._linux_driver({"wmctrl": self.LISTING.encode(), "xdotool": b"4194341\n"})
+        with patch("desktop_driver.os_command", side_effect=fake), \
+                patch.object(type(drv), "_process_name", lambda _self, pid: "NotepadNext" if pid == 4242 else ""):
+            wins = drv.execute("ui.windows", {})["windows"]
+            active = drv.execute("ui.active_window", {})["window"]
+        self.assertIn(("wmctrl", "-lpGx"), calls)
+        self.assertIn(("xdotool", "getactivewindow"), calls)
+        self.assertNotIn("xprop", [call[0] for call in calls])
+        self.assertEqual([w["active"] for w in wins], [True, False])
+        self.assertEqual([w["owner_app"] for w in wins], ["Desktop", "NotepadNext"])
+        self.assertEqual(wins[0]["pid"], 0)
+        self.assertEqual(active["title"], "Live UI test fixture")
 
 
 class WindowsCloseTest(unittest.TestCase):

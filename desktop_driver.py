@@ -236,9 +236,9 @@ class DesktopDriver:
                 return self.win.foreground()
             if self.ax:
                 return self.ax.foreground()
-            listing = os_command("xprop", "-root", "_NET_ACTIVE_WINDOW", timeout=2).decode("utf-8", "replace")
-            match = re.search(r"0x[0-9a-fA-F]+", listing)
-            return (match.group(0) if match and int(match.group(0), 16) else None), None
+            # The session installs xdotool and wmctrl, not xprop. xdotool reads _NET_ACTIVE_WINDOW in decimal.
+            listing = os_command("xdotool", "getactivewindow", timeout=2).decode("ascii", "replace").strip()
+            return (f"0x{int(listing):08x}" if listing.isdigit() and int(listing) else None), None
         except Exception:
             return None, None
 
@@ -575,19 +575,20 @@ class DesktopDriver:
             return self.win.windows()
         if self.ax:
             return self.ax.windows()
-        listing = os_command("wmctrl", "-lpG").decode("utf-8", errors="replace")
+        listing = os_command("wmctrl", "-lpGx").decode("utf-8", errors="replace")
         result = []
         for row in listing.splitlines():
-            values = row.split(maxsplit=8)
-            if len(values) >= 8:
-                window_id, _desktop, pid, x, y, width, height, _host, *title = values
-                if int(pid) <= 0:
-                    # Some clients omit _NET_WM_PID; their X11 window remains addressable.
-                    pid = "0"
-                result.append({
-                    "id": window_id, "process_id": int(pid), "title": title[0] if title else "",
+            values = row.split(maxsplit=9)
+            if len(values) >= 9:
+                window_id, _desktop, pid, x, y, width, height, wm_class, _host, *title = values
+                window = {
+                    "id": window_id, "process_id": max(int(pid), 0), "title": title[0] if title else "",
                     "bounds": box(x, y, width, height),
-                })
+                }
+                if int(pid) <= 0 and wm_class != "N/A":
+                    # Some clients (Tk) omit _NET_WM_PID: name the app by its WM_CLASS class instead.
+                    window["owner_app"] = wm_class.rsplit(".", 1)[-1]
+                result.append(window)
         return result
 
     def window_action(self, command, params):

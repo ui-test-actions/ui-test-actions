@@ -20,6 +20,8 @@ _GENERIC_RES_ID_RE = re.compile(r"^[A-Za-z0-9_.]+:id/[A-Za-z0-9_.-]+$")
 INTERACTIVE_ROLES = frozenset({
     "button", "switch", "checkbox", "radio", "slider", "tab", "textbox",
     "menuitem", "combobox", "link", "chip",
+    # Desktop drivers keep native role names: macOS menu bar items and popup buttons, Windows MSAA controls.
+    "menubaritem", "popupbutton", "radiobutton", "tabitem", "splitbutton", "menubutton",
 })
 SCROLL_ROLES = frozenset({"scrollarea", "list", "webview"})
 STRUCTURAL_CONTAINER_ROLES = frozenset({
