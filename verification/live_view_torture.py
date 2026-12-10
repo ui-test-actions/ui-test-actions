@@ -23,7 +23,7 @@ import threading
 import time
 import tracemalloc
 import zlib
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -142,6 +142,7 @@ class Tally:
 class LiveServer:
     def __init__(self, token_file, *, max_viewers=8, cpu_percent=10, device=None):
         self.token = Path(token_file).read_text(encoding="utf-8").strip()
+        self.local = threading.local()
         if not 0 < len(self.token) == 64:
             raise SystemExit("The token file must contain one 64-character token.")
         self.device = device or FakeDevice()
@@ -157,15 +158,54 @@ class LiveServer:
         headers = {"Authorization": "Bearer " + (token or self.token)}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=timeout)
-        try:
-            connection.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
-            response = connection.getresponse()
-            status = response.status
-            data = response.read()
-        finally:
+        # One keep-alive connection per thread, like agent.Client's pool. A fresh connection per request leaves
+        # every closed socket in TIME_WAIT and exhausts Windows' ephemeral ports within a minute of this soak.
+        payload = json.dumps(body) if body is not None else None
+        for attempt in range(2):
+            connection = getattr(self.local, "connection", None)
+            reused = connection is not None
+            if connection is None:
+                connection = self.local.connection = HTTPConnection("127.0.0.1", self.server.server_port)
+            connection.timeout = timeout
+            if connection.sock is not None:
+                connection.sock.settimeout(timeout)
+            try:
+                connection.request(method, path, body=payload, headers=headers)
+                response = connection.getresponse()
+                status = response.status
+                data = response.read()
+            except (BrokenPipeError, ConnectionResetError, RemoteDisconnected):
+                connection.close()
+                self.local.connection = None
+                # The server closed an idle kept-alive connection before this request; reconnect once, as
+                # agent.Client does. A fresh connection that fails is a real error.
+                if reused and attempt == 0:
+                    continue
+                raise
+            except BaseException:
+                connection.close()
+                self.local.connection = None
+                raise
+            if response.will_close:
+                connection.close()
+                self.local.connection = None
+            return status, data
+
+    def release(self):
+        """Close this thread's keep-alive connection."""
+        connection = getattr(self.local, "connection", None)
+        if connection is not None:
             connection.close()
-        return status, data
+            self.local.connection = None
+
+    def closing(self, target):
+        """Wrap a worker so its connection closes when the thread ends, not whenever it is collected."""
+        def run(*args):
+            try:
+                target(*args)
+            finally:
+                self.release()
+        return run
 
     def frame(self, viewer, after=0, *, wait=500, edge=640, fps=15):
         query = f"viewer={viewer}&after={after}&edge={edge}&fps={fps}&wait={wait}&delta=1"
@@ -191,10 +231,17 @@ class LiveServer:
         return connection
 
     def close(self):
+        self.release()
         self.server.live.close()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=20)
+
+
+def describe(error):
+    """Type, errno and a short message, so a failed soak says what went wrong without a rerun."""
+    errno = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    return f"{type(error).__name__}{f' [{errno}]' if errno else ''}: {str(error)[:120]}"
 
 
 def run_cycles(server, tally, cycles, memory_marks):
@@ -263,12 +310,12 @@ def run_burst(args, server, tally, checks, summary):
                 elif status != 429:
                     viewer_errors.append(status)
             except Exception as error:  # noqa: BLE001 - the summary counts, the check fails
-                viewer_errors.append(type(error).__name__)
+                viewer_errors.append(describe(error))
                 return
         server.leave(name)
 
     for index in range(args.viewers):
-        watcher = threading.Thread(target=watch, args=(f"viewer-{index:04d}",), daemon=True)
+        watcher = threading.Thread(target=server.closing(watch), args=(f"viewer-{index:04d}",), daemon=True)
         watcher.start()
         watchers.append(watcher)
 
@@ -284,7 +331,7 @@ def run_burst(args, server, tally, checks, summary):
                     raise AssertionError(f"status {status}")
             except Exception as error:  # noqa: BLE001
                 with lock:
-                    errors.append(type(error).__name__)
+                    errors.append(describe(error))
                 return
             time.sleep(0.01)
 
@@ -302,13 +349,15 @@ def run_burst(args, server, tally, checks, summary):
                     raise AssertionError(f"status {status}")
             except Exception as error:  # noqa: BLE001
                 with lock:
-                    errors.append(type(error).__name__)
+                    errors.append(describe(error))
                 return
             index += 1
             time.sleep(0.02)
 
-    workers = [threading.Thread(target=reader, daemon=True) for _ in range(2)]
-    workers += [threading.Thread(target=mutator, daemon=True) for _ in range(2)]
+    workers = [threading.Thread(target=server.closing(reader), daemon=True) for _ in range(2)]
+    # One mutator, like one automation client. Two would collide with each other: the session runs one command at a
+    # time and answers the second with a retryable session_busy, which would hide whether live capture caused one.
+    workers.append(threading.Thread(target=server.closing(mutator), daemon=True))
 
     def animate():
         # Keep the synthetic screen changing so viewers exercise key frames and deltas, not only idle polls.
@@ -388,7 +437,7 @@ def run_unsupported(args, token_file, tally, checks, summary):
                                         {"hold_id": "1" * 16, "action": "click", "x": 1, "y": 1})
                 responses.append(status)
 
-        workers = [threading.Thread(target=burst, daemon=True) for _ in range(5)]
+        workers = [threading.Thread(target=server.closing(burst), daemon=True) for _ in range(5)]
         for worker in workers:
             worker.start()
         for worker in workers:
