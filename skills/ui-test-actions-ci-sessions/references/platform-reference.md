@@ -41,7 +41,7 @@ The authoritative list is [`action.yml`](../../../action.yml). This page groups 
 | Input | Meaning |
 | --- | --- |
 | `device` | Simulator UDID (CoreSimulator) or x86sim device name |
-| `ios-backend` | `auto`, `native`, `hybrid`, `xctest`, or `x86sim` (Linux) |
+| `ios-backend` | `auto`, `native`, `hybrid`, `xctest`, or `x86sim` (Linux; needs `transport: local` or `private`) |
 | `ios-x86sim-path` | x86sim binary when it is not on `PATH` |
 | `ios-axe-path`, `ios-xctest-url`, `ios-xctest-run` | Optional AXe and XCTest runners on the Simulator |
 | `remote-ios-host`, `ios-device-transport`, `ios-target-app`, `ios-pairing-bundle-env` | Remote physical iPhone (Tailscale) |

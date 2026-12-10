@@ -4,13 +4,13 @@
 # Use this workflow ONLY in a PRIVATE repository: the package travels as a private,
 # one-day workflow artifact and is deleted at the end. Never publish it or commit it.
 name: Live iOS session on Linux (x86sim)
+#
+# The x86sim backend accepts only transport: local or transport: private. A public tunnel
+# (auto, cloudflare-quick, cloudflare-named) is refused at startup. This template uses local:
+# the agent runs on the same runner. To drive or watch from outside, use transport: private
+# with a WireGuard or Tailscale address (see docs/transports.md).
 on:
   workflow_dispatch:
-    inputs:
-      token_sha256:
-        description: SHA-256 digest of the locally generated session token
-        type: string
-        required: true
 permissions:
   contents: read
 jobs:
@@ -56,36 +56,75 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check out the matching ui-test-actions client
+        uses: actions/checkout@v4
+        with:
+          repository: ui-test-actions/ui-test-actions
+          ref: v5
+          path: .uita
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: ios-x86sim-inputs
           path: ${{ runner.temp }}/ios-inputs
+      - name: Free disk space for the iOS runtime (about 8 GB)
+        run: |
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+      - name: Prepare the host
+        run: |
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/x86sim
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install x86sim
-        uses: ios-linux/ios-on-linux/actions/setup-toolchain@main
+        uses: ios-linux/ios-on-linux/actions/setup-toolchain@main   # pin a commit SHA in real use
         with:
           install_x86sim: 'true'
           install_xtool: 'false'
           install_rcodesign: 'false'
-      - name: Prepare the host and stage the Apple runtime
+      - name: Stage the Apple runtime
         run: |
-          sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sudo mkdir -p /mnt/x86sim && sudo chown "$USER" /mnt/x86sim
           mkdir -p "$X86SIM_DATA" "$X86SIM_CACHE"
           x86sim ctl xip applesim "$RUNNER_TEMP/ios-inputs/XcodeSystemResources.pkg" --out "$X86SIM_APPLESIM"
           rm -f "$RUNNER_TEMP/ios-inputs/XcodeSystemResources.pkg"
           x86sim runtime fetch 24B8117
       - name: Boot the simulator
         run: |
-          x86sim device create "$SIM" --model "iPhone 17 Pro" --runtime 24B8117 --fidelity 1x
+          x86sim device create --model "iPhone 17 Pro" "$SIM"
+          x86sim --phone "$SIM" fidelity fast || true
           x86sim start "$SIM" > "$RUNNER_TEMP/sim-boot.log" 2>&1
           x86sim --phone "$SIM" wait home 600
+      - name: Make a per-job session token
+        id: token
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/agent"
+          python3 - <<'PY'
+          import os, secrets, hashlib
+          token = secrets.token_hex(32)
+          print(f"::add-mask::{token}", flush=True)
+          path = os.path.join(os.environ["RUNNER_TEMP"], "agent", "token")
+          with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+              handle.write(token)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"digest={hashlib.sha256(token.encode()).hexdigest()}", file=output)
+          PY
+      # The action holds its step open, so start the agent first, in the background.
+      # It waits for "$RUNNER_TEMP"/ui-session-*/connection.json, then drives the app.
+      - name: Start the agent
+        run: |
+          (
+            set +e
+            PYTHONPATH=.uita python3 ci/drive_app.py "$RUNNER_TEMP" "$RUNNER_TEMP/agent/token" evidence/
+            echo "$?" > "$RUNNER_TEMP/agent/exit"
+          ) > "$RUNNER_TEMP/agent/agent.log" 2>&1 &
       - uses: ui-test-actions/ui-test-actions@v5
         with:
           target: ios
           ios-backend: x86sim
+          # x86sim refuses public tunnels. For outside access use private + private-address.
+          transport: local
           device: ${{ env.SIM }}
-          token-sha256: ${{ inputs.token_sha256 }}
+          token-sha256: ${{ steps.token.outputs.digest }}
           duration-minutes: '60'
           startup-timeout-seconds: '600'
           live-view: 'true'
@@ -94,10 +133,16 @@ jobs:
           launch: |
             x86sim --phone "$SIM" install "$RUNNER_TEMP/ios-inputs/MyApp.app"
             x86sim --phone "$SIM" launch com.example.app
-          ready: x86sim --phone "$SIM" screenshot "$RUNNER_TEMP/ready.png"
-      - name: Scrub Apple inputs
+          ready: |
+            x86sim --phone "$SIM" app-state com.example.app --json | grep -Eq '"running" *: *true'
+      - name: Check the agent's result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/agent/agent.log" || true
+          test "$(cat "$RUNNER_TEMP/agent/exit" 2>/dev/null)" = 0
+      - name: Scrub Apple inputs and the token
         if: always()
         run: |
           x86sim stop "$SIM" || true
-          rm -rf "$RUNNER_TEMP/ios-inputs" "$X86SIM_APPLESIM"
+          rm -rf "$RUNNER_TEMP/ios-inputs" "$X86SIM_APPLESIM" "$RUNNER_TEMP/agent/token"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 || true

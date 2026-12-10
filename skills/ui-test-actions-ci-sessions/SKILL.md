@@ -31,7 +31,8 @@ What runs the app?
 ├── iOS app
 │   ├── Simulator on macOS (CoreSimulator, Xcode) ─→ templates/ios-simulator-macos.yml
 │   ├── Simulator on Linux (no Mac minutes) ───────→ templates/ios-x86sim-linux.yml
-│   │       ios-on-linux x86sim + ios-backend: x86sim; private repo; the .pkg comes from a macOS job
+│   │       ios-on-linux x86sim + ios-backend: x86sim; private repo; the .pkg comes from a macOS job;
+│   │       transport: local (agent in the job) or private: public tunnels are refused
 │   └── Physical iPhone (no Mac attached) ─────────→ templates/ios-physical-tailscale.yml
 │           Tailscale + one-time pairing bundle; no Live View, no device.biometric
 └── Several devices talking to each other (chat, handoff) → templates/group-two-seats.yml (group@v5, 2–6 seats)
@@ -44,7 +45,7 @@ What runs the app?
 | `macos` | `macos-15` | [`desktop.yml`](templates/desktop.yml) | yes | AX. The runner's local-network prompt is denied automatically (`dismiss-host-network-prompt`) |
 | `android` | `ubuntu-24.04` | [`android-emulator.yml`](templates/android-emulator.yml) | yes | `device: emulator-5554`. `android-ime: '1'` for Unicode text |
 | `ios` (CoreSimulator) | `macos-15` | [`ios-simulator-macos.yml`](templates/ios-simulator-macos.yml) | yes | `device:` the simulator UDID |
-| `ios` + `ios-backend: x86sim` | `ubuntu-24.04` | [`ios-x86sim-linux.yml`](templates/ios-x86sim-linux.yml) | yes | `device:` the x86sim device name. Allow a 600 s startup |
+| `ios` + `ios-backend: x86sim` | `ubuntu-24.04` | [`ios-x86sim-linux.yml`](templates/ios-x86sim-linux.yml) | yes | `device:` the x86sim device name. `transport: local` or `private` only. Allow a 600 s startup |
 | `ios` remote physical | `ubuntu-24.04` | [`ios-physical-tailscale.yml`](templates/ios-physical-tailscale.yml) | no | `ios-device-transport: tailscale`, `remote-ios-host` |
 | group | any | [`group-two-seats.yml`](templates/group-two-seats.yml) | per seat | `transport: local`, and the manifest goes to `run-command` |
 
@@ -75,7 +76,8 @@ What runs the app?
 - `auto` / `cloudflare-quick` (default): a Cloudflare Quick Tunnel with no account. Rarely the connector registers no edge (`tunnel.ConnectorUnavailable`). Re-run the job.
 - `cloudflare-named`: a fixed hostname with `tunnel-hostname`, `tunnel-token` (secret), and optionally `access-client-id` / `access-client-secret`.
 - `private`: a private or CGNAT address (Tailscale) with `private-address` and `origin-port`.
-- `local`: loopback only. Use it for a group's `run-command`, or for clients that run in the same job.
+- `local`: loopback only. Use it for a group's `run-command`, or for clients that run in the same job. Start such a client in the background before the action step, which holds the job.
+- `ios-backend: x86sim` accepts only `local` and `private`. With `auto`, `cloudflare-quick` or `cloudflare-named`, the session fails at startup.
 - `transport-fallback: local` is opt-in only.
 
 ## 5. Live View

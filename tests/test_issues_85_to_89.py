@@ -45,16 +45,18 @@ class TestIssue85LinuxX86SimBackend(unittest.TestCase):
         self.assertIsNone(session_mod.selected_x86sim("ios", "Linux", {}))
         # Explicit x86sim on Linux works (including action.yml default ios-backend=auto + ios-x86sim-path)
         self.assertEqual(
-            session_mod.selected_x86sim("ios", "Linux", {"UI_TEST_IOS_BACKEND": "x86sim"}),
+            session_mod.selected_x86sim("ios", "Linux", {"UI_TEST_IOS_BACKEND": "x86sim", "UI_TEST_TRANSPORT": "local"}),
             "x86sim",
         )
         self.assertEqual(
-            session_mod.selected_x86sim("ios", "Linux", {"UI_TEST_IOS_X86SIM": "/opt/bin/x86sim"}),
+            session_mod.selected_x86sim(
+                "ios", "Linux", {"UI_TEST_IOS_X86SIM": "/opt/bin/x86sim", "UI_TEST_TRANSPORT": "private"}
+            ),
             "/opt/bin/x86sim",
         )
         self.assertEqual(
             session_mod.selected_x86sim(
-                "ios", "Linux", {"UI_TEST_IOS_BACKEND": "auto", "UI_TEST_IOS_X86SIM": "/opt/bin/x86sim"}
+                "ios", "Linux", {"UI_TEST_IOS_BACKEND": "auto", "UI_TEST_IOS_X86SIM": "/opt/bin/x86sim", "UI_TEST_TRANSPORT": "local"}
             ),
             "/opt/bin/x86sim",
         )

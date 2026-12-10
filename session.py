@@ -1063,6 +1063,16 @@ def selected_x86sim(target, system, env):
         raise ValueError("UI_TEST_IOS_X86SIM cannot be combined with a non-x86sim UI_TEST_IOS_BACKEND.")
     if target != "ios" or system != "Linux":
         raise ValueError("The x86Sim backend requires an iOS target on Linux.")
+    # Refuse a public tunnel before anything starts, naming the inputs that work.
+    transport = (env.get("UI_TEST_TRANSPORT") or "auto").strip().lower()
+    if transport == "auto":
+        named = env.get("UI_TEST_TUNNEL_HOSTNAME") or env.get("UI_TEST_TUNNEL_TOKEN")
+        transport = "cloudflare-named" if named else "cloudflare-quick"
+    if transport not in ("local", "private"):
+        raise ValueError(
+            f"The x86Sim backend requires transport: local or transport: private (got {transport}). "
+            "Run the agent on the runner with local, or reach it over a private overlay network with private."
+        )
     return path or "x86sim"
 
 

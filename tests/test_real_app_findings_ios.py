@@ -179,5 +179,36 @@ class RecoveredReadFailureTest(unittest.TestCase):
         self.assertNotIn("http_status", outcome)
 
 
+class X86SimTransportTest(unittest.TestCase):
+    """The x86sim track's session died after an 8-minute guest boot with "The x86Sim backend requires local loopback
+    or authenticated private HTTPS", because the default transport (auto) is a public Quick Tunnel."""
+
+    def test_a_public_tunnel_is_refused_up_front_with_the_inputs_that_work(self):
+        import session
+
+        for env in ({}, {"UI_TEST_TRANSPORT": "auto"}, {"UI_TEST_TRANSPORT": "cloudflare-quick"},
+                    {"UI_TEST_TRANSPORT": "auto", "UI_TEST_TUNNEL_HOSTNAME": "ui.example.com"},
+                    {"UI_TEST_TRANSPORT": "cloudflare-named"}):
+            with self.subTest(env=env), self.assertRaises(ValueError) as raised:
+                session.selected_x86sim("ios", "Linux", {"UI_TEST_IOS_BACKEND": "x86sim", **env})
+            self.assertIn("transport: local or transport: private", str(raised.exception))
+            self.assertIn("(got cloudflare-", str(raised.exception))
+
+    def test_local_and_private_are_accepted(self):
+        import session
+
+        for transport in ("local", "private", " Local "):
+            env = {"UI_TEST_IOS_BACKEND": "x86sim", "UI_TEST_TRANSPORT": transport}
+            self.assertEqual(session.selected_x86sim("ios", "Linux", env), "x86sim")
+        # Another backend never reads the transport here.
+        self.assertIsNone(session.selected_x86sim("ios", "Linux", {"UI_TEST_TRANSPORT": "cloudflare-quick"}))
+
+    def test_the_ci_template_selects_a_transport_x86sim_accepts(self):
+        template = (Path(__file__).resolve().parent.parent / "skills" / "ui-test-actions-ci-sessions" / "templates"
+                    / "ios-x86sim-linux.yml").read_text(encoding="utf-8")
+        self.assertIn("ios-backend: x86sim", template)
+        self.assertRegex(template, r"\n\s+transport: (local|private)\n")
+
+
 if __name__ == "__main__":
     unittest.main()
