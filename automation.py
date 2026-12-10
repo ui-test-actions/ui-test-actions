@@ -84,6 +84,10 @@ def error_result(error):
     return payload
 
 
+def _is_editable_node(node):
+    return bool((node.get("properties") or {}).get("editable")) or node.get("role") == "textbox"
+
+
 class Automation:
     # Pause before re-observing a selector that matched nothing, so a screen transition can land (#93).
     SELECTOR_MISS_RECHECK_S = 0.2
@@ -853,10 +857,14 @@ class Automation:
             return self._scoped_text(name, params)
         if name.startswith("pointer."):
             self.check_coordinates(params)
+        text_mode = self._desktop_text_mode(name, params)
+        before_field = self._read_field() if text_mode else None
         if name not in _READ_ONLY_COMMANDS:
             self.snapshot = None
             self.history.expire_refs()
         result = self.driver.execute(name, params)
+        if text_mode:
+            result = self._verify_desktop_text(text_mode, params, result, before_field)
         if name in ("device.rotate", "device.orientation", "device.configure"):
             self._sync_screen_size(result)
         return result
@@ -1837,6 +1845,11 @@ class Automation:
         pasted_text = str(clean.get("text", "")) if name in ("text.insert", "text.replace") else ""
         if is_password and pasted_text:
             clean["_sensitive"] = True
+        text_mode = None if is_password else self._desktop_text_mode(name, params)
+        before_field = None
+        if text_mode and _is_editable_node(node):
+            before_value = self._field_value(node)
+            before_field = (node["id"], before_value) if before_value is not None else None
         paste_consumed = False
         try:
             res = self.driver.execute(name, clean)
@@ -1845,7 +1858,131 @@ class Automation:
         finally:
             if is_password:
                 self._clear_password_clipboard_after_paste(node, pasted_text, paste_consumed=paste_consumed)
+        if is_password and self._desktop_text_mode(name, params):
+            res = {**(res or {}), "text_verification": "unverified"}
+        elif text_mode:
+            res = self._verify_desktop_text(text_mode, params, res, before_field, node_id=node.get("id"))
         return res
+
+    # Desktop text read-back (#92). The desktop driver clears and replaces with the platform select-all chord,
+    # which some controls bind differently (the X11 Tk Entry moves the caret instead). The field is read back
+    # from the accessibility tree so a clear or replace that left old text fails instead of reporting success.
+    TEXT_READBACK_LIMIT = 2000
+    TEXT_READBACK_TIMEOUT_S = 1.0
+
+    def _desktop_text_mode(self, name, params):
+        if getattr(self.session, "target", None) not in ("linux", "windows", "macos"):
+            return None
+        if params.get("verify_text", True) is False or params.get("_sensitive"):
+            return None
+        if name == "text.clear":
+            return "clear"
+        if name == "text.replace" or (name == "text.insert" and params.get("replace")):
+            return "replace" if str(params.get("text", "")) else "clear"
+        return None
+
+    @staticmethod
+    def _field_value(node):
+        value = node.get("value")
+        if value is None:
+            value = node.get("text")
+        return value if isinstance(value, str) else None
+
+    def _read_field(self, node_id=None):
+        """The target (or focused) editable field as (id, value), or None when it cannot be read back.
+
+        Password fields, values at the tree's read limit and trees without a focused editable answer None.
+        """
+        try:
+            tree = self.capture_tree(force_refresh=True, _record_history=False)
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+        nodes = tree.get("nodes") or []
+        node = next((n for n in nodes if node_id is not None and n.get("id") == node_id), None)
+        if node is None or not _is_editable_node(node):
+            editable = [n for n in nodes if _is_editable_node(n)]
+            focused_id = tree.get("focused_element_id")
+            node = (next((n for n in editable if focused_id is not None and n.get("id") == focused_id), None)
+                    or next((n for n in editable if (n.get("properties") or {}).get("focused")), None))
+        if node is None or (node.get("properties") or {}).get("password"):
+            return None
+        value = self._field_value(node)
+        if value is None or len(value) >= self.TEXT_READBACK_LIMIT:
+            return None
+        return node.get("id"), value
+
+    def _await_field(self, node_id, done):
+        deadline = time.monotonic() + self.TEXT_READBACK_TIMEOUT_S
+        while True:
+            field = self._read_field(node_id)
+            if field is None or done(field[1]) or time.monotonic() >= deadline:
+                return field
+            time.sleep(0.15)
+
+    def _clear_by_line_selection(self, value):
+        """Select the whole value without the select-all chord, then delete it."""
+        mac = getattr(self.session, "target", None) == "macos"
+        if mac:
+            steps = (["meta", "up"], ["meta", "shift", "down"])
+        elif "\n" in value or "\r" in value:
+            steps = (["ctrl", "home"], ["ctrl", "shift", "end"])
+        else:
+            steps = (["home"], ["shift", "end"])
+        for keys in (*steps, ["backspace"]):
+            self.driver.execute("keyboard.press", {"keys": keys})
+        time.sleep(0.1)
+
+    def _verify_desktop_text(self, mode, params, result, before_field, node_id=None):
+        result = dict(result or {})
+        expected = "" if mode == "clear" else str(params.get("text", ""))
+
+        def matches(value):
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+            return value == expected or ("\n" in expected and value == expected.replace("\n", ""))
+
+        node_id = node_id if node_id is not None else (before_field[0] if before_field else None)
+        before = before_field[1] if before_field else None
+        after = self._await_field(node_id, matches)
+        if after is None:
+            result["text_verification"] = "unverified"
+            return result
+        node_id, value = after
+        if mode == "clear" and value == "":
+            # A field that read empty before may be one whose value the platform does not expose.
+            result["text_verification"] = "verified" if before else "unverified"
+            return result
+        if mode == "replace" and matches(value):
+            result["text_verification"] = "verified"
+            return result
+        if mode == "replace" and value == "" and not before:
+            result["text_verification"] = "unverified"
+            return result
+        # The select-all chord did not select the old text: it is still there (clear), or the new text was
+        # inserted next to it (replace). Select it by line instead and retry once.
+        if mode == "clear" or (expected and expected in value):
+            self._clear_by_line_selection(value)
+            if mode == "replace":
+                self.driver.execute("text.insert", {"text": expected})
+            retry = self._await_field(node_id, matches)
+            if retry is not None and (matches(retry[1]) if mode == "replace" else retry[1] == ""):
+                result["text_verification"] = "verified"
+                result["text_fallback"] = "line_selection"
+                return result
+            if retry is not None:
+                value = retry[1]
+        if mode == "clear":
+            reason, message = "not_cleared", "The field still holds text after the clear."
+        elif before is not None and value == before:
+            reason, message = "unchanged", "The field did not change; the replacement text reached no field."
+        else:
+            reason, message = "different", (
+                "The field does not hold the replacement text. Pass verify_text: false for a field that reformats its input.")
+        raise CommandError(
+            "text_mismatch", message, 409,
+            details={"requested": expected[:256], "field_value": value[:256], "field": str(node_id)[:256],
+                     "method": "desktop", "reason": reason},
+            retryable=False,
+        )
 
     def perform_element_action(self, params):
         action = params["action"]
