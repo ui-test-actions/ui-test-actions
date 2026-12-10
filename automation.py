@@ -1102,8 +1102,12 @@ class Automation:
                 raise CommandError("invalid_arguments", str(err), 400,
                                    details={"ref": params["ref"]}) from None
             except KeyError as err:
-                raise CommandError("stale_snapshot", "The referenced snapshot generation has expired; refresh snapshot.", 409,
-                                   details={"ref": params["ref"], "reason": str(err)}) from None
+                reason = err.args[0] if err.args else str(err)
+                message = ("The ref came from an older snapshot; capture a fresh snapshot or diff."
+                           if reason.startswith("ref_from_older_snapshot:")
+                           else "The referenced snapshot generation has expired; refresh snapshot.")
+                raise CommandError("stale_snapshot", message, 409,
+                                   details={"ref": params["ref"], "reason": reason}) from None
             except LookupError:
                 raise CommandError("element_not_found", f"Element reference '{params['ref']}' was not found.", 404,
                                    details={"ref": params["ref"]}) from None

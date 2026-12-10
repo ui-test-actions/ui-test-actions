@@ -921,6 +921,11 @@ class SnapshotHistory:
                 raise KeyError("no_active_snapshot")
         nid = entry["ref_to_node_id"].get(body)
         if not nid:
+            if pinned_gen is None:
+                # An unpinned ref that an older retained snapshot minted is stale, not missing (#94).
+                for older in reversed(self._entries.values()):
+                    if older is not entry and body in older["ref_to_node_id"]:
+                        raise KeyError(f"ref_from_older_snapshot:{body}:{older['generation']}")
             raise LookupError(f"ref_not_found:{body}")
         node = next((n for n in entry["raw"]["nodes"] if n.get("id") == nid), None)
         if node is None:
