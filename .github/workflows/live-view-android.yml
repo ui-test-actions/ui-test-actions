@@ -2,20 +2,14 @@ name: Live view on a real Android emulator and a multi-seat group
 
 on:
   push:
+    # An emulator job per run: only the live stream, the Android capture path, the relay and this harness trigger it.
     paths:
       - 'live.py'
-      - 'session.py'
-      - 'agent.py'
       - 'mobile.py'
       - 'dashboard.py'
       - 'session_group.py'
-      - 'ui_sdk.py'
-      - 'process_metrics.py'
-      - 'verification/live_view_benchmark.py'
       - 'verification/live_view_android.py'
       - 'tests/test_live_view_android.py'
-      - 'benchmarks/stats_util.py'
-      - 'fixtures/android/**'
       - '.github/workflows/live-view-android.yml'
   workflow_dispatch:
 permissions:

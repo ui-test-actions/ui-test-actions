@@ -187,7 +187,11 @@ def process_threads(pid):
 
 
 def capture_threads(pid):
-    """Names of `uita-live-capture` OS threads in `pid`, or None where /proc is unavailable."""
+    """Names of `uita-live-*` OS threads in `pid`, or None where /proc is unavailable.
+
+    CPython names OS threads only from 3.14, so on the 3.12 runner this list stays empty and the session's own
+    `capturing` and `threads_started` counters carry the capture-stopped check.
+    """
     if not os.path.isdir("/proc"):
         return None
     try:
