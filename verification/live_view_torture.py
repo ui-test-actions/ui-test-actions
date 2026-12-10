@@ -417,7 +417,7 @@ def main(argv=None):
     parser.add_argument("--token-file", type=Path, help="Reuse a workflow-provided token file instead of a random one.")
     args = parser.parse_args(argv)
 
-    work = tempfile.mkdtemp(prefix="live-torture-")
+    work = tempfile.mkdtemp(prefix="live-torture-", dir=os.environ.get("RUNNER_TEMP") or None)
     token_file = args.token_file
     if token_file is None:
         token_file = Path(work, "token")
@@ -427,7 +427,9 @@ def main(argv=None):
             os.chmod(token_file, 0o600)
         except OSError:
             pass
-        print(MASK + token, flush=True)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Actions hides this line and masks the value; anywhere else it would only print the token.
+            print(MASK + token, flush=True)
 
     tracemalloc.start()
     server = LiveServer(token_file, max_viewers=args.viewers)
