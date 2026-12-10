@@ -97,7 +97,7 @@
       $('token').value = ''
       const session = await (await request('/v1/session')).json()
       const capabilities = await (await request('/v2/capabilities')).json()
-      if (!capabilities.live?.enabled) throw new Error('Live view is disabled for this session.')
+      if (!capabilities.live?.enabled) throw new Error(capabilities.live?.reason || 'Live view is disabled for this session.')
       player?.stop()
       player = new LivePlayer({
         canvas: $('frame'),

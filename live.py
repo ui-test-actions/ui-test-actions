@@ -247,11 +247,22 @@ class LiveStream:
 
     # Viewer requests -------------------------------------------------------------------------------------------
 
+    @property
+    def unsupported(self):
+        """Why the session's backend offers no live view, or None. Checked before any capture can start."""
+        reason = getattr(getattr(self.session, "backend", None), "live_unsupported", None)
+        return reason if isinstance(reason, str) and reason else None
+
+    def require_available(self):
+        if self.unsupported:
+            raise CommandError("unsupported_command", self.unsupported, 422)
+        if not self.enabled:
+            raise CommandError("live_disabled", "Live view is disabled for this session.", 404)
+
     @contextmanager
     def slot(self):
         """Bound concurrent live requests, including responses still being written to slow readers."""
-        if not self.enabled:
-            raise CommandError("live_disabled", "Live view is disabled for this session.", 404)
+        self.require_available()
         if not self.slots.acquire(blocking=False):
             raise CommandError("live_viewers_full", "The live viewer limit for this session is reached.", 429,
                                retryable=True, retry_after_ms=1000)
@@ -275,6 +286,7 @@ class LiveStream:
 
     def next_frame(self, viewer, *, after=0, edge=960, fps=8, wait_ms=8000, delta=True, connected=None):
         """Wait for a frame newer than `after` and return the encoded response, or None if the viewer left."""
+        self.require_available()
         self.validate(viewer, after, edge, fps, wait_ms)
         started = time.monotonic()
         deadline = started + wait_ms / 1000
@@ -376,7 +388,8 @@ class LiveStream:
         with self.cond:
             self._expire_viewers(time.monotonic())
             return {
-                "enabled": self.enabled,
+                "enabled": self.enabled and not self.unsupported,
+                "supported": not self.unsupported,
                 "max_viewers": self.max_viewers,
                 "viewers": len(self.viewers),
                 "waiting": sum(state.pending for state in self.viewers.values()),
@@ -451,7 +464,7 @@ class LiveStream:
     # Capture thread --------------------------------------------------------------------------------------------
 
     def _ensure_thread(self):
-        if self.thread is None and not self.closed:
+        if self.thread is None and not self.closed and not self.unsupported:
             self.thread = threading.Thread(target=self._run, name="uita-live-capture", daemon=True)
             self.counters["threads_started"] += 1
             self.thread.start()

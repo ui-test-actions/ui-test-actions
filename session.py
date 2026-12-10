@@ -506,7 +506,10 @@ class Handler(BaseHTTPRequestHandler):
                     "harness_revision": HARNESS_REVISION,
                     "screen": {"width": self.server.size[0], "height": self.server.size[1]},
                     "commands": self.server.automation.capabilities(),
-                    "live": {"enabled": self.server.live.enabled, "max_viewers": self.server.live.max_viewers,
+                    "live": {"enabled": self.server.live.enabled and not self.server.live.unsupported,
+                             "supported": not self.server.live.unsupported,
+                             **({"reason": self.server.live.unsupported} if self.server.live.unsupported else {}),
+                             "max_viewers": self.server.live.max_viewers,
                              "input": "human_takeover", "frame_type": FRAME_TYPE},
                     "limits": {"max_batch_steps": 64, "replay_window": CACHE_SIZE,
                                "ledger_window": LEDGER_SIZE, "max_request_bytes": 131072,
@@ -771,8 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, live.status_report())
                 return
             if parsed.path == "/v2/live/overlay":
-                if not live.enabled:
-                    raise CommandError("live_disabled", "Live view is disabled for this session.", 404)
+                live.require_available()
                 try:
                     overlay = live.overlay()
                 except RuntimeError:
@@ -808,8 +810,7 @@ class Handler(BaseHTTPRequestHandler):
         """Forward a viewer's pointer or keyboard input. Accepted only from the holder of an active Human Takeover."""
         server = self.server
         automation = server.automation
-        if not server.live.enabled:
-            raise CommandError("live_disabled", "Live view is disabled for this session.", 404)
+        server.live.require_available()
         hold = automation.local_takeover
         hold_id = body.get("hold_id")
         if not (hold.get("active") and isinstance(hold_id, str) and isinstance(hold.get("hold_id"), str)

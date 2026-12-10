@@ -392,34 +392,26 @@ class DriverHookTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             driver.live_capture(960)
 
-    def test_physical_ios_frames_are_exclusive_quiet_and_never_recover(self):
+    def test_physical_ios_offers_no_live_view_and_never_captures(self):
         from ios_physical_driver import RemotePhysicalIosDriver
         driver = object.__new__(RemotePhysicalIosDriver)
+        driver.size = (393, 852)
+        driver.capture = mock.Mock(side_effect=AssertionError("live view must not capture"))
         driver.recover = mock.Mock()
-        driver.mode = "native"
-        driver._xctest_client = None
-        driver._native = mock.Mock()
-        driver._loop_thread = mock.Mock()
-        driver._loop_thread.run.side_effect = lambda coroutine, timeout: (coroutine.close(), {"image_bytes": b"png"})[1]
-        driver._native.screenshot = mock.AsyncMock()
-        policy = live.policy_for(driver)
-        self.assertTrue(policy["exclusive"])
-        self.assertGreaterEqual(policy["quiet"], 1.0)
-        self.assertGreaterEqual(policy["min_interval"], 2.0)
-        self.assertEqual(driver.live_capture(960), b"png")
-        driver._loop_thread.run.side_effect = lambda coroutine, timeout: (coroutine.close(), {})[1]
-        with self.assertRaises(CommandError):
-            driver.live_capture(960)
-        driver.mode = "hybrid"
-        driver._xctest_client = mock.Mock()
-        driver._xctest_client.screenshot.return_value = b"\xff\xd8\xff"
-        driver.capture_size = (393, 852)
-        self.assertEqual(driver.live_capture(320), b"\xff\xd8\xff")
-        driver._xctest_client.screenshot.assert_called_once_with(fmt="jpeg", quality=65, scale=320 / 852)
-        self.assertLess(live.policy_for(driver)["min_interval"], 1.0)
-        driver._loop_thread = None
-        with self.assertRaises(CommandError):
-            driver.live_capture(960)
+        self.assertFalse(hasattr(driver, "live_capture"))
+        self.assertFalse(hasattr(driver, "live_policy"))
+        stream = LiveStream(FakeSession(driver))
+        self.assertIn("remote physical iOS", stream.unsupported)
+        for attempt in (lambda: stream.slot().__enter__(), lambda: stream.next_frame("viewer-ios", wait_ms=0)):
+            with self.assertRaises(CommandError) as rejected:
+                attempt()
+            self.assertEqual((rejected.exception.status, rejected.exception.code), (422, "unsupported_command"))
+        stream._ensure_thread()
+        self.assertIsNone(stream.thread)
+        self.assertEqual(stream.counters["threads_started"], 0)
+        self.assertEqual(stream.status_report()["supported"], False)
+        self.assertEqual(stream.viewers, {})
+        driver.capture.assert_not_called()
         driver.recover.assert_not_called()
 
     def test_simulator_and_x86sim_frames_skip_the_accessibility_pass(self):
@@ -497,6 +489,26 @@ class SessionLiveTests(unittest.TestCase):
             return response.status, response.getheader("Content-Type"), data if raw else json.loads(data)
         finally:
             connection.close()
+
+    def test_a_backend_without_live_view_rejects_every_live_request_with_422(self):
+        from ios_physical_driver import RemotePhysicalIosDriver
+        self.device.live_unsupported = RemotePhysicalIosDriver.live_unsupported
+        client = self.client()
+        capabilities = json.loads(client.fetch("/v2/capabilities"))
+        self.assertEqual((capabilities["live"]["enabled"], capabilities["live"]["supported"]), (False, False))
+        self.assertIn("remote physical iOS", capabilities["live"]["reason"])
+        for method, path, body in (("GET", "/v2/live/frame?viewer=ios-viewer&wait=2000", None),
+                                   ("GET", "/v2/live/overlay", None),
+                                   ("POST", "/v2/live/input", {"hold_id": "x", "action": "pointer.click", "x": 1, "y": 1})):
+            status, _, data = self.request(method, path, self.token, body)
+            self.assertEqual((status, data["error"]["code"]), (422, "unsupported_command"), path)
+        status, _, report = self.request("GET", "/v2/live/status", self.token)
+        self.assertEqual((status, report["supported"], report["capturing"], report["viewers"]), (200, False, False, 0))
+        # Automation is unaffected and nothing was captured for live view.
+        self.assertTrue(client.command("pointer.click", {"x": 2, "y": 2}, "ios-click")["ok"])
+        self.assertEqual(self.device.captures, 0)
+        self.assertIsNone(self.server.live.thread)
+        self.assertEqual(self.server.live.counters["threads_started"], 0)
 
     def test_the_session_does_no_live_work_without_a_viewer(self):
         client = self.client()

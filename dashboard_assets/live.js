@@ -108,6 +108,11 @@ export class LivePlayer {
         if (controller.signal.aborted || !current()) continue
         failures += 1
         this.onStatus(error)
+        // Authentication, a disabled view or a backend without live view will not change by retrying.
+        if ([401, 403, 404, 422].includes(error.status)) {
+          this.running = false
+          break
+        }
         const delay = error.status === 429 ? 2000 : Math.min(8000, 250 * 2 ** Math.min(failures, 5))
         await sleep(delay, controller.signal)
       }

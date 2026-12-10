@@ -1,6 +1,6 @@
 # Watch a session live
 
-Every session can show its screen live in a browser while it runs. This works for desktop runners, Android emulators, iOS Simulators, and remote physical devices. The session page, the local dashboard, the Python SDK and the HTTP API all use the same stream. Capture runs only while someone watches.
+Every session can show its screen live in a browser while it runs. This works for desktop runners (Linux, Windows, macOS), Android emulators and devices, iOS Simulators (CoreSimulator on macOS and `x86Sim` on Linux), and Appium/WebDriver sessions. Remote physical iOS sessions do not offer live view: every live request there returns `422 unsupported_command` and starts no capture. The session page, the local dashboard, the Python SDK and the HTTP API all use the same stream. Capture runs only while someone watches.
 
 ## Open a live view
 
@@ -41,7 +41,7 @@ Session groups accept the same settings per seat as `live_view`, `live_max_viewe
 - **Latest frame wins.** A viewer has one request in flight. Each request names the last frame it drew, and the session answers with the next newer frame or an empty `idle` reply after `wait` milliseconds. A slow link receives fewer, newer frames and never a backlog.
 - **Only changes travel.** Unchanged screens are not encoded or sent. A small change is sent as a JPEG of the changed rectangle (aligned to 16 px), and a change over 40% of the screen as a full frame. Frames are scaled to the largest size any current viewer asked for (`edge`, 160–1920 px).
 - **Paced by cost.** The interval between captures is the largest of the requested frame rate, the backend's minimum, the capture time divided by the backend's duty share, and the encoding CPU time divided by `live-cpu-percent`. It also slows down on static screens and backs off after capture errors.
-- **Automation first.** Backends whose captures must not overlap commands (XCTest runners, WebDriver, x86Sim, physical iOS) take the session's command lock for each frame. A command that arrives during a frame waits for that frame instead of receiving `429 session_busy`. While it waits, no new frame starts. Physical iOS also waits for a quiet period after each command before capturing. Backends that capture beside commands (desktop, Android, AXe Simulator) lower their frame rate while a command runs.
+- **Automation first.** Backends whose captures must not overlap commands (XCTest runners, WebDriver, x86Sim) take the session's command lock for each frame. A command that arrives during a frame waits for that frame instead of receiving `429 session_busy`. While it waits, no new frame starts. Backends that capture beside commands (desktop, Android, AXe Simulator) lower their frame rate while a command runs.
 - **Bounded.** A session serves at most `live-max-viewers` viewers and twice that many live requests, including responses still being written to slow readers. Each response write times out after 25 s. A viewer that has not polled for 6 s stops counting toward the limit.
 
 | Backend | Live capture | Shares the command lock |
@@ -53,10 +53,9 @@ Session groups accept the same settings per seat as `live_view`, `live_max_viewe
 | iOS Simulator (XCTest runner) | Runner JPEG at the viewer's scale | Yes |
 | Linux `x86Sim` | `x86sim screenshot` without the accessibility pass | Yes |
 | Appium / WebDriver | WebDriver screenshot | Yes |
-| Physical iOS, hybrid | Runner JPEG at the viewer's scale through the RSD tunnel | Yes, after 0.75 s quiet |
-| Physical iOS, native | CoreDevice `ScreenCaptureService` PNG through the RSD tunnel | Yes, after 1.5 s quiet, at most every 2 s |
+| Remote physical iOS | Not offered (`422 unsupported_command`) | – |
 
-Physical iOS frames never run concurrently with each other or with commands on the tunnel, and a failed frame never starts tunnel or runner recovery. Only commands do.
+Remote physical iOS is excluded on purpose. Its frames would cross the same RSD tunnel as automation, so a frame could delay a command by seconds. Use `screenshot.capture` there, and Human Takeover with screenshots when a person needs to look.
 
 ## Element bounds
 
@@ -113,7 +112,7 @@ Measured by [`verification/live_view_benchmark.py`](../verification/live_view_be
 
 Every run started no capture thread and made no capture before the first viewer, stopped capturing after the last viewer left, and had no failed or busy `/v2` command. About 99% of the frames were deltas. Four viewers share one capture, so the cost rises little over one viewer. Latency is the age of the frame when it reached the viewer, including capture and encoding. The resident memory that remains after watching is the Pillow code and allocator memory kept by the process; it does not grow with more viewers or longer watching. Windows timings have a 15.6 ms clock resolution. A full-size live frame matched a same-moment screenshot with a mean per-channel difference of 0.0 (Linux), 0.65 (macOS) and 4.17 (Windows, JPEG on a photo wallpaper) out of 255.
 
-These numbers are for the desktop backends. The Android, iOS Simulator, x86Sim, XCTest, WebDriver and physical iOS capture hooks and policies are covered by unit tests without devices; their live frame rates and cost are not measured on hosted runners yet.
+These numbers are for the desktop backends. The Android, iOS Simulator, x86Sim, XCTest and WebDriver capture hooks and policies are covered by unit tests without devices; their live frame rates and cost are not measured on hosted runners yet.
 
 Run: [live view workflow run 48455183322](https://github.com/ui-test-actions/ui-test-actions/actions/runs/48455183322).
 
@@ -131,6 +130,6 @@ The hosted logs contained no raw session token.
 ## Limits
 
 - Live frames are JPEG (or the backend's PNG when Pillow is not installed on the runner). They are for watching, not pixel assertions. Use `screenshot.capture` and `visual.*` for evidence.
-- Frame rate on physical iOS is limited by the tunnel: native mode shows a frame about every 2–4 s, and hybrid mode about two per second. A command that arrives during a native frame waits for it (bounded by the 25 s capture timeout).
+- Remote physical iOS sessions have no live view (`422 unsupported_command`).
 - Android devices other than emulators send PNG from `screencap -p`, which costs more on the device than the emulator's raw framebuffer.
 - Viewers that close without leaving count toward `live-max-viewers` for up to 6 s.

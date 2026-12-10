@@ -224,7 +224,7 @@ Run **2–6 independent device sessions concurrently inside a single GitHub Acti
 
 ## Live View
 
-Watch any running session in a browser: desktop runners, Android emulators, iOS Simulators, and remote physical devices. Open the session URL and paste its token, or watch every seat of a group at once:
+Watch a running session in a browser: desktop runners, Android emulators and devices, iOS Simulators (including Linux `x86Sim`), and Appium/WebDriver sessions. Remote physical iOS is excluded (`422 unsupported_command`) so frames never compete with automation on the device tunnel. Open the session URL and paste its token, or watch every seat of a group at once:
 
 ```bash
 python3 ui.py --sessions sessions.json watch
@@ -232,7 +232,7 @@ python3 ui.py --sessions sessions.json watch
 
 - Capture starts when the first authenticated viewer waits for a frame and stops shortly after the last one leaves. A session without viewers runs no capture thread.
 - Each viewer receives only the newest changed frame, as a JPEG of the changed region when possible. A slow link gets fewer frames, never a backlog.
-- Automation commands keep priority. A command never receives `session_busy` because of a frame. Physical iOS captures run one at a time and only when commands are quiet.
+- Automation commands keep priority. A command never receives `session_busy` because of a frame.
 - Browser input is accepted only while the viewer holds Human Takeover (`423` otherwise).
 - Action inputs: `live-view` (default `true`), `live-max-viewers` (`4`), `live-cpu-percent` (`10`).
 
