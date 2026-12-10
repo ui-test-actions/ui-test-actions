@@ -22,6 +22,7 @@ import live
 from live import FRAME_TYPE, FrameEncoder, LiveStream, decode_frame, encode_frame
 from agent import Client, ClientError
 from contract import CommandError
+import session
 from session import Session, live_settings
 
 try:
@@ -561,19 +562,25 @@ class SessionLiveTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.server.live.status_report()["waiting"] == 0, timeout=3))
 
     def test_slow_readers_hold_bounded_slots_and_commands_continue(self):
-        # A frame far larger than any socket buffer, so a viewer that stops reading blocks the response write.
-        large = {"key_bytes": b"\xff\xd8\xff" + os.urandom(12 * 1024 * 1024), "mime": "image/jpeg", "size": (64, 48)}
-        patcher = mock.patch.object(self.server.live.encoder, "encode", return_value=large)
+        # A viewer that stops reading blocks its handler in the response write. Kernel send buffers differ by OS
+        # (Windows loopback absorbs megabytes), so the stalled write is simulated: it holds until the socket is closed.
+        released = threading.Event()
+        write_frame = session.Handler.reply
+
+        def stalled_reply(handler, code, payload, content_type="application/json", **options):
+            if content_type == FRAME_TYPE and "viewer=slow-" in handler.path and not released.is_set():
+                released.wait(30)
+                handler.close_connection = True
+                return None
+            return write_frame(handler, code, payload, content_type, **options)
+
+        patcher = mock.patch.object(session.Handler, "reply", stalled_reply)
         patcher.start()
         self.addCleanup(patcher.stop)
-        # Accepted sockets inherit this. A fixed small send buffer also turns off Windows send-buffer autotuning.
-        self.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        self.addCleanup(released.set)
         slow = []
         for viewer in ("slow-one", "slow-one", "slow-two", "slow-two"):
-            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-            raw.settimeout(5)
-            raw.connect(("127.0.0.1", self.server.server_port))
+            raw = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5)
             raw.sendall((f"GET /v2/live/frame?viewer={viewer}&wait=3000 HTTP/1.1\r\n"
                          f"Host: 127.0.0.1\r\nAuthorization: Bearer {self.token}\r\n\r\n").encode())
             slow.append(raw)
@@ -592,6 +599,7 @@ class SessionLiveTests(unittest.TestCase):
         finally:
             for raw in slow:
                 raw.close()
+            released.set()
         self.assertTrue(wait_until(lambda: self.server.live.slots._value == 4, timeout=30))
         # Viewers that vanished without leaving still count until their TTL; a returning viewer gets in at once.
         status, kind, _ = self.request("GET", "/v2/live/frame?viewer=slow-one&wait=0", self.token, raw=True)
