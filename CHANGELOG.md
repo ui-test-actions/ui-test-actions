@@ -2,7 +2,9 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
-## [Unreleased]
+## [v5.4.1] - 2026-12-11
+
+x86Sim app readiness and restart, found by Parlor's iOS-on-Linux UI flows.
 
 ### Added
 - **x86Sim app readiness and restart (#124):** the `ios-backend: x86sim` session supports `app.wait_ready` and `app.restart`, so `LiveUI.wait_ready` works there as on the other backends instead of answering `422 unsupported_command`.

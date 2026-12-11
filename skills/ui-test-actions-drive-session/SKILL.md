@@ -91,6 +91,9 @@ The full list with parameters is in [`references/command-cheatsheet.md`](referen
   - `windows.move_resize` answers the bounds the window actually ended at.
 - **After a rotation,** re-read the size (`device.info` or a fresh screenshot) before using coordinates.
 - **iOS on Linux (`x86sim`)** and the iOS Simulator support `device.biometric`. A physical iPhone rejects it with `422`.
+- **iOS on Linux (`x86sim`):**
+  - Use `LiveUI.wait_ready` / `app.wait_ready` instead of polling `app.status` and the tree yourself. It only observes the app, never brings it to the front. A retryable `503 app_not_ready` names what is missing in `details.state` (`not_running`, `not_foreground`, `locked`, `empty_tree`, `process_changed`). Use `app.foreground` with `wait_ready: true` to bring a backgrounded app back.
+  - `app.restart` checks that the old process is gone and a new one is ready, and returns `previous_pid` and `pid`. `app.launch` takes `wait_ready: true`. `app.reset` is not available.
 
 ## 7. Live View and Human Takeover
 - Live View is a watch-only screen for a person. Capture runs only while someone watches.

@@ -6,7 +6,7 @@
 
 Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners—or connect directly to remote physical iPhones and Android devices—over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v5.4.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.4.0)
+[![Release v5.4.1](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.4.1)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#supported-platforms--backends)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -38,7 +38,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 |---|---|---|---|---|
 | **Android Emulator** | `target: android` (`a11y_daemon` + `AndroidIme` + ADB) | `ubuntu-24.04`, macOS, Windows | **Live-Verified (CI)** | Phone & tablet AVDs, native accessibility daemon, touch injection, Unicode IME, app lifecycle, permissions/locale |
 | **iOS Simulator (macOS)** | `target: ios` (`axe serve` + `UitaXCTestRunner`) | `macos-15` / `macos-26` | **Live-Verified (CI)** | iPhone & iPad simulators, cross-process XPC sheets, `device.biometric` (Face ID / Touch ID), app lifecycle |
-| **iOS Simulator (Linux)** | `target: ios`, `ios-backend: x86sim` | `ubuntu-24.04` (prebooted `x86Sim` guest) | **Implemented & Unit-Tested** | Explicit opt-in Linux `x86Sim` driver (`ios_x86sim.py`) on `transport: local` or `private` only, verified `text.replace`, remote-XPC pickers (Files/Photos/Contacts), `device.biometric` *(requires host-installed `x86sim`)* |
+| **iOS Simulator (Linux)** | `target: ios`, `ios-backend: x86sim` | `ubuntu-24.04` (prebooted `x86Sim` guest) | **Implemented & Unit-Tested** | Explicit opt-in Linux `x86Sim` driver (`ios_x86sim.py`) on `transport: local` or `private` only, verified `text.replace`, `app.wait_ready` and `app.restart`, remote-XPC pickers (Files/Photos/Contacts), `device.biometric` *(requires host-installed `x86sim`)* |
 | **Physical iOS (Remote Native)** | `target: ios`, `ios-backend: native`, `remote-ios-host` (iOS 27+) | **Linux**, macOS, Windows | **Live-Verified (iPhone 17, iOS 27.0.1)** | Runner-free & zero-signing over **Tailscale**: bulk `remoteAXService` AX tree (`~996 ms` warm), `UniversalHID` touch/ASCII keyboard, `ScreenCaptureService`, clipboard, live battery telemetry |
 | **Physical iOS (Remote Hybrid)** | `target: ios`, `ios-backend: hybrid`, `remote-ios-host` (iOS 17.4–27+) | macOS (signing) / Linux (cached IPA) | **Live-Verified (iPhone 17, iOS 27.0.1)** | Hash-verified cached `UitaXCTestRunner` (`0 ms` warm reuse) tunneled inside Apple's encrypted RSD tunnel (`RsdLoopbackForwarder`), full Unicode text, orientation, cross-process sheets |
 | **Physical Android** | `target: android` (Direct Tailscale/LAN ADB or E2EE WSS `uita-phone-relay`) | Linux, macOS, Windows | **Implemented & Unit-Tested** | Dedicated CI ADB keypairs (`UITA_ANDROID_ADB_BUNDLE`), wireless ADB, reverse-WebSocket relay (`android_phone_relay/`), local connector fallback |
@@ -52,7 +52,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 
 ## Quick Start
 
-Pin **`@v5.4.0`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
+Pin **`@v5.4.1`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
 
 ### 1. Add the Action to a Workflow
 
