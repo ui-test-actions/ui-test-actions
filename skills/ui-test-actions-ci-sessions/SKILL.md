@@ -42,7 +42,7 @@ What runs the app?
 | --- | --- | --- | --- | --- |
 | `linux` | `ubuntu-24.04` | [`desktop.yml`](templates/desktop.yml) | yes | Xvfb + Openbox + AT-SPI. `display-size` (default `1280x800`) |
 | `windows` | `windows-2025` | [`desktop.yml`](templates/desktop.yml) | yes | UI Automation. Java apps use the Java Access Bridge |
-| `macos` | `macos-15` | [`desktop.yml`](templates/desktop.yml) | yes | AX. The runner's local-network prompt is denied automatically (`dismiss-host-network-prompt`) |
+| `macos` | `macos-15` | [`desktop.yml`](templates/desktop.yml) | yes | AX. The runner's local-network prompt is denied automatically (`dismiss-host-network-prompt`). On `macos-26`, the agent's Accessibility Access alert is closed unanswered (`dismiss-accessibility-prompt`) |
 | `android` | `ubuntu-24.04` | [`android-emulator.yml`](templates/android-emulator.yml) | yes | `device: emulator-5554`. `android-ime: '1'` for Unicode text |
 | `ios` (CoreSimulator) | `macos-15` | [`ios-simulator-macos.yml`](templates/ios-simulator-macos.yml) | yes | `device:` the simulator UDID |
 | `ios` + `ios-backend: x86sim` | `ubuntu-24.04` | [`ios-x86sim-linux.yml`](templates/ios-x86sim-linux.yml) | yes | `device:` the x86sim device name. `transport: local` or `private` only. Allow a 600 s startup |

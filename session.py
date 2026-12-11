@@ -278,6 +278,12 @@ class Session(ThreadingHTTPServer):
         self.last_heartbeat = time.monotonic()
         self.size = (0, 0)
         self.startup = {}
+        # Accessibility Access alerts closed during the session (#126), newest last.
+        self.system_alerts = []
+        self.accessibility_alert_guard = False
+        if platform.system() == "Darwin" and target in ("macos", "ios"):
+            from macos_tcc import dismissal_enabled
+            self.accessibility_alert_guard = dismissal_enabled()
         self.automation = Automation(
             self, driver, exchange, network, diagnostics,
             isolation_store=isolation_store, isolation_lease=isolation_lease,
@@ -286,6 +292,22 @@ class Session(ThreadingHTTPServer):
         # Last time a command started or finished, for capture paths that wait for a quiet link.
         self.command_activity = 0.0
         self.live = LiveStream(self, **(live or {}))
+
+    def guard_accessibility_alert(self, phase):
+        """Close a runner agent's Accessibility Access alert over the app, without answering it (#126)."""
+        if not getattr(self, "accessibility_alert_guard", False):
+            return None
+        try:
+            from macos_tcc import dismiss_alerts, log_line
+            event = dismiss_alerts()
+        except Exception:
+            return None
+        if event:
+            event.update(phase=phase, at_unix_ms=int(time.time() * 1000))
+            if len(self.system_alerts) < 32:
+                self.system_alerts.append(event)
+            print(log_line(event), flush=True)
+        return event
 
     def acquire_command_lock(self):
         """Take the session lock for a command. A live frame capture yields to it instead of causing `session_busy`."""
@@ -383,6 +405,7 @@ class Session(ThreadingHTTPServer):
 
     def capture(self):
         from struct import unpack
+        self.guard_accessibility_alert("capture")
         if self.target == "macos" and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
             try:
                 from desktop_driver import dismiss_macos_host_network_prompt
@@ -1304,6 +1327,15 @@ def main(control):
                          transport=transport, isolation_store=isolation_store,
                          isolation_lease=isolation_lease, live=live) as session:
                 session.startup = startup_observation
+                if platform.system() == "Darwin" and target in ("macos", "ios"):
+                    try:
+                        from macos_tcc import describe, preflight
+                        startup_observation["macos_privacy"] = preflight()
+                        print(describe(startup_observation["macos_privacy"]), flush=True)
+                    except Exception:
+                        pass
+                    if session.guard_accessibility_alert("startup"):
+                        startup_observation["closed_accessibility_alert"] = True
                 if platform.system() == "Darwin" and target in ("macos", "ios") and os.environ.get("UI_TEST_DISMISS_HOST_NETWORK_PROMPT", "1") != "0":
                     try:
                         from desktop_driver import dismiss_macos_host_network_prompt

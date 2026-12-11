@@ -1,0 +1,85 @@
+name: Verify the macOS Accessibility Access alert
+run-name: macOS Accessibility Access alert · ${{ github.event_name }}
+on:
+  pull_request:
+    paths: ['macos_tcc.py', 'session.py', 'automation.py', 'fixtures/macos_tcc_alert.py', 'verification/macos-tcc/**', '.github/workflows/macos-accessibility-alert.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: alert over the app (dismiss ${{ matrix.dismiss }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # auto closes the alert in GitHub Actions; '0' is the control that leaves it on screen.
+          - {dismiss: auto, expect: closed}
+          - {dismiss: '0', expect: left}
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install the fixture's and client's PyObjC
+        run: python -m pip install pyobjc-framework-Cocoa==12.1 pyobjc-framework-Quartz==12.1 pyobjc-framework-ApplicationServices==12.1
+      - name: Create a private session token
+        id: token
+        run: |
+          mkdir -p "$RUNNER_TEMP/tcc-client"
+          python - "$RUNNER_TEMP/tcc-client/token" <<'PY'
+          import hashlib, os, secrets, sys
+          token = secrets.token_hex(32)
+          print(f"::add-mask::{token}", flush=True)
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w") as handle:
+              handle.write(token)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"digest={hashlib.sha256(token.encode()).hexdigest()}", file=out)
+          PY
+      - name: Start the in-job client
+        run: |
+          (
+            set +e
+            python verification/macos-tcc/drive.py --token-file "$RUNNER_TEMP/tcc-client/token" \
+              --evidence "$RUNNER_TEMP/tcc-client/evidence" --fixture "$RUNNER_TEMP/tcc-fixture" \
+              --expect ${{ matrix.expect }}
+            echo "$?" > "$RUNNER_TEMP/tcc-client/exit"
+          ) > "$RUNNER_TEMP/tcc-client/client.log" 2>&1 &
+      - name: Session on this ref
+        uses: ./
+        with:
+          target: macos
+          transport: local
+          token-sha256: ${{ steps.token.outputs.digest }}
+          duration-minutes: '8'
+          dismiss-accessibility-prompt: ${{ matrix.dismiss }}
+          launch: python fixtures/macos_tcc_alert.py "$RUNNER_TEMP/tcc-fixture" > "$RUNNER_TEMP/tcc-fixture.log" 2>&1 &
+          ready: test -f "$RUNNER_TEMP/tcc-fixture/ready"
+      - name: Check the client's result
+        run: |
+          for _ in $(seq 1 120); do [[ -f "$RUNNER_TEMP/tcc-client/exit" ]] && break; sleep 1; done
+          cat "$RUNNER_TEMP/tcc-client/client.log" || true
+          test "$(cat "$RUNNER_TEMP/tcc-client/exit" 2>/dev/null)" = 0
+      - name: Check the agent's grant and the screen independently
+        run: |
+          grant=$(sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select auth_value from access where service='kTCCServiceAccessibility' and client='/opt/hca/hosted-compute-agent'")
+          echo "agent Accessibility auth_value: $grant"
+          test "$grant" = 2
+          if pgrep -x universalAccessAuthWarn; then echo "the alert process is still running"; exit 1; fi
+      - name: Retain evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-accessibility-alert-${{ matrix.expect }}
+          path: |
+            ${{ runner.temp }}/tcc-client/evidence/
+            ${{ runner.temp }}/tcc-client/client.log
+            ${{ runner.temp }}/tcc-fixture/state.json
+            ${{ runner.temp }}/tcc-fixture.log
+          if-no-files-found: ignore
+          retention-days: 14

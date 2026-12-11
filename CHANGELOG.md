@@ -2,6 +2,19 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.4.2] - 2026-12-11
+
+The macOS runner agent's Accessibility Access alert, found on `macos-26` hosted runners.
+
+### Fixed
+- **Accessibility Access alert over the app under test (#126):** on GitHub-hosted `macos-26` runners, every process in a job is attributed to the runner agent `/opt/hca/hosted-compute-agent`, which the image grants Accessibility. When tccd fails to match that grant, the system shows "“hosted-compute-agent” would like to control this computer using accessibility features" over the app, and nothing on the runner answers it. Taps then land on the alert and screenshots show it.
+  - The session closes that alert by ending Apple's `universalAccessAuthWarn` process: at startup, before each command step and before each screenshot. It never presses **Deny**, which would store a denial for the agent and break Accessibility for the rest of the job. A live `macos-26` run showed that ending the process leaves the stored decision unchanged, and a later request is trusted without a new alert.
+  - Only a process that owns the alert window and runs Apple's `universalAccessAuthWarn` from `/System` is ended. Each closed alert is logged and listed under `system_alerts` in `performance.observations`.
+  - The new `dismiss-accessibility-prompt` input controls this: `auto` (default) closes the alert only in GitHub Actions; set `1` to close it elsewhere too, or `0` to leave it.
+
+### Added
+- **Silent macOS privacy preflight:** a macOS or iOS-simulator session reports Accessibility, event-posting and screen-capture access, and the process TCC attributes the session to, under `startup.macos_privacy`, and prints one `macOS privacy preflight` log line. Every check is a silent preflight. A regression test fails if any shipped module calls a prompting TCC request (`AXIsProcessTrustedWithOptions` with the prompt option, or `CGRequest…Access`).
+
 ## [v5.4.1] - 2026-12-11
 
 x86Sim app readiness and restart, found by Parlor's iOS-on-Linux UI flows.

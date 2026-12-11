@@ -60,6 +60,10 @@ _ANDROID_DIALOG_BUTTONS = {"android:id/button1": "positive", "android:id/button2
 _ANDROID_DIALOG_MARKERS = ("/alertTitle", "/parentPanel", "/buttonPanel", "android:id/message")
 
 
+def _list_or_empty(value):
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
 def _utc_now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -321,6 +325,9 @@ class Automation:
                     ledger_entry["steps"][idx]["state"] = "running"
                 try:
                     self.check_live()
+                    guard = getattr(self.session, "guard_accessibility_alert", None)
+                    if guard is not None:
+                        guard("command")  # #126: an alert over the app would take this step's input.
                     if batch and time.monotonic() >= batch_deadline:
                         raise CommandError("batch_timeout", "The batch time budget has elapsed.", 408,
                                            details={"completed": sum(1 for s in output if s["ok"]),
@@ -686,6 +693,7 @@ class Automation:
                 engines[eng] = engines.get(eng, 0) + 1
             summary["engines"] = engines
         return {"startup": self.session.startup, "actions": list(self.timings),
+                "system_alerts": [dict(item) for item in _list_or_empty(getattr(self.session, "system_alerts", None))],
                 "snapshots": {"summary": summary, "recent": snaps[-32:]}}
 
     def dispatch(self, name, params):
