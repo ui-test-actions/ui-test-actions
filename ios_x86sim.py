@@ -36,6 +36,7 @@ CAPABILITIES = frozenset((
     "pointer.long_press", "pointer.drag", "pointer.pinch",
     "keyboard.press", "text.insert", "text.replace",
     "app.launch", "app.terminate", "app.status", "app.background", "app.foreground",
+    "app.wait_ready", "app.restart",
 ))
 TEXT_ROLES = ("textfield", "textview", "searchfield")
 SPRINGBOARD = "com.apple.springboard"
@@ -559,6 +560,111 @@ class X86Sim:
                             "verified": True, "process_ids": sorted(pids)}
             sleep(min(0.15, remaining()))
 
+    def _wait_ready(self, app_id, *, deadline, require_tree=True, stable_ms=250):
+        """Observe readiness without changing app state (#124).
+
+        Ready means a running process, the app in front of an unlocked screen and, with require_tree,
+        at least one visible accessibility node owned by that process. The process must still be the same
+        after stable_ms. Until the deadline the backend keeps polling, then answers a retryable
+        app_not_ready (or driver_not_ready when x86sim itself kept failing).
+        """
+        started = monotonic()
+        last_reason, driver_error = "not_started", None
+
+        def budget(cap):
+            return max(0.5, min(cap, deadline - monotonic()))
+
+        while True:
+            try:
+                status = self._app_status(app_id, timeout=budget(15))
+                pids = set(status["process_ids"])
+                if not status["installed"]:
+                    raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
+                                       details={"id": app_id})
+                driver_error = None
+                if not pids:
+                    last_reason = "not_running"
+                else:
+                    observed = self._snapshot(timeout=budget(30))
+                    front = observed.get("front") or []
+                    nodes = [
+                        node for node in observed["elements"]
+                        if node.get("app") == app_id and node.get("pid") in pids
+                        and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
+                    ]
+                    if observed.get("phone") != self.device or not front:
+                        last_reason = "no_active_app"
+                    elif observed.get("locked"):
+                        last_reason = "locked"
+                    elif front[0] != app_id:
+                        last_reason = "not_foreground"
+                    elif require_tree and not nodes:
+                        last_reason = "empty_tree"
+                    elif stable_ms > 0 and not self._same_process(app_id, pids, stable_ms, deadline, budget):
+                        last_reason = "process_changed"
+                    else:
+                        result = {"ok": True, "id": app_id, "ready": True, "foreground": True,
+                                  "pid": min(pids), "process_ids": sorted(pids),
+                                  "elapsed_ms": round((monotonic() - started) * 1000, 1)}
+                        if require_tree:
+                            result["nodes"] = len(nodes)
+                        return result
+            except CommandError as error:
+                if not (error.retryable or error.status in (503, 504)):
+                    raise
+                last_reason, driver_error = error.code, error
+            if monotonic() >= deadline:
+                if driver_error is not None:
+                    raise CommandError("driver_not_ready", "x86Sim did not answer while waiting for the app.", 503,
+                                       details={"id": app_id, "state": last_reason}, retryable=True,
+                                       retry_after_ms=500)
+                raise CommandError("app_not_ready", f"Application '{app_id}' did not become ready ({last_reason}).",
+                                   503, details={"id": app_id, "state": last_reason}, retryable=True,
+                                   retry_after_ms=500)
+            sleep(min(0.2, max(0.0, deadline - monotonic())))
+
+    def _same_process(self, app_id, pids, stable_ms, deadline, budget):
+        sleep(min(stable_ms / 1000, 0.5, max(0.0, deadline - monotonic())))
+        return set(self._app_status(app_id, timeout=budget(15))["process_ids"]) == pids
+
+    def _restart(self, app_id, *, wait_ready=True, timeout=60):
+        """Terminate, verify the old process is gone, launch, verify a new process, then wait until ready (#124)."""
+        deadline = monotonic() + timeout
+
+        def remaining(cap):
+            time_left = deadline - monotonic()
+            if time_left <= 0:
+                raise CommandError("app_transition_timeout", "x86Sim did not verify the app restart.", 504,
+                                   details={"id": app_id})
+            return min(cap, time_left)
+
+        before = self._app_status(app_id, timeout=remaining(15))
+        if not before["installed"]:
+            raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
+                               details={"id": app_id})
+        previous = set(before["process_ids"])
+        if previous:
+            self._run("terminate", app_id, timeout=remaining(70))
+            while self._app_status(app_id, timeout=remaining(15))["process_ids"]:
+                sleep(remaining(0.2))
+        self._run("launch", app_id, timeout=remaining(30))
+        while True:
+            current = set(self._app_status(app_id, timeout=remaining(15))["process_ids"])
+            if current and not current & previous:
+                break
+            sleep(remaining(0.2))
+        result = {"ok": True, "id": app_id, "restarted": True,
+                  "previous_pid": min(previous) if previous else None,
+                  "previous_process_ids": sorted(previous),
+                  "pid": min(current), "process_ids": sorted(current)}
+        if wait_ready:
+            ready = self._wait_ready(app_id, deadline=deadline)
+            if set(ready["process_ids"]) != current:
+                raise CommandError("app_process_changed", "The app process changed while it was starting.", 409,
+                                   details={"id": app_id})
+            result.update(ready=True, foreground=True, nodes=ready["nodes"], elapsed_ms=ready["elapsed_ms"])
+        return result
+
     def _biometric(self, params):
         """Simulator-only biometric enrollment, match, and non-match/reject control (#89)."""
         raw_action = str(params["action"]).strip().lower()
@@ -871,7 +977,7 @@ class X86Sim:
             self._run("key", "40")  # USB HID keyboard usage for Return.
             return {"ok": True}
         if command in ("app.launch", "app.terminate", "app.status", "app.install",
-                       "app.background", "app.foreground"):
+                       "app.background", "app.foreground", "app.wait_ready", "app.restart"):
             app_id = params["id"]
             if app_id not in self.app_ids:
                 raise CommandError("app_not_allowed", "The app is outside UI_TEST_APP_IDS.", 403)
@@ -883,10 +989,18 @@ class X86Sim:
                 return self._move_app(app_id, foreground=command == "app.foreground",
                                       wait_ready=params.get("wait_ready", False),
                                       timeout=params.get("timeout_ms", 15000) / 1000)
-            if params.get("wait_ready"):
-                raise CommandError("invalid_arguments", "Use a separate native observation to verify app readiness.")
+            if command == "app.wait_ready":
+                return self._wait_ready(app_id, deadline=monotonic() + params.get("timeout_ms", 15000) / 1000,
+                                        require_tree=params.get("require_tree", True),
+                                        stable_ms=params.get("stable_ms", 250))
+            if command == "app.restart":
+                return self._restart(app_id, wait_ready=params.get("wait_ready", True),
+                                     timeout=params.get("timeout_ms", 60000) / 1000)
             timeout = 70 if command == "app.terminate" else params.get("timeout_ms", 30000) / 1000
+            started = monotonic()
             self._run(command.split(".")[1], app_id, timeout=timeout)
+            if command == "app.launch" and params.get("wait_ready"):
+                return {"id": app_id, **self._wait_ready(app_id, deadline=started + timeout)}
             return {"ok": True, "id": app_id}
         raise CommandError("unsupported_command", "This command is unavailable on the x86Sim backend.")
 
