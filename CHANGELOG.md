@@ -15,6 +15,7 @@ x86Sim app readiness and restart, found by Parlor's iOS-on-Linux UI flows.
 
 ### Fixed
 - **Windows process metrics without PowerShell (#127):** `app.metrics` and the live-view cost benchmark read a Windows process's CPU time, working set and window state from the Win32 API (`GetProcessTimes`, `K32GetProcessMemoryInfo`, `IsHungAppWindow`) instead of starting `powershell.exe`. On the windows-2025 image 20261207 PowerShell took longer than the 8 s limit to start, so every sample failed. The fields are unchanged; `source` is now `windows:GetProcessTimes`.
+- **Faster Java Access Bridge lookup:** the Windows JAB provider tries the system copy, `JAVA_HOME` and the folder of `java` first, and only then searches the JDK install folders at a JDK's `bin` depth. Before, it walked the whole of `C:\Program Files\Microsoft` and the hosted tool cache before trying the direct locations, which took over five minutes on a cold CI runner disk.
 
 ## [v5.4.0] - 2026-12-10
 
