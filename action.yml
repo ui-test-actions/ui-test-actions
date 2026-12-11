@@ -109,6 +109,9 @@ inputs:
   dismiss-host-network-prompt:
     description: Automatically deny the macOS runner's 'Allow Python to find devices on local networks?' host prompt on startup (1 or 0)
     default: '1'
+  dismiss-accessibility-prompt:
+    description: "macOS: close the runner agent's 'would like to control this computer using accessibility features' alert without answering it, at startup, before each command step and before screenshots (auto = only in GitHub Actions, 1 or 0)"
+    default: auto
   device-isolation:
     description: Enable decentralized per-device file-lock isolation (recommended for shared/self-hosted runners)
     default: '0'
@@ -201,6 +204,7 @@ runs:
         UI_TEST_IOS_WAN_TUNING: ${{ inputs.ios-wan-tuning }}
         UI_TEST_IOS_DEVICE_TRANSPORT: ${{ inputs.ios-device-transport }}
         UI_TEST_DISMISS_HOST_NETWORK_PROMPT: ${{ inputs.dismiss-host-network-prompt }}
+        UI_TEST_DISMISS_ACCESSIBILITY_PROMPT: ${{ inputs.dismiss-accessibility-prompt }}
         UI_TEST_DEVICE_ISOLATION: ${{ inputs.device-isolation }}
         UI_TEST_AGENT_ID: ${{ inputs.agent-id }}
         UI_TEST_LIVE_VIEW: ${{ inputs.live-view }}

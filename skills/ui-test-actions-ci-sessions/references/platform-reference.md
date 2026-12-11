@@ -25,6 +25,7 @@ The authoritative list is [`action.yml`](../../../action.yml). This page groups 
 | `display-size` | Linux Xvfb size, `WIDTHxHEIGHT` (default `1280x800`) |
 | `desktop-apps` | JSON map of approved desktop app ids to fixed argv arrays (and `cwd`) for `app.*` commands |
 | `dismiss-host-network-prompt` | macOS: deny the runner's "find devices on local networks" prompt (default `1`) |
+| `dismiss-accessibility-prompt` | macOS: close the runner agent's "would like to control this computer using accessibility features" alert without answering it, at startup, before each command step and before screenshots. `auto` (default) closes it only in GitHub Actions; `1` or `0` |
 
 ## Android
 

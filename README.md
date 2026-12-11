@@ -6,7 +6,7 @@
 
 Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners—or connect directly to remote physical iPhones and Android devices—over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v5.4.1](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.4.1)
+[![Release v5.4.2](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.4.2)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#supported-platforms--backends)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -52,7 +52,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 
 ## Quick Start
 
-Pin **`@v5.4.1`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
+Pin **`@v5.4.2`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
 
 ### 1. Add the Action to a Workflow
 

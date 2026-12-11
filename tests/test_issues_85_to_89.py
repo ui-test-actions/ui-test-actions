@@ -323,7 +323,8 @@ meta = {
     "transport": os.environ.get("UI_TEST_TRANSPORT", "local"),
     "url": "http://127.0.0.1:18080",
 }
-(work / "connection.json").write_text(json.dumps(meta), encoding="utf-8")
+(work / "connection.tmp").write_text(json.dumps(meta), encoding="utf-8")
+(work / "connection.tmp").replace(work / "connection.json")  # publish atomically, like session.py
 while not (work / "stop").exists() and not (work / "close_me").exists():
     time.sleep(0.05)
 (work / "outcome").write_text("success", encoding="utf-8")
