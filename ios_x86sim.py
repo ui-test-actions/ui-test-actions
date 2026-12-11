@@ -65,6 +65,9 @@ REMOTE_PICKER_PREFIXES = (
 REMOTE_PICKER_LAYERS = frozenset(("system", "status", "remote", "picker", "sheet", "overlay", "alert"))
 
 READ_ONLY_RETRY_ATTEMPTS = 3
+# Shortest x86sim read timeouts while waiting for an app (#124): app-state takes 0.6-2 s, a snapshot longer.
+READ_FLOOR_S = 5
+SNAPSHOT_FLOOR_S = 10
 READ_ONLY_RETRY_BASE_S = 0.25
 
 
@@ -566,35 +569,39 @@ class X86Sim:
         Ready means a running process, the app in front of an unlocked screen and, with require_tree,
         at least one visible accessibility node owned by that process. The process must still be the same
         after stable_ms. Until the deadline the backend keeps polling, then answers a retryable
-        app_not_ready (or driver_not_ready when x86sim itself kept failing).
+        app_not_ready with the last observed state, or driver_not_ready when x86sim never answered.
+
+        Every x86sim read gets at least its floor: app-state alone takes 0.6-2 s on a hosted runner, so a
+        read cut to the time left would time out on its own and hide the state the caller asked about.
+        A short wait can therefore end up to one read after its deadline.
         """
         started = monotonic()
-        last_reason, driver_error = "not_started", None
+        last_reason, observed = "not_started", False
 
-        def budget(cap):
-            return max(0.5, min(cap, deadline - monotonic()))
+        def budget(cap, floor):
+            return max(floor, min(cap, deadline - monotonic()))
 
         while True:
             try:
-                status = self._app_status(app_id, timeout=budget(15))
+                status = self._app_status(app_id, timeout=budget(15, READ_FLOOR_S))
                 pids = set(status["process_ids"])
                 if not status["installed"]:
                     raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
                                        details={"id": app_id})
-                driver_error = None
                 if not pids:
-                    last_reason = "not_running"
+                    last_reason, observed = "not_running", True
                 else:
-                    observed = self._snapshot(timeout=budget(30))
-                    front = observed.get("front") or []
+                    screen = self._snapshot(timeout=budget(30, SNAPSHOT_FLOOR_S))
+                    observed = True
+                    front = screen.get("front") or []
                     nodes = [
-                        node for node in observed["elements"]
+                        node for node in screen["elements"]
                         if node.get("app") == app_id and node.get("pid") in pids
                         and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
                     ]
-                    if observed.get("phone") != self.device or not front:
+                    if screen.get("phone") != self.device or not front:
                         last_reason = "no_active_app"
-                    elif observed.get("locked"):
+                    elif screen.get("locked"):
                         last_reason = "locked"
                     elif front[0] != app_id:
                         last_reason = "not_foreground"
@@ -612,9 +619,10 @@ class X86Sim:
             except CommandError as error:
                 if not (error.retryable or error.status in (503, 504)):
                     raise
-                last_reason, driver_error = error.code, error
+                if not observed:
+                    last_reason = error.code
             if monotonic() >= deadline:
-                if driver_error is not None:
+                if not observed:
                     raise CommandError("driver_not_ready", "x86Sim did not answer while waiting for the app.", 503,
                                        details={"id": app_id, "state": last_reason}, retryable=True,
                                        retry_after_ms=500)
@@ -625,7 +633,7 @@ class X86Sim:
 
     def _same_process(self, app_id, pids, stable_ms, deadline, budget):
         sleep(min(stable_ms / 1000, 0.5, max(0.0, deadline - monotonic())))
-        return set(self._app_status(app_id, timeout=budget(15))["process_ids"]) == pids
+        return set(self._app_status(app_id, timeout=budget(15, READ_FLOOR_S))["process_ids"]) == pids
 
     def _restart(self, app_id, *, wait_ready=True, timeout=60):
         """Terminate, verify the old process is gone, launch, verify a new process, then wait until ready (#124)."""

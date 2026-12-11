@@ -135,6 +135,56 @@ class X86SimWaitReadyTest(unittest.TestCase):
         result = driver(phone).execute("app.wait_ready", {"id": APP, "timeout_ms": 5000})
         self.assertEqual(result["pid"], 4101)
 
+    def test_short_wait_reports_the_observed_state_not_a_self_inflicted_timeout(self):
+        """Live Parlor run: a 2-3 s wait on a backgrounded or stopped app answered driver_not_ready
+        (backend_failed). Reads were cut to the time left (0.5 s), but x86sim app-state takes 0.6-2 s."""
+
+        class SlowPhone(FakePhone):
+            """x86sim reads that time out when given less than their real latency."""
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.timeouts = []
+
+            def _slow(self, timeout, latency):
+                self.timeouts.append(timeout)
+                if timeout < latency:
+                    raise CommandError("backend_failed", "x86Sim app-state failed (TimeoutExpired).", 504,
+                                       retryable=True)
+
+            def app_status(self, app_id, *, timeout=15):
+                self._slow(timeout, 2.0)
+                return super().app_status(app_id, timeout=timeout)
+
+            def snapshot(self, *, native_details=False, timeout=30):
+                self._slow(timeout, 3.0)
+                return super().snapshot(native_details=native_details, timeout=timeout)
+
+        for phone, state in ((SlowPhone(front=SPRINGBOARD), "not_foreground"),
+                             (SlowPhone(running=False, front=SPRINGBOARD), "not_running")):
+            with self.assertRaises(CommandError) as raised:
+                driver(phone).execute("app.wait_ready", {"id": APP, "timeout_ms": 500})
+            error = raised.exception
+            self.assertEqual((error.code, error.details["state"], error.retryable), ("app_not_ready", state, True))
+            self.assertGreaterEqual(min(phone.timeouts), 2.0, "reads keep their floor near the deadline")
+
+    def test_a_failed_read_after_an_observation_keeps_the_observed_state(self):
+        phone = FakePhone(front=SPRINGBOARD)
+        drv = driver(phone)
+        reads = []
+
+        def snapshot(**kwargs):
+            reads.append(1)
+            if len(reads) > 1:
+                raise CommandError("backend_failed", "x86Sim snapshot failed.", 503, retryable=True)
+            return phone.snapshot(**kwargs)
+
+        drv._snapshot = snapshot
+        with self.assertRaises(CommandError) as raised:
+            drv.execute("app.wait_ready", {"id": APP, "timeout_ms": 200})
+        self.assertEqual((raised.exception.code, raised.exception.details["state"]),
+                         ("app_not_ready", "not_foreground"))
+
     def test_missing_app_fails_at_once(self):
         with self.assertRaises(CommandError) as raised:
             driver(FakePhone(installed=False, running=False)).execute("app.wait_ready", {"id": APP})
