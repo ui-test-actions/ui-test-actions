@@ -44,17 +44,75 @@ def mac_process(pid):
 
 
 def windows_process(pid):
-    script = (
-        f"$p=Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
-        "if($null -ne $p){ "
-        "$responding=$null; if($p.MainWindowHandle -ne 0){$responding=$p.Responding}; "
-        "[ordered]@{pid=$p.Id;cpu_ms=$p.TotalProcessorTime.TotalMilliseconds;"
-        "working_set_bytes=$p.WorkingSet64;window_responding=$responding;source='windows:Get-Process'} "
-        "| ConvertTo-Json -Compress }"
-    )
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, text=True, timeout=8, check=True)
-    return json.loads(result.stdout) if result.stdout.strip() else None
+    """Counters of a Windows process from the Win32 API, with no child process (#127).
+
+    A powershell.exe Get-Process probe took longer than its 8 s limit to start on the windows-2025 image 20261207.
+    Returns None when the process is gone. window_responding is None when the process has no visible top-level
+    window, else False when Windows reports one of them as hung.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+
+    class Counters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ (the working set needs the second right).
+    handle = kernel.OpenProcess(0x1000 | 0x0010, False, int(pid))
+    if not handle:
+        handle = kernel.OpenProcess(0x1000, False, int(pid))
+    if not handle:
+        if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: no such process.
+            return None
+        raise OSError(ctypes.get_last_error(), "OpenProcess failed")
+    try:
+        code = wintypes.DWORD()
+        if kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:  # STILL_ACTIVE
+            return None
+        created, exited, system, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                      ctypes.byref(system), ctypes.byref(user_time)):
+            raise OSError(ctypes.get_last_error(), "GetProcessTimes failed")
+        ticks = sum((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (system, user_time))  # 100 ns units
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        working_set = (counters.WorkingSetSize
+                       if kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb) else None)
+    finally:
+        kernel.CloseHandle(handle)
+
+    windows = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+    user.GetWindow.restype = wintypes.HWND
+    user.IsHungAppWindow.argtypes = [wintypes.HWND]
+
+    def visit(hwnd, _param):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == int(pid) and user.IsWindowVisible(hwnd) and not user.GetWindow(hwnd, 4):  # GW_OWNER
+            windows.append(hwnd)
+        return True
+
+    user.EnumWindows(callback_type(visit), 0)
+    responding = not any(user.IsHungAppWindow(hwnd) for hwnd in windows) if windows else None
+    return {"pid": int(pid), "cpu_ms": round(ticks / 10_000, 3), "working_set_bytes": working_set,
+            "window_responding": responding, "source": "windows:GetProcessTimes"}
 
 
 def host_process(pid):

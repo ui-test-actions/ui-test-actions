@@ -1,10 +1,11 @@
 import os
+import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
 
 from measure import compare, cpu_share
-from process_metrics import android_metrics, linux_process, ps_cpu_ms, simulator_metrics
+from process_metrics import android_metrics, linux_process, ps_cpu_ms, simulator_metrics, windows_process
 
 
 class NativeMetricsTest(unittest.TestCase):
@@ -14,6 +15,27 @@ class NativeMetricsTest(unittest.TestCase):
         self.assertEqual(value["pid"], os.getpid())
         self.assertGreater(value["rss_bytes"], 0)
         self.assertGreaterEqual(value["cpu_ms"], 0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 API only")
+    def test_reads_real_windows_process_without_a_child_process(self):
+        # #127: powershell.exe needed more than 8 s to start on the windows-2025 image 20261207.
+        busy = sum(range(2_000_000))
+        with patch("subprocess.run", side_effect=AssertionError("no child process")), \
+                patch("subprocess.Popen", side_effect=AssertionError("no child process")):
+            value = windows_process(os.getpid())
+        self.assertGreater(busy, 0)
+        self.assertEqual(value["pid"], os.getpid())
+        self.assertEqual(value["source"], "windows:GetProcessTimes")
+        self.assertGreater(value["cpu_ms"], 0)
+        self.assertGreater(value["working_set_bytes"], 0)
+        self.assertIn(value["window_responding"], (None, True))
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 API only")
+    def test_windows_exited_or_missing_process_has_no_counters(self):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait(timeout=30)  # The Popen handle keeps the exited process object alive.
+        self.assertIsNone(windows_process(child.pid))
+        self.assertIsNone(windows_process(0xFFFFFFFC))
 
     def test_macos_cpu_clock_parsing_and_simulator_matching(self):
         self.assertEqual(ps_cpu_ms("0:14.52"), 14520)

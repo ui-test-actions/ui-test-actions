@@ -13,6 +13,9 @@ x86Sim app readiness and restart, found by Parlor's iOS-on-Linux UI flows.
   - `app.launch` accepts `wait_ready: true` instead of answering `400 invalid_arguments`. Without it, launch still returns as soon as x86sim does.
   - `app.reset` remains unsupported on x86Sim.
 
+### Fixed
+- **Windows process metrics without PowerShell (#127):** `app.metrics` and the live-view cost benchmark read a Windows process's CPU time, working set and window state from the Win32 API (`GetProcessTimes`, `K32GetProcessMemoryInfo`, `IsHungAppWindow`) instead of starting `powershell.exe`. On the windows-2025 image 20261207 PowerShell took longer than the 8 s limit to start, so every sample failed. The fields are unchanged; `source` is now `windows:GetProcessTimes`.
+
 ## [v5.4.0] - 2026-12-10
 
 Fixes from driving real apps (Windows, macOS, Linux desktop, the iOS Simulator and iOS on Linux through x86Sim) with external agents through Live View, plus agent skill packages. Each fix has a regression test in `tests/test_real_app_findings.py`, `tests/test_real_app_findings_desktop.py` or `tests/test_real_app_findings_ios.py`.
