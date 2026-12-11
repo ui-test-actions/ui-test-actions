@@ -20,13 +20,13 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `app.metrics` | Yes | Yes | Yes | — | — | Yes | Yes | Yes | Yes | Yes |
 | `app.permission.set` | Yes | Yes | Yes | — | — | — | Yes | — | — | — |
 | `app.reset` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
-| `app.restart` | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes | Yes | Yes |
+| `app.restart` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `app.resume` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
 | `app.status` | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes | Yes |
 | `app.suspend` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
 | `app.terminate` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `app.uninstall` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
-| `app.wait_ready` | Yes | Yes | Yes | — | — | Yes | Yes | Yes | Yes | Yes |
+| `app.wait_ready` | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes | Yes |
 | `clipboard.get` | Yes | Yes | Yes | — | Yes | — | Yes | Yes | Yes | Yes |
 | `clipboard.set` | Yes | Yes | Yes | — | Yes | — | Yes | Yes | Yes | Yes |
 | `device.biometric` | — | — | Yes | Yes | — | — | Yes | — | — | — |

@@ -2,6 +2,17 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.4.1] - 2026-12-11
+
+x86Sim app readiness and restart, found by Parlor's iOS-on-Linux UI flows.
+
+### Added
+- **x86Sim app readiness and restart (#124):** the `ios-backend: x86sim` session supports `app.wait_ready` and `app.restart`, so `LiveUI.wait_ready` works there as on the other backends instead of answering `422 unsupported_command`.
+  - `app.wait_ready` only observes. The app is ready when its process is running, it is in front of an unlocked screen and, with `require_tree`, it shows at least one visible accessibility node (OCR, covered and off-screen nodes do not count). The process must also be unchanged after `stable_ms`. Until `timeout_ms` the backend keeps polling. It then answers a retryable `503 app_not_ready` with the last `state` (`not_running`, `not_foreground`, `locked`, `empty_tree` or `process_changed`), or `503 driver_not_ready` when x86sim never answered. Each x86sim read keeps a minimum timeout (5 s, 10 s for a snapshot), because a read cut to the time left timed out by itself and was reported as a driver failure; a short wait can therefore end up to one read after `timeout_ms`. A missing app answers `409 app_not_installed` at once.
+  - `app.restart` terminates the app and checks that its process is gone, then launches it and checks for a new process. Unless `wait_ready` is false it then waits until the app is ready. It reports `previous_pid`, `pid` and both process lists. Running out of `timeout_ms` (default 60 s) answers `504 app_transition_timeout`.
+  - `app.launch` accepts `wait_ready: true` instead of answering `400 invalid_arguments`. Without it, launch still returns as soon as x86sim does.
+  - `app.reset` remains unsupported on x86Sim.
+
 ## [v5.4.0] - 2026-12-10
 
 Fixes from driving real apps (Windows, macOS, Linux desktop, the iOS Simulator and iOS on Linux through x86Sim) with external agents through Live View, plus agent skill packages. Each fix has a regression test in `tests/test_real_app_findings.py`, `tests/test_real_app_findings_desktop.py` or `tests/test_real_app_findings_ios.py`.
