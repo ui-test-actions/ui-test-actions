@@ -1,9 +1,9 @@
 name: Live view cost on real desktops
 on:
   push:
-    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', '.github/workflows/live-view.yml']
+    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', 'process_metrics.py', '.github/workflows/live-view.yml']
   pull_request:
-    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', '.github/workflows/live-view.yml']
+    paths: ['live.py', 'session.py', 'agent.py', 'dashboard_assets/live.js', 'verification/live_view_benchmark.py', 'process_metrics.py', '.github/workflows/live-view.yml']
   workflow_dispatch:
 permissions:
   contents: read

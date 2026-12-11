@@ -255,8 +255,25 @@ def build_jab_node(
     return node
 
 
+JAB_DLL = "WindowsAccessBridge-64.dll"
+# Install roots of JDKs, with the depths at which a JDK's bin folder sits under them:
+#   <root>/jdk-21/bin, <root>/jdk1.8/jre/bin, and the hosted tool cache's <root>/Java_X/21.0.5/x64/bin.
+JDK_ROOTS = (
+    r"C:\Program Files\Java",
+    r"C:\Program Files\Eclipse Adoptium",
+    r"C:\Program Files\Microsoft",
+    r"C:\hostedtoolcache\windows",
+)
+JDK_BIN_PATTERNS = ("*/bin/" + JAB_DLL, "*/jre/bin/" + JAB_DLL, "*/*/*/bin/" + JAB_DLL)
+
+
 def find_jab_dll() -> Path | None:
-    """Locate `WindowsAccessBridge-64.dll` on Windows hosts without failing on non-Windows OSes."""
+    """Locate `WindowsAccessBridge-64.dll` on Windows hosts without failing on non-Windows OSes.
+
+    The direct locations are tried first. JDK install roots are then searched only at a JDK's bin depth:
+    a recursive search of C:\\Program Files\\Microsoft and the hosted tool cache took over five minutes on a
+    cold runner disk.
+    """
     override = os.environ.get("UI_TEST_WINDOWS_JAB_DLL", "").strip()
     if override:
         p = Path(override)
@@ -264,30 +281,15 @@ def find_jab_dll() -> Path | None:
 
     candidates: list[Path] = []
     sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
-    candidates.append(Path(sys_root) / "System32" / "WindowsAccessBridge-64.dll")
+    candidates.append(Path(sys_root) / "System32" / JAB_DLL)
 
     java_home = os.environ.get("JAVA_HOME", "").strip()
     if java_home:
-        candidates.append(Path(java_home) / "bin" / "WindowsAccessBridge-64.dll")
+        candidates.append(Path(java_home) / "bin" / JAB_DLL)
 
     java_exe = shutil.which("java")
     if java_exe:
-        candidates.append(Path(java_exe).resolve().parent / "WindowsAccessBridge-64.dll")
-
-    for base in (
-        Path(r"C:\Program Files\Java"),
-        Path(r"C:\Program Files\Eclipse Adoptium"),
-        Path(r"C:\Program Files\Microsoft"),
-        Path(r"C:\hostedtoolcache\windows"),
-    ):
-        if base.is_dir():
-            try:
-                for dll in sorted(base.rglob("WindowsAccessBridge-64.dll"), reverse=True):
-                    candidates.append(dll)
-                    if len(candidates) >= 24:
-                        break
-            except OSError:
-                pass
+        candidates.append(Path(java_exe).resolve().parent / JAB_DLL)
 
     for cand in candidates:
         try:
@@ -295,6 +297,21 @@ def find_jab_dll() -> Path | None:
                 return cand
         except OSError:
             continue
+
+    for root in JDK_ROOTS:
+        base = Path(root)
+        try:
+            if not base.is_dir():
+                continue
+            found = sorted((dll for pattern in JDK_BIN_PATTERNS for dll in base.glob(pattern)), reverse=True)
+        except OSError:
+            continue
+        for dll in found:
+            try:
+                if dll.is_file():
+                    return dll
+            except OSError:
+                continue
     return None
 
 
