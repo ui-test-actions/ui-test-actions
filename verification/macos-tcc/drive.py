@@ -27,7 +27,7 @@ import macos_tcc  # noqa: E402
 
 DB = "/Library/Application Support/com.apple.TCC/TCC.db"
 AGENT = "/opt/hca/hosted-compute-agent"
-ROW = f"from access where service='kTCCServiceAccessibility' and client='{AGENT}'"
+WHERE = f"where service='kTCCServiceAccessibility' and client='{AGENT}'"
 PROMPTING_CHECK = ("from ApplicationServices import AXIsProcessTrustedWithOptions as check, "
                    "kAXTrustedCheckOptionPrompt as prompt; print(check({prompt: True}))")
 FIELD = {"accessibility_id": "name-field"}
@@ -40,7 +40,7 @@ def sqlite(statement):
 
 
 def grant():
-    return sqlite(f"select auth_value {ROW}")
+    return sqlite(f"select auth_value from access {WHERE}")
 
 
 def wait_for_connection(timeout_s=900):
@@ -60,9 +60,11 @@ def call(client, evidence, step, name, params):
     started = time.monotonic()
     try:
         reply = client.command(name, params, f"{step}-{int(time.time() * 1000)}")
+        result = reply.get("result") or {}
         evidence["steps"].append({"step": step, "command": name, "ok": True,
-                                  "ms": round((time.monotonic() - started) * 1000)})
-        return reply.get("result") or {}
+                                  "ms": round((time.monotonic() - started) * 1000),
+                                  **{k: result[k] for k in ("text_verification", "value") if k in result}})
+        return result
     except ClientError as error:
         evidence["steps"].append({"step": step, "command": name, "ok": False, "status": error.status,
                                   "code": error.code, "ms": round((time.monotonic() - started) * 1000)})
@@ -90,7 +92,7 @@ def raise_alert(evidence):
     if not Path(AGENT).exists():
         raise SystemExit(f"{AGENT} is missing: this check needs a GitHub-hosted macOS runner")
     evidence["grant_before"] = grant()
-    sqlite(f"update access set auth_value=0 {ROW}")
+    sqlite(f"update access set auth_value=0 {WHERE}")
     try:
         check = subprocess.run([sys.executable, "-c", PROMPTING_CHECK], capture_output=True, text=True, timeout=30)
         evidence["prompting_check"] = check.stdout.strip() or check.stderr.strip()[-300:]
@@ -98,7 +100,7 @@ def raise_alert(evidence):
         while time.monotonic() < deadline and not macos_tcc.find_alerts():
             time.sleep(0.25)
     finally:
-        sqlite(f"update access set auth_value=2 {ROW}")
+        sqlite(f"update access set auth_value=2 {WHERE}")
     alerts = macos_tcc.find_alerts()
     evidence["alert_raised"] = alerts
     evidence["alert_requester"] = macos_tcc.alert_requester(alerts[0]["pid"]) if alerts else None
