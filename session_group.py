@@ -376,7 +376,7 @@ class SessionGroupManager:
                             f"Timed out waiting for seat {seat.name!r} (device={seat.device!r}) readiness."
                         )
                     time.sleep(0.15)
-                seat.metadata = json.loads(seat.connection_path.read_text(encoding="utf-8"))
+                seat.metadata = self._read_connection(seat, deadline)
                 seat.ready_at = time.monotonic()
                 print(
                     f"UI_SESSION_READY seat={seat.name} session_id={seat.metadata.get('session_id')} "
@@ -396,6 +396,17 @@ class SessionGroupManager:
         except BaseException:
             self.stop_all()
             raise
+
+    @staticmethod
+    def _read_connection(seat, deadline):
+        """connection.json, retried while a writer that does not publish atomically is still writing it."""
+        while True:
+            try:
+                return json.loads(seat.connection_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.15)
 
     def _write_manifest(self) -> dict[str, dict[str, str]]:
         """Write runner-private `0o600` manifest consumable by `SessionGroup.open()` and `ui.py --sessions`."""
