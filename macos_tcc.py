@@ -13,6 +13,7 @@ stored TCC decision is unchanged and a later request is not denied. Pressing Den
 for the agent and break Accessibility for the rest of the job, so the session never presses a button.
 """
 import ctypes
+from collections import deque
 import os
 import platform
 import signal
@@ -120,25 +121,29 @@ REQUEST_MARKER = "would like to control"
 TEXT_ATTRIBUTES = ("AXValue", "AXTitle", "AXDescription")
 
 
-def alert_texts(pid, ax_module=None, limit=80):
-    """Texts in the alert's accessibility tree (windows and children), when Accessibility allows reading it."""
+def alert_texts(pid, ax_module=None, limit=120):
+    """Texts in the alert's windows, breadth first, when Accessibility allows reading them.
+
+    The walk starts at the application's AXWindows: its menu bar alone holds dozens of items.
+    """
     texts = []
     try:
         if ax_module is None:
             import ApplicationServices as ax_module
-        pending = [ax_module.AXUIElementCreateApplication(int(pid))]
+        app = ax_module.AXUIElementCreateApplication(int(pid))
+        err, windows = ax_module.AXUIElementCopyAttributeValue(app, "AXWindows", None)
+        pending = deque(windows if err == 0 and windows else [])
         visited = 0
         while pending and visited < limit:
-            element = pending.pop()
+            element = pending.popleft()
             visited += 1
             for attribute in TEXT_ATTRIBUTES:
                 err, value = ax_module.AXUIElementCopyAttributeValue(element, attribute, None)
                 if err == 0 and isinstance(value, str) and value.strip():
                     texts.append(str(value))
-            for attribute in ("AXWindows", "AXChildren"):
-                err, children = ax_module.AXUIElementCopyAttributeValue(element, attribute, None)
-                if err == 0 and children:
-                    pending.extend(children)
+            err, children = ax_module.AXUIElementCopyAttributeValue(element, "AXChildren", None)
+            if err == 0 and children:
+                pending.extend(children)
     except Exception:
         pass
     return texts

@@ -142,9 +142,20 @@ class RequesterTest(unittest.TestCase):
         return ax
 
     def test_reads_the_quoted_name_from_the_alert_text(self):
-        ax = self.fake_ax({"app": {"AXChildren": ["window"]}, "window": {"AXChildren": ["image", "text", "deny"]}},
+        ax = self.fake_ax({"app": {"AXWindows": ["window"]}, "window": {"AXChildren": ["image", "text", "deny"]}},
                           {"text": {"AXValue": self.TEXT}, "deny": {"AXTitle": "Deny"}})
         self.assertEqual(macos_tcc.alert_requester(1437, ax_module=ax), "hosted-compute-agent")
+
+    def test_menu_bar_does_not_exhaust_the_walk(self):
+        # macos-26: the alert process's menu bar holds dozens of items ahead of the window.
+        menus = [f"menu-{i}" for i in range(200)]
+        tree = {"app": {"AXChildren": ["menubar", "window"], "AXWindows": ["window"]},
+                "menubar": {"AXChildren": menus}, "window": {"AXChildren": ["text"]}}
+        texts = {name: {"AXTitle": name} for name in menus}
+        texts["text"] = {"AXValue": self.TEXT}
+        ax = self.fake_ax(tree, texts)
+        self.assertEqual(macos_tcc.alert_requester(1437, ax_module=ax), "hosted-compute-agent")
+        self.assertFalse(any(text.startswith("menu-") for text in macos_tcc.alert_texts(1437, ax_module=ax)))
 
     def test_reads_a_description_reached_through_ax_windows(self):
         ax = self.fake_ax({"app": {"AXWindows": ["window"]}, "window": {"AXChildren": ["text"]}},
