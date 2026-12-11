@@ -123,20 +123,34 @@ class DismissTest(unittest.TestCase):
 
 
 class RequesterTest(unittest.TestCase):
-    def test_reads_the_quoted_name_from_the_alert_text(self):
-        tree = {"app": ["window"], "window": ["image", "text", "deny"],
-                "text": [], "image": [], "deny": []}
-        values = {"text": "“hosted-compute-agent” would like to control this computer using accessibility features."}
+    TEXT = "“hosted-compute-agent” would like to control this computer using accessibility features."
+
+    @staticmethod
+    def fake_ax(tree, texts):
+        """tree: element -> {AXWindows/AXChildren: [...]}; texts: element -> {attribute: text}."""
         ax = MagicMock()
         ax.AXUIElementCreateApplication.return_value = "app"
 
         def copy(element, attribute, _none):
-            if attribute == "AXValue":
-                return (0, values[element]) if element in values else (-25212, None)
-            return 0, tree.get(element, [])
+            if attribute in tree.get(element, {}):
+                return 0, tree[element][attribute]
+            if attribute in texts.get(element, {}):
+                return 0, texts[element][attribute]
+            return -25212, None
 
         ax.AXUIElementCopyAttributeValue.side_effect = copy
+        return ax
+
+    def test_reads_the_quoted_name_from_the_alert_text(self):
+        ax = self.fake_ax({"app": {"AXChildren": ["window"]}, "window": {"AXChildren": ["image", "text", "deny"]}},
+                          {"text": {"AXValue": self.TEXT}, "deny": {"AXTitle": "Deny"}})
         self.assertEqual(macos_tcc.alert_requester(1437, ax_module=ax), "hosted-compute-agent")
+
+    def test_reads_a_description_reached_through_ax_windows(self):
+        ax = self.fake_ax({"app": {"AXWindows": ["window"]}, "window": {"AXChildren": ["text"]}},
+                          {"window": {"AXTitle": "Accessibility Access"}, "text": {"AXDescription": self.TEXT}})
+        self.assertEqual(macos_tcc.alert_requester(1437, ax_module=ax), "hosted-compute-agent")
+        self.assertIn("Accessibility Access", macos_tcc.alert_texts(1437, ax_module=ax))
 
     def test_unreadable_alert_has_no_requester(self):
         ax = MagicMock()

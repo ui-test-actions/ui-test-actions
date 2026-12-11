@@ -103,7 +103,13 @@ def raise_alert(evidence):
         sqlite(f"update access set auth_value=2 {WHERE}")
     alerts = macos_tcc.find_alerts()
     evidence["alert_raised"] = alerts
-    evidence["alert_requester"] = macos_tcc.alert_requester(alerts[0]["pid"]) if alerts else None
+    evidence["alert_requester"] = None
+    deadline = time.monotonic() + 5  # the alert's text can lag its window by a moment
+    while alerts and evidence["alert_requester"] is None and time.monotonic() < deadline:
+        evidence["alert_requester"] = macos_tcc.alert_requester(alerts[0]["pid"])
+        if evidence["alert_requester"] is None:
+            time.sleep(0.25)
+    evidence["alert_texts"] = macos_tcc.alert_texts(alerts[0]["pid"])[:20] if alerts else []
     evidence["grant_restored"] = grant()
 
 

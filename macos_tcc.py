@@ -116,26 +116,40 @@ def find_alerts(windows=None):
     return found
 
 
-def alert_requester(pid, ax_module=None):
-    """Read the name the alert quotes ("“X” would like to control this computer ..."), when Accessibility allows."""
+REQUEST_MARKER = "would like to control"
+TEXT_ATTRIBUTES = ("AXValue", "AXTitle", "AXDescription")
+
+
+def alert_texts(pid, ax_module=None, limit=80):
+    """Texts in the alert's accessibility tree (windows and children), when Accessibility allows reading it."""
+    texts = []
     try:
         if ax_module is None:
             import ApplicationServices as ax_module
         pending = [ax_module.AXUIElementCreateApplication(int(pid))]
         visited = 0
-        while pending and visited < 80:
+        while pending and visited < limit:
             element = pending.pop()
             visited += 1
-            err, value = ax_module.AXUIElementCopyAttributeValue(element, "AXValue", None)
-            text = str(value) if err == 0 and value is not None else ""
-            if "would like to control this computer" in text:
-                name = text.split("would like to control", 1)[0].strip().strip("“”\"'")
-                return name or None
-            err, children = ax_module.AXUIElementCopyAttributeValue(element, "AXChildren", None)
-            if err == 0 and children:
-                pending.extend(children)
+            for attribute in TEXT_ATTRIBUTES:
+                err, value = ax_module.AXUIElementCopyAttributeValue(element, attribute, None)
+                if err == 0 and isinstance(value, str) and value.strip():
+                    texts.append(str(value))
+            for attribute in ("AXWindows", "AXChildren"):
+                err, children = ax_module.AXUIElementCopyAttributeValue(element, attribute, None)
+                if err == 0 and children:
+                    pending.extend(children)
     except Exception:
-        return None
+        pass
+    return texts
+
+
+def alert_requester(pid, ax_module=None):
+    """Read the name the alert quotes ("“X” would like to control this computer ..."), when Accessibility allows."""
+    for text in alert_texts(pid, ax_module):
+        if REQUEST_MARKER in text:
+            name = text.split(REQUEST_MARKER, 1)[0].strip().strip("“”\"'„«» ")
+            return name or None
     return None
 
 
