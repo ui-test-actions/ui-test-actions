@@ -503,7 +503,10 @@ class X86Sim:
                     details={"operation": "app-state", "backend_reason": "invalid_app_state"},
                     retryable=True,
                 ) from None
-            return {"id": app_id, "installed": installed, "running": running, "process_ids": pids}
+            # pid is the app's main process, as app.wait_ready and app.restart report it and as the other
+            # backends' app.status does; None while it is not running (#131).
+            return {"id": app_id, "installed": installed, "running": running,
+                    "pid": min(pids) if pids else None, "process_ids": sorted(pids)}
 
         return self._retry_read_only(_once)
 

@@ -1,4 +1,7 @@
-"""#130: the x86sim backend offers the guest pasteboard and secure-field entry aimed at a password element."""
+"""#130: the x86sim backend offers the guest pasteboard and secure-field entry aimed at a password element.
+
+#131: its app.status reports pid like app.restart and the other backends.
+"""
 
 from pathlib import Path
 import subprocess
@@ -196,6 +199,29 @@ class PlainClearTest(unittest.TestCase):
         with patch.object(X86Sim, "replace_text", return_value={"ok": True, "verified": True}) as replace:
             self.assertEqual(drv.execute("text.clear", {}), {"ok": True, "verified": True})
         replace.assert_called_once_with({"text": ""})
+
+
+class AppStatusPidTest(unittest.TestCase):
+    """#131: app.status reports pid, so before/after app.restart comparisons work on x86sim."""
+
+    def status(self, processes, running):
+        drv = object.__new__(X86Sim)
+        drv.device = "ci-dev"
+        state = {"schema": 1, "phone": "ci-dev", "apps": [{
+            "bundle_id": APP, "installed": True, "running": running,
+            "processes": [{"pid": pid} for pid in processes]}]}
+        drv._run = lambda *args, **kwargs: __import__("json").dumps(state)
+        return drv._app_status(APP)
+
+    def test_running_app_reports_its_main_pid(self):
+        self.assertEqual(self.status([5300, 5120], True),
+                         {"id": APP, "installed": True, "running": True, "pid": 5120, "process_ids": [5120, 5300]})
+
+    def test_stopped_app_reports_no_pid(self):
+        result = self.status([], False)
+        self.assertIn("pid", result)
+        self.assertIsNone(result["pid"])
+        self.assertEqual(result["process_ids"], [])
 
 
 class RunRedactionTest(unittest.TestCase):
