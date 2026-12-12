@@ -201,8 +201,17 @@ def read_calls(log_path):
     return calls
 
 
-def battery(client, *, log_path, app_id):
-    """Open/dismiss pickers, verify text.replace, reject a secure field, exercise biometrics."""
+def read_secure_value(state_path):
+    """The synthetic secure field's value, read from the fake device state (never from the session)."""
+    try:
+        return str(json.loads(Path(state_path).read_text(encoding="utf-8")).get("secure_value") or "")
+    except (OSError, ValueError):
+        return None
+
+
+def battery(client, *, log_path, app_id, state_path):
+    """Open/dismiss pickers, verify text.replace and text.clear, reject an untargeted secure entry, type into
+    the secure field through a password selector, round-trip the pasteboard, exercise biometrics."""
     report = {"latencies": [], "failures": [], "steps": [], "checks": {}}
 
     def call(label, name, params):
@@ -241,6 +250,12 @@ def battery(client, *, log_path, app_id):
         node.get("accessibility_id") == TEXT_FIELD_ID and node.get("value") == "Synthetic 42"
         for node in tree.get("nodes", [])
     )
+    cleared = call("clear", "text.clear", {})
+    tree = snapshot()
+    checks["text_clear_plain"] = bool(cleared.get("verified")) and any(
+        node.get("accessibility_id") == TEXT_FIELD_ID and node.get("value") == ""
+        for node in tree.get("nodes", [])
+    )
 
     tap("secure-entry", SECURE_BUTTON[0] + 40, SECURE_BUTTON[1] + 20)
     tree = snapshot()
@@ -254,7 +269,27 @@ def battery(client, *, log_path, app_id):
     except ClientError as error:
         checks["secure_replace_rejected"] = (error.status == 422 and error.code == "element_not_actionable")
     checks["secure_replace_not_dispatched"] = count_calls(log_path, "type") == typed_before
-    tap("secure-back", BACK_BUTTON[0] + 10, BACK_BUTTON[1] + 10)
+
+    # #130: the guest pasteboard, and secure entry aimed at the password element.
+    try:
+        token = f"pasteboard-{secrets.token_hex(4)}"
+        call("clipboard-set", "clipboard.set", {"text": token})
+        checks["clipboard_round_trip"] = call("clipboard-get", "clipboard.get", {}).get("text") == token
+        secret = f"Syn-{secrets.token_hex(5)}!"
+        password = {"properties": {"password": True}}
+        replies = [call("secure-replace", "text.replace", {"selector": password, "text": secret})]
+        checks["secure_replace_typed"] = read_secure_value(state_path) == secret
+        replies.append(call("secure-append", "text.insert", {"selector": password, "text": "9"}))
+        checks["secure_insert_appended"] = read_secure_value(state_path) == secret + "9"
+        checks["secure_entry_unverified"] = all(
+            reply.get("secure") is True and reply.get("text_verification") == "unverified" for reply in replies)
+        tree = snapshot()
+        checks["secure_value_never_returned"] = secret not in json.dumps(replies) and secret not in json.dumps(tree)
+        checks["secure_entry_kept_pasteboard"] = call("clipboard-get-after", "clipboard.get", {}).get("text") == token
+        call("secure-clear", "text.clear", {"selector": password})
+        checks["secure_clear"] = read_secure_value(state_path) == ""
+    finally:
+        tap("secure-back", BACK_BUTTON[0] + 10, BACK_BUTTON[1] + 10)
 
     for kind, (left, top) in PICKER_BUTTONS.items():
         tap(f"{kind}-open", left + 55, top + 25)
@@ -282,10 +317,10 @@ def battery(client, *, log_path, app_id):
     return report
 
 
-def battery_work(client, log_path, app_id):
+def battery_work(client, log_path, app_id, state_path):
     def work(_stop):
         try:
-            return battery(client, log_path=log_path, app_id=app_id)
+            return battery(client, log_path=log_path, app_id=app_id, state_path=state_path)
         except BaseException as error:  # noqa: BLE001 - a broken command battery must fail the job
             return {
                 "error": f"{type(error).__name__}: {error}",
@@ -447,7 +482,7 @@ def main(argv=None):
         report["phases"]["idle_before"]["live"] = status()
         report["phases"]["idle_before"]["health_live_viewers"] = health(client).get("live_viewers")
 
-        commands_phase = window(pid, max(args.seconds, 8.0), battery_work(client, call_log, APP_ID))
+        commands_phase = window(pid, max(args.seconds, 8.0), battery_work(client, call_log, APP_ID, state_path))
         report["phases"]["commands_without_viewer"] = commands_phase
         report["phases"]["commands_without_viewer"]["live"] = status()
 
@@ -456,7 +491,7 @@ def main(argv=None):
 
         report["phases"]["one_viewer_with_commands"] = window(
             pid, max(args.seconds + 8.0, 12.0),
-            _combined(viewers([(new_client(), "x86-viewer-one")]), battery_work(client, call_log, APP_ID)),
+            _combined(viewers([(new_client(), "x86-viewer-one")]), battery_work(client, call_log, APP_ID, state_path)),
         )
         report["phases"]["one_viewer_with_commands"]["live"] = status()
 
@@ -508,7 +543,7 @@ def main(argv=None):
         calls = read_calls(call_log)
         documented = {"screenshot", "snapshot", "ax-inspect", "app-state", "install", "launch", "home", "app",
                       "terminate", "tap", "type", "text", "key", "swipe", "drag", "long-press", "pinch",
-                      "biometric"}
+                      "biometric", "pbcopy", "pbpaste"}
         unknown_calls = sorted(set(calls) - documented)
 
         before = report["phases"]["idle_before"]

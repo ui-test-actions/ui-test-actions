@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes ship on the latest `v5.x` release (`v5.4.2`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
+Security fixes ship on the latest `v5.x` release (`v5.4.3`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
 
 ---
 

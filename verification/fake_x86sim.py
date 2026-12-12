@@ -11,7 +11,8 @@ State lives in one JSON file (``X86SIM_FAKE_STATE``) so separate CLI processes s
 * a moving 40x40 block (30 Hz tick) that produces small dirty rectangles,
 * full-screen app <-> springboard transitions,
 * modal Files / Photos / Contacts sheets covering the lower half,
-* a plain focused text field and a redacted secure field,
+* a plain focused text field and a redacted secure field that accepts ``type --into @e1`` (#130),
+* a guest pasteboard for ``pbcopy`` (stdin) / ``pbpaste``,
 * configurable screenshot latency and injected transient failures (``X86SIM_FAKE_CONFIG``).
 
 Each invocation appends one JSON line to ``X86SIM_FAKE_LOG``; the benchmark uses that log to prove that live
@@ -259,7 +260,8 @@ def _finish_tap(state: dict, point: tuple[float, float]) -> None:
         state.update(front=[app_id], app_state="main", running=True)
         return
     if mode == "secure":
-        state.update(app_state="main", front=[app_id])
+        if not (40 <= x <= 340 and 260 <= y <= 316):  # A tap on the secure field keeps it focused.
+            state.update(app_state="main", front=[app_id])
         return
     if mode.startswith("picker-"):
         if y >= SHEET_TOP:
@@ -518,8 +520,13 @@ def main(argv: list[str]) -> int:
         options, positional = _parse_options(rest, {"--into", "--after"})
         entry = positional[-1] if positional else ""
         if (state.get("app_state") or "main") == "secure":
-            print("the focused secure field refuses synthetic text", file=sys.stderr)
-            return 6
+            if command != "type" or options.get("--into") != "@e1":
+                print("the focused secure field refuses untargeted synthetic text", file=sys.stderr)
+                return 6
+            prior = "" if options.get("--clear") else str(state.get("secure_value") or "")
+            state["secure_value"] = prior + entry
+            save_state(state)
+            return 0
         if options.get("--clear"):
             state["text_value"] = entry
         else:
@@ -528,6 +535,15 @@ def main(argv: list[str]) -> int:
         return 0
 
     if command == "key":
+        return 0
+
+    if command == "pbcopy":
+        state["pasteboard"] = sys.stdin.read()
+        save_state(state)
+        return 0
+
+    if command == "pbpaste":
+        sys.stdout.write(str(state.get("pasteboard") or ""))
         return 0
 
     if command in ("swipe", "drag", "long-press", "pinch"):
