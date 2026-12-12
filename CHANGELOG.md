@@ -2,6 +2,24 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.4.3] - 2026-12-12
+
+iOS on Linux (`ios-backend: x86sim`): the guest pasteboard, secure-field entry, and `app.status` `pid`.
+
+### Added
+- **x86Sim pasteboard (#130):** `clipboard.get` and `clipboard.set` read and write the simulator pasteboard through `x86sim pbpaste` / `pbcopy`. The text goes on stdin, never on the command line, and is limited to 16 KiB.
+- **x86Sim secure-field entry (#130):** `text.insert`, `text.replace` and `text.clear` aimed at a password element (for example `{"selector": {"properties": {"password": true}}}`, a `ref` or an `id`) type into that secure field with `x86sim type --into`.
+  - Before typing, the runner checks that the native first responder is that field and that it is secure, so a secret never lands in a plain field. It checks secure focus again afterwards.
+  - The value is never read back, returned or logged. The answer is `secure: true` with `text_verification: unverified`.
+  - Nothing is pasted, so the session no longer wipes the pasteboard after a secure entry on this backend.
+  - Typed text is 1–256 printable characters and cannot start with `-`.
+  - An untargeted `text.replace` still refuses a focused secure field (`422 element_not_actionable`, #85).
+- **x86Sim `text.clear`:** on a plain field, it is a verified empty replacement.
+
+### Fixed
+- **x86Sim `app.status` reports `pid` (#131):** it returned only `process_ids`, while `app.wait_ready`, `app.restart` and the other backends report `pid`. It now reports the main process ID while the app runs and `null` when it is stopped, so a before/after `app.restart` comparison works. `process_ids` is sorted.
+- **A `text.clear` aimed at a password field is secure entry:** the session now marks it `_sensitive`, as it already did for `text.insert` and `text.replace`. No other backend changes behaviour.
+
 ## [v5.4.2] - 2026-12-11
 
 The macOS runner agent's Accessibility Access alert, found on `macos-26` hosted runners.
