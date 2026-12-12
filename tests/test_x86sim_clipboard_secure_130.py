@@ -224,6 +224,21 @@ class AppStatusPidTest(unittest.TestCase):
         self.assertEqual(result["process_ids"], [])
 
 
+class ReadsEmptyTest(unittest.TestCase):
+    """Live x86sim: an emptied SwiftUI TextField("Plain") reads value "Plain", its placeholder."""
+
+    def test_placeholder_echo_counts_as_empty(self):
+        from ios_x86sim import _reads_empty
+        self.assertTrue(_reads_empty({"label": "Plain", "value": "Plain"}, {"kind": "textfield"}))
+        self.assertTrue(_reads_empty({"label": "Plain", "value": ""}, {"kind": "textfield", "value": ""}))
+        self.assertTrue(_reads_empty({"label": "Plain", "value": "Plain"}, {"value": "Plain"}))
+
+    def test_remaining_text_is_not_empty(self):
+        from ios_x86sim import _reads_empty
+        self.assertFalse(_reads_empty({"label": "Plain", "value": "plain-130"}, {}))
+        self.assertFalse(_reads_empty({"label": "Plain", "value": "Plain"}, {"value": "plain-130"}))
+
+
 class RunRedactionTest(unittest.TestCase):
     def test_cli_failure_never_carries_the_typed_text(self):
         drv = object.__new__(X86Sim)

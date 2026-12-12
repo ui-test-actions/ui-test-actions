@@ -80,6 +80,18 @@ SNAPSHOT_FLOOR_S = 10
 READ_ONLY_RETRY_BASE_S = 0.25
 
 
+def _reads_empty(observed, focus):
+    """An emptied field. UIKit reports an empty text field's placeholder as its value (a SwiftUI
+    TextField("Plain") reads value "Plain", the same as its label), so a value equal to the label counts
+    as empty. The native first responder's value, when x86Sim reports one, must agree."""
+    placeholder = observed.get("label") or ""
+    shown = observed.get("value") or ""
+    if shown not in ("", placeholder):
+        return False
+    native = focus.get("value")
+    return native is None or native in ("", placeholder)
+
+
 def classify_remote_picker(application: str, layer: str = "", is_remote: bool = False) -> str | None:
     """Return picker kind (`files` | `photos` | `contacts` | `system`) if element belongs to a remote XPC picker."""
     app = str(application or "").strip()
@@ -900,6 +912,8 @@ class X86Sim:
             if focus is None or self._is_secure_focus(focus):
                 raise CommandError("element_not_actionable", "The verified text target lost focus or changed.", 422)
             keyinput_bound = focus.get("kind") == "keyinput" and "value" not in focus
+            if entry == "" and _reads_empty(observed, focus):
+                return {"ok": True, "verified": True, "method": "native"}
             if observed.get("value", "") == entry and (focus.get("value", "") == entry or keyinput_bound):
                 return {"ok": True, "verified": True, "method": "native"}
             if monotonic() >= deadline:
