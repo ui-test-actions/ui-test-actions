@@ -2142,7 +2142,8 @@ class Automation:
             clean["_target_resource_id"] = node["resource_id"]
         is_password = bool(node.get("properties", {}).get("password"))
         pasted_text = str(clean.get("text", "")) if name in ("text.insert", "text.replace") else ""
-        if is_password and pasted_text:
+        if is_password and (pasted_text or name == "text.clear"):
+            # A clear aimed at a password field is secure entry too: x86Sim clears it natively (#130).
             clean["_sensitive"] = True
         text_mode = None if is_password else self._desktop_text_mode(name, params)
         before_field = None

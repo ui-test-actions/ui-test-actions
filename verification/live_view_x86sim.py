@@ -271,23 +271,25 @@ def battery(client, *, log_path, app_id, state_path):
     checks["secure_replace_not_dispatched"] = count_calls(log_path, "type") == typed_before
 
     # #130: the guest pasteboard, and secure entry aimed at the password element.
-    token = f"pasteboard-{secrets.token_hex(4)}"
-    call("clipboard-set", "clipboard.set", {"text": token})
-    checks["clipboard_round_trip"] = call("clipboard-get", "clipboard.get", {}).get("text") == token
-    secret = f"Syn-{secrets.token_hex(5)}!"
-    password = {"properties": {"password": True}}
-    replies = [call("secure-replace", "text.replace", {"selector": password, "text": secret})]
-    checks["secure_replace_typed"] = read_secure_value(state_path) == secret
-    replies.append(call("secure-append", "text.insert", {"selector": password, "text": "9"}))
-    checks["secure_insert_appended"] = read_secure_value(state_path) == secret + "9"
-    checks["secure_entry_unverified"] = all(
-        reply.get("secure") is True and reply.get("text_verification") == "unverified" for reply in replies)
-    tree = snapshot()
-    checks["secure_value_never_returned"] = secret not in json.dumps(replies) and secret not in json.dumps(tree)
-    checks["secure_entry_kept_pasteboard"] = call("clipboard-get-after", "clipboard.get", {}).get("text") == token
-    call("secure-clear", "text.clear", {"selector": password})
-    checks["secure_clear"] = read_secure_value(state_path) == ""
-    tap("secure-back", BACK_BUTTON[0] + 10, BACK_BUTTON[1] + 10)
+    try:
+        token = f"pasteboard-{secrets.token_hex(4)}"
+        call("clipboard-set", "clipboard.set", {"text": token})
+        checks["clipboard_round_trip"] = call("clipboard-get", "clipboard.get", {}).get("text") == token
+        secret = f"Syn-{secrets.token_hex(5)}!"
+        password = {"properties": {"password": True}}
+        replies = [call("secure-replace", "text.replace", {"selector": password, "text": secret})]
+        checks["secure_replace_typed"] = read_secure_value(state_path) == secret
+        replies.append(call("secure-append", "text.insert", {"selector": password, "text": "9"}))
+        checks["secure_insert_appended"] = read_secure_value(state_path) == secret + "9"
+        checks["secure_entry_unverified"] = all(
+            reply.get("secure") is True and reply.get("text_verification") == "unverified" for reply in replies)
+        tree = snapshot()
+        checks["secure_value_never_returned"] = secret not in json.dumps(replies) and secret not in json.dumps(tree)
+        checks["secure_entry_kept_pasteboard"] = call("clipboard-get-after", "clipboard.get", {}).get("text") == token
+        call("secure-clear", "text.clear", {"selector": password})
+        checks["secure_clear"] = read_secure_value(state_path) == ""
+    finally:
+        tap("secure-back", BACK_BUTTON[0] + 10, BACK_BUTTON[1] + 10)
 
     for kind, (left, top) in PICKER_BUTTONS.items():
         tap(f"{kind}-open", left + 55, top + 25)
@@ -541,7 +543,7 @@ def main(argv=None):
         calls = read_calls(call_log)
         documented = {"screenshot", "snapshot", "ax-inspect", "app-state", "install", "launch", "home", "app",
                       "terminate", "tap", "type", "text", "key", "swipe", "drag", "long-press", "pinch",
-                      "biometric"}
+                      "biometric", "pbcopy", "pbpaste"}
         unknown_calls = sorted(set(calls) - documented)
 
         before = report["phases"]["idle_before"]
