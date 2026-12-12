@@ -27,8 +27,8 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `app.terminate` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `app.uninstall` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
 | `app.wait_ready` | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes | Yes |
-| `clipboard.get` | Yes | Yes | Yes | — | Yes | — | Yes | Yes | Yes | Yes |
-| `clipboard.set` | Yes | Yes | Yes | — | Yes | — | Yes | Yes | Yes | Yes |
+| `clipboard.get` | Yes | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes |
+| `clipboard.set` | Yes | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes | Yes |
 | `device.biometric` | — | — | Yes | Yes | — | — | Yes | — | — | — |
 | `device.configure` | Yes | Yes | Yes | — | — | — | — | — | — | — |
 | `device.connect` | Yes | Yes | — | — | — | — | — | — | — | — |
@@ -85,7 +85,7 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `takeover.release` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `takeover.start` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `takeover.status` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `text.clear` | Yes | Yes | Yes | — | — | — | — | Yes | Yes | Yes |
+| `text.clear` | Yes | Yes | Yes | Yes | — | — | — | Yes | Yes | Yes |
 | `text.insert` | Yes | Yes | Yes | Yes | Yes | Yes | — | Yes | Yes | Yes |
 | `text.replace` | Yes | Yes | Yes | Yes | — | — | — | Yes | Yes | Yes |
 | `trace.start` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |

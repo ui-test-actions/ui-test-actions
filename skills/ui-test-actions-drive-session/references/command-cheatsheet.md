@@ -42,7 +42,7 @@ Parameters come from `contract.py`. **Bold** parameters are required. Each comma
 | `text.clear` | `verify_text` | Desktop: `verified` / `unverified` / `409 text_mismatch` (`not_cleared`) |
 | `keyboard.press` | **`keys`** (1–5 names held together) | Android: `devicehome`, `back`, `appswitch`; `home`/`end` are caret keys |
 | `keyboard.dismiss` | | |
-| `clipboard.set` | **`text`** | |
+| `clipboard.set` | **`text`** | `x86sim`: the guest pasteboard, at most 16 KiB |
 
 ## Pointer (screenshot pixels from the top-left)
 

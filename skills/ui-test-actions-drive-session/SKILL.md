@@ -76,6 +76,7 @@ The full list with parameters is in [`references/command-cheatsheet.md`](referen
   - `409 text_mismatch`: the field holds something else. `details.reason` is `not_cleared`, `unchanged` or `different`.
 - On desktop, `replace: true` and `text.clear` select all with `ctrl+a` (`cmd+a` on macOS). When the field is readable and still holds old text, the runner selects the text by line instead and answers `text_fallback: line_selection`.
 - **Passwords:** a password field's value is never returned, compared or logged, and the clipboard is cleared after the paste. Never put a password in a selector, a report or a screenshot name. Pass `verify_text: false` only for a field that reformats its input.
+- **iOS on Linux (`x86sim`):** type a password by aiming the text command at the password element (`{"selector": {"properties": {"password": true}}}`). The runner types it into the verified secure field without the clipboard and answers `unverified`. An untargeted `text.replace` refuses a focused secure field.
 
 ## 6. Platform specifics
 - **Modifiers:** use `meta` (`cmd`) on macOS and `ctrl` on Windows and Linux.

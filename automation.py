@@ -2011,6 +2011,8 @@ class Automation:
         Fail-closed: always clears the clipboard in finally."""
         if "clipboard.set" not in self.capabilities():
             return
+        if getattr(self.driver, "secure_text_bypasses_clipboard", False) is True:
+            return  # The driver typed the secret without the pasteboard (x86Sim, #130): nothing to wipe.
         try:
             if pasted_text and not paste_consumed:
                 before_sig = self._observable_node_text_signature(node)

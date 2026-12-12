@@ -12,6 +12,10 @@ Capabilities:
 - Allowlisted app lifecycle (`app.install`, `app.status`, `app.launch`, `app.terminate`,
   `app.background`, `app.foreground`) (#85)
 - Simulator-only biometric control (`device.biometric`: enroll, unenroll, match, reject/non_match) (#89)
+- Guest pasteboard (`clipboard.get` / `clipboard.set`, through `x86sim pbpaste` / `pbcopy`) (#130)
+- Secure-field entry for `text.insert`, `text.replace` and `text.clear` aimed at a password element, plus
+  `text.clear` for plain fields (#130). The value is typed into the verified secure first responder, never
+  read back or logged, and never passes through the pasteboard.
 """
 
 from __future__ import annotations
@@ -34,7 +38,8 @@ CAPABILITIES = frozenset((
     "device.info", "device.biometric", "tree.snapshot",
     "pointer.click", "pointer.double_tap", "pointer.swipe",
     "pointer.long_press", "pointer.drag", "pointer.pinch",
-    "keyboard.press", "text.insert", "text.replace",
+    "keyboard.press", "text.insert", "text.replace", "text.clear",
+    "clipboard.get", "clipboard.set",
     "app.launch", "app.terminate", "app.status", "app.background", "app.foreground",
     "app.wait_ready", "app.restart",
 ))
@@ -63,6 +68,10 @@ REMOTE_PICKER_PREFIXES = (
     ("com.apple.ContactsUI", "contacts"),
 )
 REMOTE_PICKER_LAYERS = frozenset(("system", "status", "remote", "picker", "sheet", "overlay", "alert"))
+
+MAX_PASTEBOARD_BYTES = 16384
+MAX_TYPED_TEXT = 256
+SECURE_DENIED = "Secure entry requires a visible, focusable secure field in the active app."
 
 READ_ONLY_RETRY_ATTEMPTS = 3
 # Shortest x86sim read timeouts while waiting for an app (#124): app-state takes 0.6-2 s, a snapshot longer.
@@ -154,13 +163,17 @@ class X86Sim:
     def capabilities(self):
         return CAPABILITIES | {"app.install"} if self.install_paths else CAPABILITIES
 
-    def _run(self, *args, timeout=30, retryable=False):
+    # Secure entry types straight into the field, so the session has no pasteboard copy to wipe afterwards.
+    secure_text_bypasses_clipboard = True
+
+    def _run(self, *args, timeout=30, retryable=False, stdin=None):
         env = None
         if self.disable_ocr:
             env = {**os.environ, "X86SIM_OCR": "0"}
         try:
             result = subprocess.run(
                 [*self.command, *args], check=True, capture_output=True, text=True, timeout=timeout, env=env,
+                input=stdin,
             )
         except (OSError, UnicodeError, subprocess.SubprocessError) as error:
             # Guest data and sensitive text may occur in CLI output. Keep it out of HTTP errors.
@@ -716,8 +729,106 @@ class X86Sim:
                     return element
         raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
 
+    @staticmethod
+    def _check_typed_text(entry, *, allow_empty):
+        if not isinstance(entry, str) or len(entry) > MAX_TYPED_TEXT or (not entry and not allow_empty):
+            raise CommandError("invalid_arguments", f"x86Sim types 1 to {MAX_TYPED_TEXT} printable characters.")
+        if entry and (not entry.isprintable() or entry.startswith("-")):
+            raise CommandError("invalid_arguments",
+                               "x86Sim types printable text that does not start with '-'.")
+
+    def _secure_fields(self, snapshot):
+        """Visible secure text fields of the allowlisted front app, from the snapshot alone."""
+        front = snapshot.get("front", [])
+        if (snapshot.get("phone") != self.device or not front or front[0] not in self.app_ids
+                or snapshot.get("locked")):
+            return []
+        return [
+            field for field in snapshot["elements"]
+            if field.get("app") == front[0] and field.get("enabled", True)
+            and not any(field.get(flag) for flag in ("ocr", "covered", "offscreen"))
+            and (field.get("role") == "securefield"
+                 or (field.get("role") in TEXT_ROLES and field.get("id") in self.secure_field_ids))
+            and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
+        ]
+
+    def secure_entry(self, entry, *, clear, target=None):
+        """Type [entry] into a secure field, clearing it first when [clear] (#130).
+
+        The field is the [target] password node when given, else the focused secure field. The native first
+        responder must be that field and must be secure, so a secret never lands in a plain field. Secure
+        fields never echo their value, so the text is not read back; the focus is checked again afterwards.
+        """
+        self._check_typed_text(entry, allow_empty=clear)
+        snapshot = self._snapshot(timeout=15)
+        candidates = self._secure_fields(snapshot)
+        native_ref = None
+        if target is None and not any(field.get("focused") for field in candidates):
+            native_ref = self._native_secure_field(snapshot)  # A secure field the snapshot shows as a text field.
+            if native_ref is not None:
+                candidates = [field for field in snapshot["elements"] if field.get("ref") == native_ref]
+        if target is not None:
+            candidates = [field for field in candidates if field["ref"] == target.get("id")
+                          and field.get("app") == target.get("owner_app")]
+        else:
+            candidates = [field for field in candidates if field.get("focused")]
+        if len(candidates) != 1:
+            raise CommandError("element_not_actionable", SECURE_DENIED, 422)
+        field = candidates[0]
+        reference = f'@{field["ref"]}'
+        identity_keys = ("app", "pid", "oid", "ref")
+        identity = tuple(field.get(key) for key in identity_keys)
+
+        def focused_again(snapshot):
+            matches = [item for item in snapshot["elements"] if item.get("focused")
+                       and tuple(item.get(key) for key in identity_keys) == identity]
+            return matches[0] if len(matches) == 1 else None
+
+        if not field.get("focused"):
+            self._run("tap", reference, "--after", "none", timeout=15)
+            deadline = monotonic() + 5
+            while True:
+                snapshot = self._snapshot(timeout=15)
+                field = focused_again(snapshot)
+                if field is not None:
+                    break
+                if monotonic() >= deadline:
+                    raise CommandError("element_not_actionable", SECURE_DENIED, 422)
+                sleep(0.15)
+        if not self._is_secure_focus(self._native_focus(snapshot, field)):
+            # The first responder is a plain field: typing would show the secret on screen.
+            raise CommandError("element_not_actionable", SECURE_DENIED, 422)
+
+        self._run("type", "--into", reference, *(("--clear",) if clear else ()), "--after", "none", entry,
+                  timeout=25)
+        snapshot = self._snapshot(timeout=15)
+        observed = focused_again(snapshot)
+        focus = self._native_focus(snapshot, observed) if observed is not None else None
+        if focus is None or not self._is_secure_focus(focus):
+            raise CommandError("element_not_actionable", "The secure field lost focus during entry.", 422)
+        return {"ok": True, "method": "native", "secure": True, "verified": False,
+                "text_verification": "unverified"}
+
+    def _pasteboard(self, command, params):
+        if command == "clipboard.get":
+            text = self._run("pbpaste", timeout=15, retryable=True)
+            if len(text.encode("utf-8")) > MAX_PASTEBOARD_BYTES:
+                raise CommandError("invalid_arguments",
+                                   f"The x86Sim pasteboard holds more than {MAX_PASTEBOARD_BYTES} bytes.")
+            return {"text": text}
+        text = params["text"]
+        if "\x00" in text or len(text.encode("utf-8")) > MAX_PASTEBOARD_BYTES:
+            raise CommandError("invalid_arguments",
+                               f"x86Sim pasteboard text must be at most {MAX_PASTEBOARD_BYTES} bytes without NUL.")
+        self._run("pbcopy", timeout=15, stdin=text)
+        return {"ok": True}
+
     def replace_text(self, params, *, target=None):
         entry = params["text"]
+        if target is not None and (target.get("password") or target.get("properties", {}).get("password")):
+            if params.get("method", "auto") == "clipboard":
+                raise CommandError("invalid_arguments", "x86Sim secure entry types the text natively.")
+            return self.secure_entry(entry, clear=True, target=target)
         if (params.get("method", "auto") == "clipboard" or len(entry) > 256
                 or (entry and (not entry.isprintable() or entry.startswith("-")))):
             raise CommandError("invalid_arguments", "x86Sim replacement requires short printable native text.")
@@ -962,6 +1073,17 @@ class X86Sim:
             return {"ok": True}
         if command == "text.replace":
             return self.replace_text(params)
+        if command in ("clipboard.get", "clipboard.set"):
+            return self._pasteboard(command, params)
+        if command == "text.clear":
+            if params.get("_sensitive"):
+                return self.secure_entry("", clear=True)
+            return self.replace_text({"text": ""})
+        if command == "text.insert" and params.get("_sensitive"):
+            # The session aimed this at a password element and focused it (#130).
+            if params.get("method", "auto") == "clipboard":
+                raise CommandError("invalid_arguments", "x86Sim secure entry types the text natively.")
+            return self.secure_entry(params["text"], clear=bool(params.get("replace")))
         if command == "text.insert":
             entry = params["text"]
             if (params.get("_sensitive") or params.get("replace") or params.get("verify_text")
