@@ -1462,28 +1462,28 @@ class Automation:
         state = params.get("state", "present")
         expected = params.get("expected")
 
-        def observe(*, force_refresh=False):
-            if has_short_ref:
-                try:
-                    prev_node, _ = self.history.resolve_ref(params["ref"])
-                except (KeyError, ValueError) as err:
-                    raise CommandError("stale_snapshot", "Refresh the snapshot before asserting on this ref.", 409,
-                                       details={"ref": params["ref"], "reason": str(err)}) from None
-                except LookupError:
-                    prev_node = None
-                fresh = self.capture_tree(force_refresh=force_refresh)
+        resolved_id = None
+        if has_short_ref:
+            try:
+                prev_node, _ = self.history.resolve_ref(params["ref"])
+            except (KeyError, ValueError) as err:
+                raise CommandError("stale_snapshot", "Refresh the snapshot before asserting on this ref.", 409,
+                                   details={"ref": params["ref"], "reason": str(err)}) from None
+            except LookupError:
+                prev_node = None
+            resolved_id = prev_node["id"] if prev_node else None
+        elif has_pair:
+            snapshot = self.snapshot
+            if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
+                raise CommandError("stale_snapshot", "Refresh the element snapshot before asserting on it.", 409,
+                                   details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
+            resolved_id = params["id"]
+
+        def observe(*, force_refresh=False, record_history=True):
+            if has_short_ref or has_pair:
+                fresh = self.capture_tree(force_refresh=force_refresh, _record_history=record_history)
                 by_id, children_by_id = build_index(fresh["nodes"])
-                node = by_id.get(prev_node["id"]) if prev_node else None
-                matches = [node] if node else []
-                snapshot_out = fresh
-            elif has_pair:
-                snapshot = self.snapshot
-                if not snapshot or params["snapshot_id"] != snapshot["snapshot_id"]:
-                    raise CommandError("stale_snapshot", "Refresh the element snapshot before asserting on it.", 409,
-                                       details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
-                fresh = self.capture_tree(force_refresh=force_refresh)
-                by_id, children_by_id = build_index(fresh["nodes"])
-                node = by_id.get(params["id"])
+                node = by_id.get(resolved_id) if resolved_id is not None else None
                 matches = [node] if node else []
                 snapshot_out = fresh
             else:
@@ -1492,6 +1492,7 @@ class Automation:
                     scope=params.get("scope"),
                     include_hidden=params.get("include_hidden", True),
                     force_refresh=force_refresh,
+                    _record_history=record_history,
                 )
                 matches, by_id, children_by_id = self._select_matches(snapshot_out, selector)
                 # `index` picks one node, as it does for element.click (macOS report D6).
@@ -1525,7 +1526,7 @@ class Automation:
             while True:
                 self.check_live()
                 try:
-                    obs = observe(force_refresh=(attempt > 0))
+                    obs = observe(force_refresh=(attempt > 0), record_history=False)
                     last_transient_error = None
                 except CommandError as err:
                     attempt += 1
@@ -1757,8 +1758,13 @@ class Automation:
             **({"source": native_source} if native_source else {}),
         }
 
-    def adjust_element(self, params):
-        node, current = self._resolve_target_node(params, require_actionable=True)
+    def adjust_element(self, params, *, resolved=None):
+        if resolved is not None:
+            node, current = resolved
+            state = self._classify_target_state(node, current)
+            self._raise_for_node_state(node, state, current)
+        else:
+            node, current = self._resolve_target_node(params, require_actionable=True)
         before_val = node.get("numeric_value")
         if before_val is None:
             before_val = parse_numeric_value(node.get("value") or node.get("text"))
@@ -2063,24 +2069,37 @@ class Automation:
             num = parse_numeric_value(params["value"])
             if num is None:
                 raise CommandError("invalid_arguments", "Slider value must be numeric or percentage.")
-            return self.adjust_element({**{k: params[k] for k in ("id", "snapshot_id", "selector", "index") if k in params},
-                                        "value": num})
-        node, _current, _sem = self._activate_for_focus(params, resolved=(node, current))
-        time.sleep(0.1)
+            adj_params = {k: params[k] for k in ("ref", "id", "snapshot_id", "selector", "index") if k in params}
+            if "snapshot_id" in adj_params:
+                adj_params["snapshot_id"] = current["snapshot_id"]
+            adj_params["value"] = num
+            return self.adjust_element(adj_params, resolved=(node, current))
         replace = params.get("replace", True)
         text = str(params["value"])
         is_password = bool(node.get("properties", {}).get("password"))
-        insert_params = {"text": text, "replace": replace}
-        if is_password:
-            insert_params["_sensitive"] = True
-        paste_consumed = False
-        try:
-            res = self.dispatch("text.insert", insert_params)
-            if isinstance(res, dict):
-                paste_consumed = bool(res.pop("_paste_consumed", False))
-        finally:
+        verified_replace = getattr(self.driver, "replace_text", None)
+        res = None
+        if replace and callable(verified_replace):
+            state = self._classify_target_state(node, current)
+            self._raise_for_node_state(node, state, current)
+            self.check_live()
+            self.snapshot = None
+            self.history.expire_refs()
+            res = verified_replace({"text": text}, target=node)
+        else:
+            node, _current, _sem = self._activate_for_focus(params, resolved=(node, current))
+            time.sleep(0.1)
+            insert_params = {"text": text, "replace": replace}
             if is_password:
-                self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
+                insert_params["_sensitive"] = True
+            paste_consumed = False
+            try:
+                res = self.dispatch("text.insert", insert_params)
+                if isinstance(res, dict):
+                    paste_consumed = bool(res.pop("_paste_consumed", False))
+            finally:
+                if is_password:
+                    self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         if after_node is None and "selector" in params:
@@ -2095,6 +2114,9 @@ class Automation:
         result = {"applied": True, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
         if is_password or after_node is None:
             result["value_verification"] = "unverified"
+            return result
+        if not text and isinstance(res, dict) and res.get("verified") is True:
+            result["value_verification"] = "verified"
             return result
         shown = after_node.get("value") if after_node.get("value") is not None else after_node.get("text")
         before_shown = node.get("value") if node.get("value") is not None else node.get("text")
@@ -2594,7 +2616,7 @@ class Automation:
         )
         max_scrolls = params.get("max_scrolls", 15)
         width, height = self.session.size
-        if "id" in params or "selector" in params:
+        if "ref" in params or "id" in params or "selector" in params:
             node, snap = self._resolve_target_node(params, require_actionable=False)
             bounds = self._effective_scroll_bounds(snap, node, node)
         else:

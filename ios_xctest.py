@@ -592,6 +592,36 @@ def live_scale(capture_size, max_edge):
     return max(0.25, min(1.0, max_edge / max(capture_size)))
 
 
+def xctest_window_command(client, command: str, viewport, *, bundle_id: str = "", default_pid: int | None = None):
+    """Handle `ui.windows`, `ui.active_window`, and `ui.active_application` via `XCTestClient.snapshot`."""
+    tree = client.snapshot(
+        viewport,
+        bundle_id=bundle_id,
+        include_remote=True,
+        max_depth=16,
+    )
+    wins = list(tree.get("windows") or [])
+    last_vp = getattr(client, "last_viewport", None)
+    if command == "ui.windows":
+        return {"windows": wins}, last_vp
+    if command == "ui.active_window":
+        active = next((w for w in reversed(wins) if w.get("active")), wins[-1] if wins else None)
+        return {"window": active}, last_vp
+    active = (
+        next((w for w in reversed(wins) if w.get("active") and w.get("owner_app")), None)
+        or next((w for w in reversed(wins) if w.get("owner_app")), None)
+    )
+    owner_app = active["owner_app"] if active else (bundle_id or "")
+    pid = active.get("pid") if active else None
+    if pid is None and default_pid is not None and owner_app and owner_app == bundle_id:
+        pid = default_pid
+    return {
+        "owner_app": owner_app,
+        "pid": pid,
+        "window_id": active.get("id") if active else None,
+    }, last_vp
+
+
 class IosXCTestDriver:
     """Standalone iOS driver backed by `UitaXCTestRunner` (supports physical iOS devices & Simulators)."""
 
@@ -723,6 +753,13 @@ class IosXCTestDriver:
                 "signing": ios_signing_readiness() if is_phys else None,
                 "capabilities": sorted(self.capabilities()),
             }
+        if command in ("ui.windows", "ui.active_window", "ui.active_application"):
+            result, last_vp = xctest_window_command(
+                self.client, command, self.viewport, bundle_id=self.active_bundle_id,
+            )
+            if last_vp:
+                self.viewport = last_vp
+            return result
         if command in ("app.launch", "app.restart", "app.foreground", "app.resume"):
             if params.get("id"):
                 self.active_bundle_id = params["id"]

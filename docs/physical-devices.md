@@ -57,7 +57,7 @@ jobs:
   physical-android:
     runs-on: [self-hosted, linux, android-lab]
     steps:
-      - uses: ui-test-actions/ui-test-actions@v4
+      - uses: ui-test-actions/ui-test-actions@v5
         with:
           target: android
           device: ${{ vars.LAB_PIXEL_SERIAL }}

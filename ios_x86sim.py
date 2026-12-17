@@ -737,7 +737,7 @@ class X86Sim:
         front = snapshot.get("front", [])
         if front and front[0] in self.app_ids:
             for element in snapshot["elements"]:
-                if (element.get("app") == front[0] and element["role"] in ("textfield", "textview")
+                if (element.get("app") == front[0] and element["role"] in TEXT_ROLES
                         and element.get("focused") and not element.get("ocr")
                         and not element.get("covered") and not element.get("offscreen")
                         and element.get("id") not in self.secure_field_ids):
@@ -777,15 +777,23 @@ class X86Sim:
         self._check_typed_text(entry, allow_empty=clear)
         snapshot = self._snapshot(timeout=15)
         candidates = self._secure_fields(snapshot)
-        native_ref = None
-        if target is None and not any(field.get("focused") for field in candidates):
-            native_ref = self._native_secure_field(snapshot)  # A secure field the snapshot shows as a text field.
-            if native_ref is not None:
-                candidates = [field for field in snapshot["elements"] if field.get("ref") == native_ref]
         if target is not None:
             candidates = [field for field in candidates if field["ref"] == target.get("id")
                           and field.get("app") == target.get("owner_app")]
+            if not candidates:
+                native_ref = self._native_secure_field(snapshot)  # A secure field the snapshot shows as a text field.
+                if native_ref is not None and native_ref == target.get("id"):
+                    candidates = [
+                        field for field in snapshot["elements"]
+                        if field.get("ref") == native_ref and field.get("app") == target.get("owner_app")
+                        and field.get("enabled", True)
+                        and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
+                    ]
         else:
+            if not any(field.get("focused") for field in candidates):
+                native_ref = self._native_secure_field(snapshot)  # A secure field the snapshot shows as a text field.
+                if native_ref is not None:
+                    candidates = [field for field in snapshot["elements"] if field.get("ref") == native_ref]
             candidates = [field for field in candidates if field.get("focused")]
         if len(candidates) != 1:
             raise CommandError("element_not_actionable", SECURE_DENIED, 422)
@@ -1101,6 +1109,8 @@ class X86Sim:
             if params.get("method", "auto") == "clipboard":
                 raise CommandError("invalid_arguments", "x86Sim secure entry types the text natively.")
             return self.secure_entry(params["text"], clear=bool(params.get("replace")))
+        if command == "text.insert" and params.get("replace"):
+            return self.replace_text(params)
         if command == "text.insert":
             entry = params["text"]
             if (params.get("_sensitive") or params.get("replace") or params.get("verify_text")

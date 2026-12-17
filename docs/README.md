@@ -1,6 +1,6 @@
 # Documentation Hub
 
-Welcome to the `ui-test-actions` documentation (`v5.4.3`).
+Welcome to the `ui-test-actions` documentation (`v5.4.4`).
 
 ---
 
@@ -11,7 +11,7 @@ Welcome to the `ui-test-actions` documentation (`v5.4.3`).
 | **[README](../README.md)** | Project overview, supported platforms, physical iOS over Tailscale, multi-device groups, and quick start |
 | **[Quick Start & Recipes](quickstart.md)** | End-to-end recipes for GitHub Actions, SDKs, CLI, HTTP API, MCP, batching, record & replay, exploration, device isolation, and Human Takeover |
 | **[Starter Workflows](../examples/)** | Copy-paste templates for [Desktop](../examples/desktop.yml), [Android](../examples/android.yml), [iOS](../examples/ios.yml), [TypeScript SDK](../examples/sdk.ts), and [Exploration adapter](../examples/explore_decisions.py) |
-| **[Changelog](../CHANGELOG.md)** | Release history from `v4.2.0` through `v5.2.0` |
+| **[Changelog](../CHANGELOG.md)** | Release history from `v4.2.0` through `v5.4.4` |
 
 ## Core Reference & Interfaces
 

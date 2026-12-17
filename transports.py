@@ -260,9 +260,9 @@ def prepare_transport(work):
         raise ValueError("transport must be auto, cloudflare-quick, cloudflare-named, private, or local.")
 
     port = int(os.environ.get("UI_TEST_ORIGIN_PORT", "8787"))
-    if not 1024 <= port <= 65535:
-        raise ValueError("origin-port must be between 1024 and 65535.")
     if mode == "private":
+        if port != 0 and not 1024 <= port <= 65535:
+            raise ValueError("origin-port must be 0 or between 1024 and 65535.")
         try:
             ip = IPv4Address(address)
         except ValueError:
@@ -270,6 +270,8 @@ def prepare_transport(work):
         if not any(ip in network for network in PRIVATE_NETWORKS):
             raise ValueError("private-address must be a locally assigned RFC 1918 or CGNAT IPv4 address.")
         return ListenerTransport(address, port, work)
+    if not 1024 <= port <= 65535:
+        raise ValueError("origin-port must be between 1024 and 65535.")
     if not HOSTNAME.fullmatch(hostname) or hostname.endswith(".trycloudflare.com") or not token:
         raise ValueError("Configure cloudflare-named with a dedicated DNS hostname and a connector secret.")
     if bool(access_id) != bool(access_secret) or any(
