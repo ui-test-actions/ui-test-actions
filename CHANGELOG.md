@@ -2,6 +2,25 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.4.4] - 2026-12-17
+
+Targeting, waiting, x86Sim text entry, private session-group ports, iOS XCTest window queries, and `v5` doc/example pins.
+
+### Fixed
+- **Sliders & scroll boundaries with `ref` / `id`+`snapshot_id` (#134):**
+  - `element.set_value` on sliders / adjustable controls now passes the already-resolved `(node, current)` tuple into `adjust_element(..., resolved=...)` (and preserves `ref` and the refreshed `snapshot_id`), fixing the unhandled `KeyError: 'selector'` (HTTP 500) on `ref` targets and deterministic `409 stale_snapshot` on `id`+`snapshot_id` targets.
+  - `element.scroll_to_start` and `element.scroll_to_end` (`scroll_to_boundary`) now recognize `ref` targets instead of falling through to the default scroll container.
+- **`element.wait` with `id`+`snapshot_id` or pinned `ref` (#135):**
+  - `find_element` validates `id`+`snapshot_id` and resolves `ref` once before entering the `element.wait` poll loop, so multi-poll waits no longer abort on poll #2 with `409 stale_snapshot`.
+  - Intermediate `element.wait` polls pass `_record_history=False` to `capture_tree`, preventing generation-pinned refs (`@eN-sG`) from being evicted from `SnapshotHistory` after 8 polls.
+- **x86Sim text entry (#136):**
+  - `element.set_value` with `replace=True` (the default) now routes through `driver.replace_text` when available, and `X86Sim.execute("text.insert", {"replace": True, ...})` delegates to `replace_text`, fixing HTTP 400 `invalid_arguments` on plain text fields.
+  - `X86Sim.secure_entry` now falls back to `_native_secure_field(snapshot)` for targeted `text.replace` when a password field is reported as `role: "textfield"` in the accessibility snapshot and detected via `native_secure_focus`.
+  - `X86Sim._focused_plain_text` now uses `TEXT_ROLES` (including `"searchfield"`), fixing `text.insert` and `keyboard.press(["return"])` on focused search fields.
+- **Private transport ephemeral ports for `SessionGroupManager` (#137):** `prepare_transport` now allows `UI_TEST_ORIGIN_PORT=0` for `transport: private`, so `group@v5` seats using `transport: private` without an explicit `origin_port` bind an ephemeral port cleanly instead of failing at startup.
+- **iOS XCTest window & active-application queries (#138):** `IosXCTestDriver` and `RemotePhysicalIosDriver(mode="hybrid")` now implement their advertised `ui.windows`, `ui.active_window`, and `ui.active_application` commands via `XCTestClient.snapshot` instead of failing with `502 driver_error` or `400 unsupported`.
+- **Example workflows & core docs updated to `v5` (#133):** Updated `examples/android.yml`, `examples/desktop.yml`, `examples/ios.yml`, `docs/quickstart.md`, `docs/transports.md`, and `docs/physical-devices.md` from `@v4.2.1` / `@v4` to `@v5.4.4` / `@v5`.
+
 ## [v5.4.3] - 2026-12-12
 
 iOS on Linux (`ios-backend: x86sim`): the guest pasteboard, secure-field entry, and `app.status` `pid`.

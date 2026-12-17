@@ -45,7 +45,7 @@ from ios_remote import (
     validate_ipa_archive,
     validate_udid,
 )
-from ios_xctest import XCTestClient
+from ios_xctest import XCTestClient, xctest_window_command
 from remote_device import is_private_or_vpn_host, redact_remote_secrets
 
 
@@ -927,6 +927,20 @@ class RemotePhysicalIosDriver:
                 "Simulated biometric control is simulator-only and unavailable on physical Secure Enclave devices.",
                 422,
             )
+
+        if command in ("ui.windows", "ui.active_window", "ui.active_application") and self.mode == "hybrid":
+            if self._xctest_client is None:
+                raise CommandError("device_unavailable", "Hybrid XCTest runner is not connected.", retryable=True)
+            result, last_vp = xctest_window_command(
+                self._xctest_client,
+                command,
+                self.viewport,
+                bundle_id=self.active_bundle_id,
+                default_pid=self.active_pid,
+            )
+            if last_vp:
+                self.viewport = last_vp
+            return result
 
         if command == "device.orientation" and self.mode == "hybrid" and self._xctest_client is not None:
             res = self._xctest_client.orientation(params["orientation"])
