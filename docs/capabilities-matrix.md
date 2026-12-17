@@ -63,9 +63,9 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `files.list` | — | — | — | — | — | — | — | Yes | Yes | Yes |
 | `files.read` | — | — | — | — | — | — | — | Yes | Yes | Yes |
 | `files.stage` | — | — | — | — | — | — | — | Yes | Yes | Yes |
-| `keyboard.dismiss` | Yes | Yes | Yes | — | — | — | — | — | — | — |
+| `keyboard.dismiss` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
 | `keyboard.press` | Yes | Yes | Yes | Yes | — | — | — | Yes | Yes | Yes |
-| `keyboard.visible` | Yes | Yes | Yes | — | — | — | — | — | — | — |
+| `keyboard.visible` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
 | `network.profile.get` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `network.profile.reset` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `network.profile.set` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |

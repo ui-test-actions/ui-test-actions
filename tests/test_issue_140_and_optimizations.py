@@ -19,8 +19,10 @@ from ios_x86sim import X86Sim  # noqa: E402
 from ios_xctest import IosXCTestDriver  # noqa: E402
 from live import FrameEncoder  # noqa: E402
 from mobile_driver import parse_daemon_tree  # noqa: E402
+from semantics import evaluate_node_expectation, match_node  # noqa: E402
 from session import Desktop  # noqa: E402
 from snapshot_engine import _compute_depths, build_compact_snapshot, clean_text  # noqa: E402
+from workflow import compile_workflow  # noqa: E402
 
 try:
     from PIL import Image
@@ -393,6 +395,119 @@ class CrossPlatformOptimizationTests(unittest.TestCase):
         roles = {n["id"]: n["role"] for n in tree["nodes"]}
         self.assertEqual(roles["1"], "button")
         self.assertEqual(roles["2"], "checkbox")
+
+
+class Issue142X86SimResourceIdAndKeyboardParityTests(unittest.TestCase):
+    def test_tree_populates_resource_id_and_redacts_secure_fields(self):
+        elements = [
+            {
+                "ref": "e1", "app": "dev.example.app", "pid": 100, "oid": "o1",
+                "role": "textfield", "label": "Message Kira", "id": "chat.composer.input",
+                "focused": False, "enabled": True, "frame": [16, 700, 360, 44],
+            },
+            {
+                "ref": "e2", "app": "dev.example.app", "pid": 100, "oid": "o2",
+                "role": "securefield", "label": "Password", "id": "auth.password",
+                "focused": False, "enabled": True, "frame": [16, 620, 360, 44],
+            },
+        ]
+        drv = _make_x86sim(elements_fn=lambda: elements)
+        tree = drv.execute("tree.snapshot", {})
+        by_id = {n["id"]: n for n in tree["nodes"]}
+        self.assertEqual(by_id["e1"]["accessibility_id"], "chat.composer.input")
+        self.assertEqual(by_id["e1"]["resource_id"], "chat.composer.input")
+        # Secure field must still redact both identifiers
+        self.assertEqual(by_id["e2"]["accessibility_id"], "")
+        self.assertEqual(by_id["e2"]["resource_id"], "")
+
+        # Automation selector & assertion with resource_id must find e1
+        auto = Automation(_FakeSession(target="ios", size=(393, 852)), drv)
+        st, rep = auto.execute({
+            "request_id": "assert-res-id",
+            "command": "element.assert",
+            "params": {
+                "selector": {"resource_id": "chat.composer.input"},
+                "state": "present",
+                "expected": {"resource_id": "chat.composer.input"},
+            },
+        })
+        self.assertEqual(st, 200, rep)
+        self.assertTrue(rep["result"]["satisfied"])
+        self.assertEqual(rep["result"]["nodes"][0]["id"], "e1")
+
+    def test_semantics_matches_resource_id_symmetrically_with_accessibility_id(self):
+        node = {"id": "n1", "role": "textbox", "accessibility_id": "only.aid"}
+        self.assertTrue(match_node(node, {"resource_id": "only.aid"}))
+        ok, mismatches = evaluate_node_expectation(node, {"resource_id": "only.aid"})
+        self.assertTrue(ok)
+        self.assertEqual(mismatches, {})
+
+    @patch("ios_x86sim.sleep", lambda _s: None)
+    def test_keyboard_visible_and_dismiss_and_workflow_compilation(self):
+        state = {"kb_shown": False, "has_done": True, "calls": []}
+
+        def elements():
+            base = [{
+                "ref": "e1", "app": "dev.example.app", "pid": 100, "oid": "o1",
+                "role": "textfield", "label": "Message Kira", "id": "chat.composer.input",
+                "focused": state["kb_shown"], "enabled": True, "frame": [16, 400, 360, 44],
+            }]
+            if state["kb_shown"]:
+                base.append({
+                    "ref": "e20", "app": "dev.example.app", "pid": 100, "oid": "o20",
+                    "role": "key", "label": "a", "layer": "keyboard",
+                    "enabled": True, "frame": [10, 600, 32, 42],
+                })
+                if state["has_done"]:
+                    base.append({
+                        "ref": "e21", "app": "dev.example.app", "pid": 100, "oid": "o21",
+                        "role": "button", "label": "Done", "layer": "keyboard",
+                        "enabled": True, "frame": [310, 550, 70, 36],
+                    })
+            return base
+
+        def run(*args, timeout=30, retryable=False, stdin=None):
+            state["calls"].append(args)
+            if args[0] == "tap" and args[1] == "@e21":
+                state["kb_shown"] = False
+            elif args[0] == "key" and args[1] == "41":
+                state["kb_shown"] = False
+            return ""
+
+        drv = _make_x86sim(elements_fn=elements, run_fn=run)
+        caps = drv.capabilities()
+        self.assertIn("keyboard.visible", caps)
+        self.assertIn("keyboard.dismiss", caps)
+
+        # Workflow compiler accepts recorded iOS workflows containing keyboard.dismiss
+        from contract import COMMANDS
+        plan = {
+            "version": 1,
+            "steps": [{"action": {"command": "keyboard.dismiss", "params": {}}}],
+        }
+        cap_doc = {"commands": {c: COMMANDS[c] for c in caps if c in COMMANDS}}
+        stages = compile_workflow(plan, {}, cap_doc)
+        self.assertEqual(len(stages), 1)
+
+        # 1. Hidden keyboard -> clean no-op
+        self.assertEqual(drv.execute("keyboard.visible", {}), {"visible": False, "bounds": None})
+        self.assertEqual(drv.execute("keyboard.dismiss", {}), {"dismissed": True, "was_visible": False})
+
+        # 2. Visible keyboard with Done button -> taps @e21
+        state["kb_shown"] = True
+        vis = drv.execute("keyboard.visible", {})
+        self.assertTrue(vis["visible"])
+        self.assertEqual(vis["bounds"], {"x": 10, "y": 550, "width": 370, "height": 92})
+        dis1 = drv.execute("keyboard.dismiss", {})
+        self.assertEqual(dis1, {"dismissed": True, "was_visible": True, "method": "key:Done"})
+        self.assertIn(("tap", "@e21", "--after", "none"), state["calls"])
+
+        # 3. Visible keyboard without Done button -> falls back to Escape (HID 41)
+        state["kb_shown"] = True
+        state["has_done"] = False
+        dis2 = drv.execute("keyboard.dismiss", {})
+        self.assertEqual(dis2, {"dismissed": True, "was_visible": True, "method": "escape"})
+        self.assertIn(("key", "41"), state["calls"])
 
 
 if __name__ == "__main__":

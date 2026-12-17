@@ -38,7 +38,8 @@ CAPABILITIES = frozenset((
     "device.info", "device.biometric", "device.rotate", "device.orientation", "tree.snapshot",
     "pointer.click", "pointer.double_tap", "pointer.swipe", "pointer.scroll",
     "pointer.long_press", "pointer.drag", "pointer.pinch",
-    "keyboard.press", "text.insert", "text.replace", "text.clear",
+    "keyboard.press", "keyboard.visible", "keyboard.dismiss",
+    "text.insert", "text.replace", "text.clear",
     "clipboard.get", "clipboard.set",
     "app.launch", "app.terminate", "app.status", "app.background", "app.foreground",
     "app.wait_ready", "app.restart",
@@ -484,6 +485,7 @@ class X86Sim:
                 if layer.lower() not in REMOTE_PICKER_LAYERS and not is_remote_picker:
                     continue
 
+            ident = "" if secure else element.get("id", "")
             node = {
                 "id": element["ref"],
                 "role": {"securefield": "textfield"}.get(role, role),
@@ -496,7 +498,8 @@ class X86Sim:
                 "focused": element.get("focused", False),
                 "selected": element.get("selected", False),
                 "owner_app": application,
-                "accessibility_id": "" if secure else element.get("id", ""),
+                "accessibility_id": ident,
+                "resource_id": ident,
             }
             properties = {}
             if not secure and role == "switch" and node["value"] in ("0", "1"):
@@ -784,6 +787,64 @@ class X86Sim:
             "biometry": biometry,
             "simulator_only": True,
         }
+
+    @staticmethod
+    def _detect_keyboard(snapshot):
+        """Inspect visible software keyboard / key elements in an x86Sim snapshot (#142)."""
+        kb_boxes = []
+        elements = snapshot.get("elements") or []
+        for el in elements:
+            if el.get("ocr") or el.get("covered") or el.get("offscreen"):
+                continue
+            role = str(el.get("role") or "").lower()
+            layer = str(el.get("layer") or "").lower()
+            if role in ("keyboard", "key") or layer == "keyboard":
+                frame = el.get("frame")
+                if isinstance(frame, list) and len(frame) == 4 and frame[2] > 0 and frame[3] > 0:
+                    kb_boxes.append((round(frame[0]), round(frame[1]),
+                                     round(frame[0] + frame[2]), round(frame[1] + frame[3])))
+        if not kb_boxes:
+            return {"visible": False, "bounds": None}
+        x1 = min(b[0] for b in kb_boxes)
+        y1 = min(b[1] for b in kb_boxes)
+        x2 = max(b[2] for b in kb_boxes)
+        y2 = max(b[3] for b in kb_boxes)
+        return {"visible": True, "bounds": {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}}
+
+    def _keyboard_visible(self):
+        return self._detect_keyboard(self._snapshot())
+
+    def _dismiss_keyboard(self):
+        snapshot = self._snapshot()
+        kb = self._detect_keyboard(snapshot)
+        if not kb["visible"]:
+            return {"dismissed": True, "was_visible": False}
+        elements = snapshot.get("elements") or []
+        for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+            for el in elements:
+                if el.get("ocr") or el.get("covered") or el.get("offscreen"):
+                    continue
+                if el.get("label") == label and str(el.get("role") or "").lower() in ("button", "key"):
+                    ref = el.get("ref")
+                    frame = el.get("frame")
+                    if isinstance(ref, str) and re.fullmatch(r"e[0-9]+", ref):
+                        self._run("tap", f"@{ref}", "--after", "none")
+                    elif isinstance(frame, list) and len(frame) == 4:
+                        cx, cy = round(frame[0] + frame[2] / 2), round(frame[1] + frame[3] / 2)
+                        self._run("tap", f"{cx} {cy}", "--after", "none")
+                    else:
+                        continue
+                    sleep(0.2)
+                    after = self._detect_keyboard(self._snapshot())
+                    if not after["visible"]:
+                        return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+        try:
+            self._run("key", HID_GLOBAL_KEYS["escape"])
+            sleep(0.2)
+        except CommandError:
+            pass
+        after = self._detect_keyboard(self._snapshot())
+        return {"dismissed": not after["visible"], "was_visible": True, "method": "escape"}
 
     @staticmethod
     def _orientation_axis(name):
@@ -1288,6 +1349,10 @@ class X86Sim:
             else:
                 self._run(self.text_command, entry)
             return {"ok": True}
+        if command == "keyboard.visible":
+            return self._keyboard_visible()
+        if command == "keyboard.dismiss":
+            return self._dismiss_keyboard()
         if command == "keyboard.press":
             keys = params["keys"]
             if len(keys) != 1 or not isinstance(keys[0], str):

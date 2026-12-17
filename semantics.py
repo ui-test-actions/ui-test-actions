@@ -473,7 +473,7 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
                 val = node.get("text", "")
             if str(expected) not in str(val):
                 return False
-        elif key == "accessibility_id":
+        elif key in ("accessibility_id", "resource_id"):
             if expected not in (node.get("accessibility_id"), node.get("resource_id")):
                 return False
         elif key == "properties":
@@ -641,7 +641,7 @@ def evaluate_node_expectation(node, expected, nodes_by_id=None, children_by_id=N
         elif key in ("window_id", "owner_app", "role", "resource_id", "accessibility_id"):
             if key == "role":
                 ok = _role_matches(node, want)
-            elif key == "accessibility_id":
+            elif key in ("accessibility_id", "resource_id"):
                 ok = want in (node.get("accessibility_id"), node.get("resource_id"))
             else:
                 ok = node.get(key) == want

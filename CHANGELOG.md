@@ -4,16 +4,18 @@ All notable changes to `ui-test-actions` are documented in this file.
 
 ## [v5.5.0] - 2026-12-17
 
-iOS on Linux (`ios-backend: x86sim`) input/rotation/scroll parity (#140) and cross-platform performance optimizations across all desktop and mobile drivers.
+iOS on Linux (`ios-backend: x86sim`) input/rotation/scroll/keyboard/`resource_id` parity (#140, #142) and cross-platform performance optimizations across all desktop and mobile drivers.
 
 ### Added
 - **x86Sim `pointer.scroll`, `device.rotate`, and `device.orientation` (#140):**
   - `pointer.scroll` is now advertised and maps `(dx, dy)` deltas to clamped pixel swipes on `x86sim` (matching macOS `AxeSimulator`).
   - `device.rotate` (`left` / `right`) and `device.orientation` (`portrait`, `portrait_upside_down`, `landscape`, `landscape_left`, `landscape_right`, `current`, `auto`) now dispatch through `x86sim rotate` / `x86sim orientation`, invalidate cached capture geometry, wait for orientation settlement, and sync viewport dimensions.
-- **x86Sim `keyboard.press` Escape and navigation keys (#140):**
-  - Supports case-insensitive `Escape`/`esc` (HID `41`), `Tab` (`43`), `Space` (`44`), arrow keys (`79`–`82`), `Home`/`End`/`PageUp`/`PageDown` (`74`–`78`) globally without requiring text-field focus, plus `Return`/`Enter` (`40`), `Backspace` (`42`), and `Delete` (`76`) on focused non-secure fields.
+- **x86Sim `keyboard.press` Escape/navigation keys & `keyboard.visible` / `keyboard.dismiss` (#140, #142):**
+  - `keyboard.press` supports case-insensitive `Escape`/`esc` (HID `41`), `Tab` (`43`), `Space` (`44`), arrow keys (`79`–`82`), `Home`/`End`/`PageUp`/`PageDown` (`74`–`78`) globally without requiring text-field focus, plus `Return`/`Enter` (`40`), `Backspace` (`42`), and `Delete` (`76`) on focused non-secure fields.
+  - `keyboard.visible` and `keyboard.dismiss` are now advertised and implemented on `x86sim` (matching macOS `AxeSimulator`), unblocking recorded `target: ios` workflows containing `keyboard.dismiss`.
 
 ### Fixed
+- **x86Sim `resource_id` node field & symmetrical selector matching (#142):** `X86Sim._tree()` now populates `resource_id` alongside `accessibility_id` (redacted to `""` on secure fields, matching `ios_axe.py`), and `semantics.py` matches `resource_id` symmetrically against `(node.get("resource_id"), node.get("accessibility_id"))` in both `match_node` and `evaluate_node_expectation`.
 - **x86Sim `pointer.click` with `hold_ms` (#140):** `pointer.click` now honors `hold_ms` advertised in `/capabilities` — dispatching `hold_ms >= 100` to `x86sim long-press` and shorter holds (`< 100 ms`) to normal taps instead of returning `400 invalid_arguments`.
 - **x86Sim software-rendered framebuffer capture lag after `element.wait` (#140):** `capture_stable_screenshot` now respects a driver's `framebuffer_flush_lag_ms` (`650 ms` on `x86sim`) when `wait_stable_ms > 0` immediately after a UI mutation or `element.wait` transition, waiting for the newly rendered frame to flush and settle instead of returning the pre-navigation framebuffer. Zero extra delay when the screen has already been idle or when `wait_stable_ms == 0`.
 
