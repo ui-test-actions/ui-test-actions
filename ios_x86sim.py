@@ -35,15 +35,68 @@ from time import monotonic, sleep
 from contract import CommandError
 
 CAPABILITIES = frozenset((
-    "device.info", "device.biometric", "tree.snapshot",
-    "pointer.click", "pointer.double_tap", "pointer.swipe",
+    "device.info", "device.biometric", "device.rotate", "device.orientation", "tree.snapshot",
+    "pointer.click", "pointer.double_tap", "pointer.swipe", "pointer.scroll",
     "pointer.long_press", "pointer.drag", "pointer.pinch",
-    "keyboard.press", "text.insert", "text.replace", "text.clear",
+    "keyboard.press", "keyboard.visible", "keyboard.dismiss",
+    "text.insert", "text.replace", "text.clear",
     "clipboard.get", "clipboard.set",
     "app.launch", "app.terminate", "app.status", "app.background", "app.foreground",
     "app.wait_ready", "app.restart",
 ))
 TEXT_ROLES = ("textfield", "textview", "searchfield")
+# USB HID Keyboard/Keypad Page (0x07) usage codes accepted by `x86sim key <usage>`.
+# Editing/submit keys still require a focused non-secure field; Escape and navigation keys work anywhere (#140).
+HID_TEXT_KEYS = {
+    "return": "40",
+    "enter": "40",
+    "backspace": "42",
+    "back_space": "42",
+    "delete": "76",
+    "forwarddelete": "76",
+    "forward_delete": "76",
+}
+HID_GLOBAL_KEYS = {
+    "escape": "41",
+    "esc": "41",
+    "tab": "43",
+    "space": "44",
+    "home": "74",
+    "pageup": "75",
+    "page_up": "75",
+    "end": "77",
+    "pagedown": "78",
+    "page_down": "78",
+    "right": "79",
+    "arrowright": "79",
+    "arrow_right": "79",
+    "left": "80",
+    "arrowleft": "80",
+    "arrow_left": "80",
+    "down": "81",
+    "arrowdown": "81",
+    "arrow_down": "81",
+    "up": "82",
+    "arrowup": "82",
+    "arrow_up": "82",
+}
+_ORIENTATION_TO_X86SIM = {
+    "portrait": "portrait",
+    "portrait_upside_down": "portraitUpsideDown",
+    "landscape": "landscapeLeft",
+    "landscape_left": "landscapeLeft",
+    "landscape_right": "landscapeRight",
+}
+_X86SIM_TO_ORIENTATION = {
+    "portrait": "portrait",
+    "portraitupsidedown": "portrait_upside_down",
+    "portrait_upside_down": "portrait_upside_down",
+    "landscape": "landscape",
+    "landscapeleft": "landscape_left",
+    "landscape_left": "landscape_left",
+    "landscaperight": "landscape_right",
+    "landscape_right": "landscape_right",
+}
 SPRINGBOARD = "com.apple.springboard"
 ANCESTOR_ID = re.compile(r"(?:^|\s)#([A-Za-z0-9_.:-]{1,128})$")
 
@@ -177,6 +230,8 @@ class X86Sim:
 
     # Secure entry types straight into the field, so the session has no pasteboard copy to wipe afterwards.
     secure_text_bypasses_clipboard = True
+    # Software-rendered frames (lavapipe) can lag the accessibility tree briefly after navigation (#140).
+    framebuffer_flush_lag_ms = 650
 
     def _run(self, *args, timeout=30, retryable=False, stdin=None):
         env = None
@@ -257,14 +312,20 @@ class X86Sim:
             path = Path(directory) / "frame.png"
             self._run("screenshot", str(path), retryable=True)
             try:
-                with Image.open(path, formats=["PNG"]) as image:
-                    self._snapshot()
-                    width, height = self.viewport
-                    if abs(image.width / width - image.height / height) > 0.04:
-                        raise ValueError("different frame and accessibility geometry")
-                    self.capture_size = image.size
+                raw = path.read_bytes()
+                with Image.open(BytesIO(raw), formats=["PNG"]) as image:
+                    if self.viewport is None or image.size != self.capture_size:
+                        self._snapshot()
+                        width, height = self.viewport
+                        if abs(image.width / width - image.height / height) > 0.04:
+                            raise ValueError("different frame and accessibility geometry")
+                        self.capture_size = image.size
+                    if image.size == self.viewport:
+                        return raw
                     output = BytesIO()
-                    image.resize(self.viewport, Image.Resampling.BILINEAR).save(output, "PNG")
+                    image.resize(self.viewport, Image.Resampling.BILINEAR).save(
+                        output, "PNG", compress_level=1,
+                    )
                     return output.getvalue()
             except (OSError, ValueError):
                 raise CommandError(
@@ -424,6 +485,7 @@ class X86Sim:
                 if layer.lower() not in REMOTE_PICKER_LAYERS and not is_remote_picker:
                     continue
 
+            ident = "" if secure else element.get("id", "")
             node = {
                 "id": element["ref"],
                 "role": {"securefield": "textfield"}.get(role, role),
@@ -436,7 +498,8 @@ class X86Sim:
                 "focused": element.get("focused", False),
                 "selected": element.get("selected", False),
                 "owner_app": application,
-                "accessibility_id": "" if secure else element.get("id", ""),
+                "accessibility_id": ident,
+                "resource_id": ident,
             }
             properties = {}
             if not secure and role == "switch" and node["value"] in ("0", "1"):
@@ -725,10 +788,146 @@ class X86Sim:
             "simulator_only": True,
         }
 
+    @staticmethod
+    def _detect_keyboard(snapshot):
+        """Inspect visible software keyboard / key elements in an x86Sim snapshot (#142)."""
+        kb_boxes = []
+        elements = snapshot.get("elements") or []
+        for el in elements:
+            if el.get("ocr") or el.get("covered") or el.get("offscreen"):
+                continue
+            role = str(el.get("role") or "").lower()
+            layer = str(el.get("layer") or "").lower()
+            if role in ("keyboard", "key") or layer == "keyboard":
+                frame = el.get("frame")
+                if isinstance(frame, list) and len(frame) == 4 and frame[2] > 0 and frame[3] > 0:
+                    kb_boxes.append((round(frame[0]), round(frame[1]),
+                                     round(frame[0] + frame[2]), round(frame[1] + frame[3])))
+        if not kb_boxes:
+            return {"visible": False, "bounds": None}
+        x1 = min(b[0] for b in kb_boxes)
+        y1 = min(b[1] for b in kb_boxes)
+        x2 = max(b[2] for b in kb_boxes)
+        y2 = max(b[3] for b in kb_boxes)
+        return {"visible": True, "bounds": {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}}
+
+    def _keyboard_visible(self):
+        return self._detect_keyboard(self._snapshot())
+
+    def _dismiss_keyboard(self):
+        snapshot = self._snapshot()
+        kb = self._detect_keyboard(snapshot)
+        if not kb["visible"]:
+            return {"dismissed": True, "was_visible": False}
+        elements = snapshot.get("elements") or []
+        for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+            for el in elements:
+                if el.get("ocr") or el.get("covered") or el.get("offscreen"):
+                    continue
+                if el.get("label") == label and str(el.get("role") or "").lower() in ("button", "key"):
+                    ref = el.get("ref")
+                    frame = el.get("frame")
+                    if isinstance(ref, str) and re.fullmatch(r"e[0-9]+", ref):
+                        self._run("tap", f"@{ref}", "--after", "none")
+                    elif isinstance(frame, list) and len(frame) == 4:
+                        cx, cy = round(frame[0] + frame[2] / 2), round(frame[1] + frame[3] / 2)
+                        self._run("tap", f"{cx} {cy}", "--after", "none")
+                    else:
+                        continue
+                    sleep(0.2)
+                    after = self._detect_keyboard(self._snapshot())
+                    if not after["visible"]:
+                        return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+        try:
+            self._run("key", HID_GLOBAL_KEYS["escape"])
+            sleep(0.2)
+        except CommandError:
+            pass
+        after = self._detect_keyboard(self._snapshot())
+        return {"dismissed": not after["visible"], "was_visible": True, "method": "escape"}
+
+    @staticmethod
+    def _orientation_axis(name):
+        return "landscape" if "landscape" in str(name or "").lower() else "portrait"
+
+    def _current_orientation(self):
+        try:
+            raw = self._run("orientation", timeout=10, retryable=True).strip()
+            key = re.sub(r"[\s-]+", "", raw.lower())
+            if key in _X86SIM_TO_ORIENTATION:
+                return _X86SIM_TO_ORIENTATION[key]
+        except CommandError:
+            pass
+        if self.viewport is None:
+            self._snapshot()
+        width, height = self.viewport or (0, 0)
+        return "landscape" if width > height else "portrait"
+
+    def _wait_orientation_settled(self, expected_axis, wait_ms=4000):
+        deadline = monotonic() + max(0.0, float(wait_ms)) / 1000.0
+        last = self._current_orientation()
+        while True:
+            try:
+                self._snapshot()
+            except CommandError:
+                pass
+            last = self._current_orientation()
+            width, height = self.viewport or (0, 0)
+            vp_axis = "landscape" if width > height else "portrait"
+            if self._orientation_axis(last) == expected_axis or (width > 0 and height > 0 and vp_axis == expected_axis):
+                return last, True
+            if monotonic() >= deadline:
+                return last, False
+            sleep(0.15)
+
+    def _rotate(self, direction, wait_settled_ms=4000):
+        before = self._current_orientation()
+        self._run("rotate", direction, timeout=15)
+        self.capture_size = None
+        expected_axis = "portrait" if self._orientation_axis(before) == "landscape" else "landscape"
+        after, verified = self._wait_orientation_settled(expected_axis, wait_settled_ms)
+        return {
+            "direction": direction,
+            "previous_orientation": before,
+            "orientation": after,
+            "viewport": list(self.viewport) if self.viewport else None,
+            "verified": verified,
+            "orientation_locked": not verified and self._orientation_axis(after) == self._orientation_axis(before),
+        }
+
+    def _set_orientation(self, orientation, wait_settled_ms=4000):
+        if orientation in ("current", "auto"):
+            current = self._current_orientation()
+            if self.viewport is None:
+                self._snapshot()
+            return {
+                "orientation": current,
+                "requested": orientation,
+                "viewport": list(self.viewport) if self.viewport else None,
+                "verified": True,
+            }
+        target_cli = _ORIENTATION_TO_X86SIM.get(orientation)
+        if not target_cli:
+            raise CommandError("invalid_arguments", f"Unsupported orientation: {orientation!r}.")
+        before = self._current_orientation()
+        expected_axis = self._orientation_axis(orientation)
+        self._run("orientation", target_cli, timeout=15)
+        self.capture_size = None
+        after, verified = self._wait_orientation_settled(expected_axis, wait_settled_ms)
+        return {
+            "orientation": after,
+            "requested": orientation,
+            "previous_orientation": before,
+            "viewport": list(self.viewport) if self.viewport else None,
+            "verified": verified,
+            "orientation_locked": not verified and self._orientation_axis(after) == self._orientation_axis(before),
+        }
+
     def _pixels(self, x, y):
         self._validate_point(x, y)
         width, height = self.viewport
-        return str(int(x * self.capture_size[0] / width)), str(int(y * self.capture_size[1] / height))
+        cap_w, cap_h = self.capture_size or self.viewport
+        return str(int(x * cap_w / width)), str(int(y * cap_h / height))
 
     def _focused_plain_text(self):
         snapshot = self._snapshot()
@@ -1038,28 +1237,51 @@ class X86Sim:
                     "capabilities": sorted(self.capabilities())}
         if command == "device.biometric":
             return self._biometric(params)
+        if command == "device.rotate":
+            return self._rotate(params["direction"], params.get("wait_settled_ms", 4000))
+        if command == "device.orientation":
+            return self._set_orientation(params["orientation"], params.get("wait_settled_ms", 4000))
         if command == "tree.snapshot":
             return self._tree(params)
         if command in ("pointer.click", "pointer.double_tap"):
             count = 2 if command == "pointer.double_tap" else params.get("count", 1)
-            if params.get("button", "left") != "left" or count not in (1, 2) or params.get("hold_ms", 0):
-                raise CommandError("invalid_arguments", "x86Sim supports one or two taps without custom holds.")
+            hold_ms = int(params.get("hold_ms", 0) or 0)
+            if params.get("button", "left") != "left" or count not in (1, 2) or hold_ms < 0:
+                raise CommandError("invalid_arguments", "x86Sim supports left-button single or double taps.")
             x, y = params["x"], params["y"]
             self._validate_point(x, y)
             started = monotonic()
-            if self.direct_tap:
+            point = f"{x} {y}"
+            if hold_ms >= 100:
+                self._run("long-press", point, "--ms", str(hold_ms), "--after", "none")
+                if count == 2:
+                    sleep(params.get("interval_ms", 60) / 1000)
+                    self._run("long-press", point, "--ms", str(hold_ms), "--after", "none")
+            elif self.direct_tap:
                 px, py = self._pixels(x, y)
                 self._run("tap", px, py)
                 if count == 2:
                     sleep(params.get("interval_ms", 60) / 1000)
                     self._run("tap", px, py)
             else:
-                point = f"{x} {y}"
                 self._run("tap", point, "--after", "none")
                 if count == 2:
                     sleep(params.get("interval_ms", 60) / 1000)
                     self._run("tap", point, "--after", "none")
             return {"ok": True, "x": x, "y": y, "dispatch_ms": round((monotonic() - started) * 1000, 2)}
+        if command == "pointer.scroll":
+            if params.get("button", "left") != "left":
+                raise CommandError("invalid_arguments", "x86Sim uses touch input for scrolling.")
+            x, y = params["x"], params["y"]
+            self._validate_point(x, y)
+            width, height = self.viewport
+            end_x = min(width - 1, max(0, x - params.get("dx", 0) * 64))
+            end_y = min(height - 1, max(0, y - params.get("dy", 0) * 64))
+            if end_x != x or end_y != y:
+                start = self._pixels(x, y)
+                end = self._pixels(end_x, end_y)
+                self._run("swipe", *start, *end, str(params.get("duration_ms", 400)))
+            return {"ok": True}
         if command == "pointer.swipe":
             if "steps" in params:
                 raise CommandError("invalid_arguments", "x86Sim controls the swipe interpolation.")
@@ -1127,12 +1349,26 @@ class X86Sim:
             else:
                 self._run(self.text_command, entry)
             return {"ok": True}
+        if command == "keyboard.visible":
+            return self._keyboard_visible()
+        if command == "keyboard.dismiss":
+            return self._dismiss_keyboard()
         if command == "keyboard.press":
-            if params["keys"] not in (["return"], ["enter"]):
-                raise CommandError("invalid_arguments", "This x86Sim route supports the Return key.")
-            self._focused_plain_text()
-            self._run("key", "40")  # USB HID keyboard usage for Return.
-            return {"ok": True}
+            keys = params["keys"]
+            if len(keys) != 1 or not isinstance(keys[0], str):
+                raise CommandError("invalid_arguments", "This x86Sim route supports single named keys.")
+            key_name = keys[0].strip().lower()
+            if key_name in HID_GLOBAL_KEYS:
+                self._run("key", HID_GLOBAL_KEYS[key_name])
+                return {"ok": True}
+            if key_name in HID_TEXT_KEYS:
+                self._focused_plain_text()
+                self._run("key", HID_TEXT_KEYS[key_name])
+                return {"ok": True}
+            raise CommandError(
+                "invalid_arguments",
+                f"Unsupported x86Sim key {keys[0]!r}; supported keys: return, enter, escape, tab, space, backspace, delete, arrow keys, home, end, page_up, page_down.",
+            )
         if command in ("app.launch", "app.terminate", "app.status", "app.install",
                        "app.background", "app.foreground", "app.wait_ready", "app.restart"):
             app_id = params["id"]

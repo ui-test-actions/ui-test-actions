@@ -79,6 +79,7 @@ def default_state(app_id: str, phone: str) -> dict:
         "app_state": "main",
         "text_value": "",
         "secure_value": "Synthetic-Secret-1!",
+        "orientation": "portrait",
         "biometric": {"enrolled": False, "last": None},
     }
 
@@ -456,9 +457,11 @@ def main(argv: list[str]) -> int:
 
     if command in ("snapshot", "ax-inspect"):
         elements = snapshot_elements(state, app_id)
+        orient = str(state.get("orientation") or "portrait")
+        screen = [SCREEN[1], SCREEN[0]] if "landscape" in orient.lower() else list(SCREEN)
         print(json.dumps({
             "schema": 1, "platform": "ios", "phone": state.get("phone") or phone,
-            "screen": list(SCREEN), "front": state.get("front") or [app_id], "locked": False,
+            "screen": screen, "front": state.get("front") or [app_id], "locked": False,
             "ms": 8, "ocr": {"ms": 0, "cached": False}, "busy": [],
             "elements": elements,
         }))
@@ -544,6 +547,23 @@ def main(argv: list[str]) -> int:
 
     if command == "pbpaste":
         sys.stdout.write(str(state.get("pasteboard") or ""))
+        return 0
+
+    if command == "rotate":
+        direction = rest[0] if rest else "left"
+        order = ("portrait", "landscapeLeft", "portraitUpsideDown", "landscapeRight")
+        cur = str(state.get("orientation") or "portrait")
+        idx = order.index(cur) if cur in order else 0
+        nxt = order[(idx + (1 if direction == "left" else -1)) % len(order)]
+        state["orientation"] = nxt
+        save_state(state)
+        return 0
+
+    if command == "orientation":
+        if rest:
+            state["orientation"] = rest[0]
+            save_state(state)
+        print(str(state.get("orientation") or "portrait"))
         return 0
 
     if command in ("swipe", "drag", "long-press", "pinch"):

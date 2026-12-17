@@ -35,14 +35,14 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `device.heartbeat` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `device.info` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `device.list` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
-| `device.orientation` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
+| `device.orientation` | Yes | Yes | Yes | Yes | — | Yes | Yes | — | — | — |
 | `device.pair` | Yes | Yes | — | — | — | — | — | — | — | — |
 | `device.readiness` | Yes | Yes | Yes | — | — | Yes | Yes | — | — | — |
 | `device.reconnect` | Yes | Yes | — | — | — | — | — | — | — | — |
 | `device.release` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `device.reservations` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `device.reserve` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `device.rotate` | Yes | Yes | Yes | — | — | — | — | — | — | — |
+| `device.rotate` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
 | `device.transfer` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `diagnostics.events` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `diagnostics.sources` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -63,9 +63,9 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `files.list` | — | — | — | — | — | — | — | Yes | Yes | Yes |
 | `files.read` | — | — | — | — | — | — | — | Yes | Yes | Yes |
 | `files.stage` | — | — | — | — | — | — | — | Yes | Yes | Yes |
-| `keyboard.dismiss` | Yes | Yes | Yes | — | — | — | — | — | — | — |
+| `keyboard.dismiss` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
 | `keyboard.press` | Yes | Yes | Yes | Yes | — | — | — | Yes | Yes | Yes |
-| `keyboard.visible` | Yes | Yes | Yes | — | — | — | — | — | — | — |
+| `keyboard.visible` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
 | `network.profile.get` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `network.profile.reset` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `network.profile.set` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -77,7 +77,7 @@ Generated directly from `contract.COMMANDS`, `automation.Automation.capabilities
 | `pointer.long_press` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `pointer.move` | — | — | — | — | — | — | — | Yes | Yes | Yes |
 | `pointer.pinch` | Yes | Yes | Yes | Yes | — | — | — | — | — | — |
-| `pointer.scroll` | Yes | Yes | Yes | — | — | — | Yes | Yes | Yes | Yes |
+| `pointer.scroll` | Yes | Yes | Yes | Yes | — | — | Yes | Yes | Yes | Yes |
 | `pointer.swipe` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `recording.start` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `recording.stop` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |

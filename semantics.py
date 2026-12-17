@@ -1,5 +1,6 @@
 """Normalized cross-platform accessibility semantics, selectors, and assertions."""
 
+from collections import deque
 from math import isfinite
 import re
 
@@ -472,7 +473,7 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
                 val = node.get("text", "")
             if str(expected) not in str(val):
                 return False
-        elif key == "accessibility_id":
+        elif key in ("accessibility_id", "resource_id"):
             if expected not in (node.get("accessibility_id"), node.get("resource_id")):
                 return False
         elif key == "properties":
@@ -501,11 +502,11 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
         elif key == "has_child":
             if not children_by_id:
                 return False
-            queue = list(children_by_id.get(node.get("id"), ()))
+            queue = deque(children_by_id.get(node.get("id"), ()))
             seen = set()
             found = False
             while queue:
-                child = queue.pop(0)
+                child = queue.popleft()
                 cid = child.get("id")
                 if cid in seen:
                     continue
@@ -640,7 +641,7 @@ def evaluate_node_expectation(node, expected, nodes_by_id=None, children_by_id=N
         elif key in ("window_id", "owner_app", "role", "resource_id", "accessibility_id"):
             if key == "role":
                 ok = _role_matches(node, want)
-            elif key == "accessibility_id":
+            elif key in ("accessibility_id", "resource_id"):
                 ok = want in (node.get("accessibility_id"), node.get("resource_id"))
             else:
                 ok = node.get(key) == want
