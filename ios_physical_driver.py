@@ -750,9 +750,13 @@ class RemotePhysicalIosDriver:
         from PIL import Image
 
         with Image.open(BytesIO(raw)) as img:
-            img = img.resize(self.viewport, Image.Resampling.LANCZOS)
+            resampling = getattr(Image.Resampling, "BILINEAR", Image.Resampling.LANCZOS)
+            img = img.resize(self.viewport, resampling)
             out = BytesIO()
-            img.save(out, "PNG")
+            try:
+                img.save(out, "PNG", compress_level=1)
+            except TypeError:
+                img.save(out, "PNG")
             return out.getvalue()
 
     def pointer(self, kind: str, points: list[tuple[float, float]], duration: float) -> dict[str, Any]:

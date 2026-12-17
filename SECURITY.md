@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes ship on the latest `v5.x` release (`v5.4.4`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
+Security fixes ship on the latest `v5.x` release (`v5.5.0`) and the floating `v5` tag. Pin the action to a reviewed commit SHA in jobs that handle credentials.
 
 ---
 
@@ -13,7 +13,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities, authe
 Instead, report vulnerabilities privately through **[GitHub Private Vulnerability Reporting](https://github.com/ui-test-actions/ui-test-actions/security/advisories/new)** on this repository.
 
 Include:
-- Affected version or commit SHA (`v5.4.4`, `@v5`, etc.)
+- Affected version or commit SHA (`v5.5.0`, `@v5`, etc.)
 - Affected component (`session.py`, `agent.py`, `transports.py`, `mcp_server.py`, `device_isolation.py`, platform driver, or workflow)
 - Minimal reproduction steps and expected vs. observed security impact
 

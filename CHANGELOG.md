@@ -2,6 +2,35 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.5.0] - 2026-12-17
+
+iOS on Linux (`ios-backend: x86sim`) input/rotation/scroll parity (#140) and cross-platform performance optimizations across all desktop and mobile drivers.
+
+### Added
+- **x86Sim `pointer.scroll`, `device.rotate`, and `device.orientation` (#140):**
+  - `pointer.scroll` is now advertised and maps `(dx, dy)` deltas to clamped pixel swipes on `x86sim` (matching macOS `AxeSimulator`).
+  - `device.rotate` (`left` / `right`) and `device.orientation` (`portrait`, `portrait_upside_down`, `landscape`, `landscape_left`, `landscape_right`, `current`, `auto`) now dispatch through `x86sim rotate` / `x86sim orientation`, invalidate cached capture geometry, wait for orientation settlement, and sync viewport dimensions.
+- **x86Sim `keyboard.press` Escape and navigation keys (#140):**
+  - Supports case-insensitive `Escape`/`esc` (HID `41`), `Tab` (`43`), `Space` (`44`), arrow keys (`79`–`82`), `Home`/`End`/`PageUp`/`PageDown` (`74`–`78`) globally without requiring text-field focus, plus `Return`/`Enter` (`40`), `Backspace` (`42`), and `Delete` (`76`) on focused non-secure fields.
+
+### Fixed
+- **x86Sim `pointer.click` with `hold_ms` (#140):** `pointer.click` now honors `hold_ms` advertised in `/capabilities` — dispatching `hold_ms >= 100` to `x86sim long-press` and shorter holds (`< 100 ms`) to normal taps instead of returning `400 invalid_arguments`.
+- **x86Sim software-rendered framebuffer capture lag after `element.wait` (#140):** `capture_stable_screenshot` now respects a driver's `framebuffer_flush_lag_ms` (`650 ms` on `x86sim`) when `wait_stable_ms > 0` immediately after a UI mutation or `element.wait` transition, waiting for the newly rendered frame to flush and settle instead of returning the pre-navigation framebuffer. Zero extra delay when the screen has already been idle or when `wait_stable_ms == 0`.
+
+### Performance (All Platforms)
+- **Snapshot & selector engine (`snapshot_engine.py`, `semantics.py`, `automation.py`, `desktop_driver.py`):**
+  - Added an ASCII fast path in `clean_text` (**2.7× faster** on ASCII labels while keeping full Unicode/BiDi normalization for non-ASCII text), memoized per-node cleaned labels, converted `_compute_depths`, `display_depths`, and `_preorder` to O(N) memoized traversals, and replaced O(N²) `list.pop(0)` BFS queues with `collections.deque.popleft()` — reducing 1,200-node `build_compact_snapshot` latency by **~40%** (`15.07 ms` → `9.04 ms`) with byte-identical output.
+- **Screenshot capture & PNG encoding across all drivers:**
+  - **Linux `x86sim` (`ios_x86sim.py`):** Skips redundant `x86sim snapshot` subprocesses when capture geometry is unchanged, returns raw PNG bytes zero-copy when dimensions match `viewport`, and uses `compress_level=1` when resizing.
+  - **Desktop Linux/Windows/macOS (`session.py`):** Uses in-process `quartz_frame()` first on macOS (avoiding `screencapture` subprocess overhead), `BILINEAR` Retina resize, and `compress_level=1` PNG encoding across all 3 desktop OSes.
+  - **macOS iOS Simulator (`ios_axe.py`):** Validates PNG magic with an 8-byte read instead of reading the full file twice, and skips re-encoding when already at logical `viewport`.
+  - **iOS XCTest & Physical iOS (`ios_xctest.py`, `ios_physical_driver.py`):** Zero-copy PNG fast path when `png_size(raw) == viewport` in `IosXCTestDriver`, and `BILINEAR` + `compress_level=1` when resizing Retina frames.
+  - **Android (`mobile_driver.py`):** Fast-path lookup in `_ANDROID_CLASS_ROLES` inside `parse_daemon_tree` skips per-node `attrs` dict allocation on standard Android widgets.
+- **Live View & HTTP transport (`live.py`, `session.py`, `automation.py`):**
+  - `FrameEncoder.encode()` downscales (`reduce`) before `RGBA`/`RGBX` → `RGB` conversion (4×–9× fewer pixels converted on Retina/HD screens).
+  - `capture_stable_screenshot` uses C-speed bytes equality fast path + `64×64` `BILINEAR` `ImageChops`/`ImageStat` instead of a 27,648-iteration Python loop.
+  - HTTP `/v2` gzip responses use `compresslevel=1` for lower CPU overhead across all platforms.
+
 ## [v5.4.4] - 2026-12-17
 
 Targeting, waiting, x86Sim text entry, private session-group ports, iOS XCTest window queries, and `v5` doc/example pins.

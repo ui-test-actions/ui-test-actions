@@ -1,5 +1,6 @@
 """Normalized cross-platform accessibility semantics, selectors, and assertions."""
 
+from collections import deque
 from math import isfinite
 import re
 
@@ -501,11 +502,11 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
         elif key == "has_child":
             if not children_by_id:
                 return False
-            queue = list(children_by_id.get(node.get("id"), ()))
+            queue = deque(children_by_id.get(node.get("id"), ()))
             seen = set()
             found = False
             while queue:
-                child = queue.pop(0)
+                child = queue.popleft()
                 cid = child.get("id")
                 if cid in seen:
                     continue

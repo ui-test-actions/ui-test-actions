@@ -150,17 +150,19 @@ class Desktop:
 
     def capture(self):
         import io
-        from PIL import ImageGrab
-        image = ImageGrab.grab()
+        from PIL import Image, ImageGrab
+        image = self.quartz_frame() if self.target in ("macos", "ios") else None
+        if image is None:
+            image = ImageGrab.grab()
         logical_size = image.size
         if self.target in ("macos", "ios"):
             q = self.quartz
             bounds = q.CGDisplayBounds(q.CGMainDisplayID())
             logical_size = (int(bounds.size.width), int(bounds.size.height))
             if image.size != logical_size:
-                image = image.resize(logical_size)
+                image = image.resize(logical_size, Image.Resampling.BILINEAR)
         buffer = io.BytesIO()
-        image.save(buffer, "PNG")
+        image.save(buffer, "PNG", compress_level=1)
         return buffer.getvalue()
 
     # Live view grabs the screen without encoding PNG. Screen grabs do not interfere with input or accessibility
@@ -451,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             and content_type.startswith(("application/json", "text/"))
             and self._wants_gzip()
         ):
-            compressed = gzip.compress(payload, compresslevel=4)
+            compressed = gzip.compress(payload, compresslevel=1)
             if len(compressed) < len(payload):
                 payload = compressed
                 encoded_gzip = True

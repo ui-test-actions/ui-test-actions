@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import copy
 import re
 import secrets
@@ -33,10 +33,18 @@ SEMANTIC_TEXT_ROLES = frozenset({"text", "heading", "alert", "dialog", "sheet", 
 REF_PATTERN = re.compile(r"^@?e(\d+)(?:-s(\d+))?$")
 
 
+_CLEAN_ASCII_RE = re.compile(r"^[!-~]+(?: [!-~]+)*$")
+
+
 def clean_text(value: str | None) -> str:
     """NFC-normalize and strip invisible BiDi/control marks while preserving visible Arabic/Unicode/RTL."""
     if not isinstance(value, str) or not value:
         return ""
+    if value.isascii():
+        if _CLEAN_ASCII_RE.match(value):
+            return value
+        text = _CTRL_RE.sub(" ", value)
+        return _WS_RE.sub(" ", text).strip()
     text = unicodedata.normalize("NFC", value)
     text = _INVISIBLE_FORMAT_RE.sub("", text)
     text = _CTRL_RE.sub(" ", text)
@@ -115,7 +123,7 @@ def _node_label_cleaned(node: dict) -> str:
     return clean_text(raw)
 
 
-def _collect_descendant_labels(node_id: str, children_by_id: dict) -> list[str]:
+def _collect_descendant_labels(node_id: str, children_by_id: dict, label_cache: dict[str, str] | None = None) -> list[str]:
     out = []
     stack = list(reversed(children_by_id.get(node_id, ())))
     seen = set()
@@ -125,7 +133,13 @@ def _collect_descendant_labels(node_id: str, children_by_id: dict) -> list[str]:
         if cid in seen:
             continue
         seen.add(cid)
-        lbl = _node_label_cleaned(cur)
+        if label_cache is not None:
+            lbl = label_cache.get(cid)
+            if lbl is None:
+                lbl = _node_label_cleaned(cur)
+                label_cache[cid] = lbl
+        else:
+            lbl = _node_label_cleaned(cur)
         if lbl and not _GENERIC_RES_ID_RE.fullmatch(lbl):
             out.append(lbl)
         stack.extend(reversed(children_by_id.get(cid, ())))
@@ -155,19 +169,28 @@ def _preorder(kept_nodes: list[tuple], by_id: dict) -> list[tuple]:
     """Order kept nodes depth-first under their nearest kept ancestor, keeping sibling order."""
     kept_by_id = {entry[0]["id"]: entry for entry in kept_nodes}
     children: dict[str | None, list[str]] = {}
+    anchor_cache: dict[str, str | None] = {}
     for entry in kept_nodes:
         node = entry[0]
-        anchor = None
+        nid = node["id"]
         cur = node.get("parent_id")
-        seen = {node["id"]}
+        path: list[str] = []
+        seen = {nid}
+        anchor = None
         while cur and cur not in seen:
-            seen.add(cur)
             if cur in kept_by_id:
                 anchor = cur
                 break
+            if cur in anchor_cache:
+                anchor = anchor_cache[cur]
+                break
+            seen.add(cur)
+            path.append(cur)
             parent = by_id.get(cur)
             cur = parent.get("parent_id") if parent else None
-        children.setdefault(anchor, []).append(node["id"])
+        for pid in path:
+            anchor_cache[pid] = anchor
+        children.setdefault(anchor, []).append(nid)
     ordered: list[tuple] = []
     stack = list(reversed(children.get(None, [])))
     visited: set[str] = set()
@@ -188,23 +211,49 @@ def _compute_depths(nodes: list[dict]) -> dict[str, int]:
     depths: dict[str, int] = {}
     for n in nodes:
         nid = n["id"]
-        d = 0
-        cur = n.get("parent_id")
-        seen = {nid}
+        if nid in depths:
+            continue
+        chain: list[str] = []
+        seen: set[str] = set()
+        cur = nid
+        base = 0
         while cur and cur in by_id and cur not in seen:
+            if cur in depths:
+                base = depths[cur]
+                break
             seen.add(cur)
-            d += 1
+            chain.append(cur)
             cur = by_id[cur].get("parent_id")
-        depths[nid] = d
+        else:
+            base = 0
+        # If loop terminated because cur was already in depths, each item in chain is 1 deeper than its parent.
+        # If loop terminated at root or cycle, chain[-1] has depth 0 (when base == 0).
+        if cur in depths:
+            depth = base
+            for item in reversed(chain):
+                depth += 1
+                depths[item] = depth
+        else:
+            depth = 0
+            for item in reversed(chain):
+                depths[item] = depth
+                depth += 1
     return depths
 
 
-def _structural_identity_key(node: dict, by_id: dict, parent_keys: dict[str, str], ordinal_map: dict[str, int]) -> str:
+def _structural_identity_key(
+    node: dict,
+    by_id: dict,
+    parent_keys: dict[str, str],
+    ordinal_map: dict[str, int],
+    *,
+    cleaned_lbl: str | None = None,
+) -> str:
     """Build a stable semantic identity key for cross-snapshot diff matching."""
     win = node.get("window_id") or ""
     role = node.get("role") or "view"
     aid = clean_text(node.get("accessibility_id") or node.get("resource_id") or "")
-    lbl = _node_label_cleaned(node)
+    lbl = _node_label_cleaned(node) if cleaned_lbl is None else cleaned_lbl
     if aid and not _GENERIC_RES_ID_RE.fullmatch(aid):
         return f"aid:{win}:{role}:{aid}"
     pid = node.get("parent_id")
@@ -244,9 +293,9 @@ def build_compact_snapshot(
         scoped_ids = set()
         scope_matched = bool(matched)
         if matched:
-            queue = list(matched)
+            queue = deque(matched)
             while queue:
-                cur = queue.pop(0)
+                cur = queue.popleft()
                 if cur["id"] in scoped_ids:
                     continue
                 scoped_ids.add(cur["id"])
@@ -266,6 +315,16 @@ def build_compact_snapshot(
     # 2. Compose / UIKit folding:
     # Fold unlabeled clickable containers (e.g. Compose Button wrapping a single TextView)
     # and skip redundant same-label child text/image nodes directly inside an interactive parent.
+    label_cache: dict[str, str] = {}
+
+    def _cached_label(node: dict) -> str:
+        cid = node["id"]
+        cached = label_cache.get(cid)
+        if cached is None:
+            cached = _node_label_cleaned(node)
+            label_cache[cid] = cached
+        return cached
+
     folded_label: dict[str, str] = {}
     absorbed_ids: set[str] = set()
     for n in nodes_pool:
@@ -275,11 +334,11 @@ def build_compact_snapshot(
         role = n.get("role") or ""
         props = n.get("properties") or {}
         if role in INTERACTIVE_ROLES or props.get("clickable"):
-            own_lbl = _node_label_cleaned(n)
+            own_lbl = _cached_label(n)
             kids = children_by_id.get(nid, [])
             if not own_lbl and kids:
                 # Promote child text labels onto the interactive parent & absorb non-interactive label children
-                desc_labels = _collect_descendant_labels(nid, children_by_id)
+                desc_labels = _collect_descendant_labels(nid, children_by_id, label_cache)
                 if desc_labels:
                     promoted = " · ".join(dict.fromkeys(desc_labels))
                     folded_label[nid] = promoted
@@ -290,7 +349,7 @@ def build_compact_snapshot(
                 # Absorb direct non-interactive child text/image with identical label
                 for k in kids:
                     if not _is_interactive(k) and k.get("role") in ("text", "image"):
-                        if _node_label_cleaned(k) == own_lbl:
+                        if _cached_label(k) == own_lbl:
                             absorbed_ids.add(k["id"])
 
     # 3. Visibility & pruning + offscreen summary counts
@@ -307,7 +366,7 @@ def build_compact_snapshot(
             continue
         role = n.get("role") or "view"
         props = n.get("properties") or {}
-        lbl = folded_label.get(nid) or _node_label_cleaned(n)
+        lbl = folded_label.get(nid) or _cached_label(n)
         val = clean_text(str(n["value"])) if n.get("value") is not None else ""
         interactive = _is_interactive(n)
         scrollable = role in SCROLL_ROLES or bool(props.get("scrollable"))
@@ -329,17 +388,18 @@ def build_compact_snapshot(
 
         # Deduplicate repeated label identical to kept nearest ancestor
         parent_lbl = ""
-        cur_p = n.get("parent_id")
-        seen_p = set()
-        while cur_p and cur_p not in seen_p:
-            seen_p.add(cur_p)
-            if cur_p in kept_ids:
+        if not interactive and lbl:
+            cur_p = n.get("parent_id")
+            seen_p = set()
+            while cur_p and cur_p not in seen_p:
+                seen_p.add(cur_p)
+                if cur_p in kept_ids:
+                    pnode = by_id.get(cur_p)
+                    if pnode:
+                        parent_lbl = folded_label.get(cur_p) or _cached_label(pnode)
+                    break
                 pnode = by_id.get(cur_p)
-                if pnode:
-                    parent_lbl = folded_label.get(cur_p) or _node_label_cleaned(pnode)
-                break
-            pnode = by_id.get(cur_p)
-            cur_p = pnode.get("parent_id") if pnode else None
+                cur_p = pnode.get("parent_id") if pnode else None
 
         if not interactive and lbl and parent_lbl and lbl == parent_lbl:
             continue
@@ -351,21 +411,29 @@ def build_compact_snapshot(
     # which printed children after all of their parent's siblings, under the wrong parent (macOS report D8).
     kept_nodes = _preorder(kept_nodes, by_id)
 
-    # 4. Recompute compacted display depths and assign stable/dense @eN refs
-    display_depths = {}
+    # 4. Recompute compacted display depths (O(N) via memoization) and assign stable/dense @eN refs
+    display_depths: dict[str, int] = {}
     if not effective_interactive_only:
+        depth_memo: dict[str, int] = {}
         for n, _, _, _, _ in kept_nodes:
             nid = n["id"]
-            d = 0
             cur = n.get("parent_id")
             seen = {nid}
-            while cur and cur not in seen and d < 8:
+            d = 0
+            while cur and cur not in seen:
+                if cur in depth_memo:
+                    d += depth_memo[cur]
+                    break
                 seen.add(cur)
                 if cur in kept_ids:
                     d += 1
+                    if d >= 8:
+                        break
                 parent = by_id.get(cur)
                 cur = parent.get("parent_id") if parent else None
+            d = min(d, 8)
             display_depths[nid] = d
+            depth_memo[nid] = d + 1
 
     # Compute structural keys for ref carry-forward
     ordinal_counters: dict[tuple, int] = {}
@@ -406,7 +474,7 @@ def build_compact_snapshot(
         nid = n["id"]
         role = n.get("role") or "view"
         props = n.get("properties") or {}
-        skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map)
+        skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map, cleaned_lbl=_cached_label(n))
         parent_keys[nid] = skey
 
         ref = None

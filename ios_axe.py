@@ -710,8 +710,11 @@ class AxeSimulator:
             for attempt in range(2):
                 try:
                     _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=cap_timeout)
-                    if not capture.is_file() or capture.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+                    if not capture.is_file():
                         raise RuntimeError("simctl screenshot did not produce a valid PNG frame.")
+                    with capture.open("rb") as fh:
+                        if fh.read(8) != b"\x89PNG\r\n\x1a\n":
+                            raise RuntimeError("simctl screenshot did not produce a valid PNG frame.")
                     break
                 except (subprocess.TimeoutExpired, RuntimeError, OSError):
                     if attempt == 1:
@@ -727,6 +730,8 @@ class AxeSimulator:
                         raise RuntimeError("The iOS screen and AXe viewport are out of alignment.")
                     self.viewport = (width, height)
                     self.capture_size = image.size
+                if image.size == self.viewport:
+                    return capture.read_bytes()
                 scaled = image.resize(self.viewport, Image.Resampling.BILINEAR)
                 output = BytesIO()
                 scaled.save(output, "PNG", compress_level=1)

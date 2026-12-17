@@ -139,6 +139,7 @@ class Automation:
         self.active_action_id = None
         self.active_command = None
         self.active_started = None
+        self._last_ui_transition_at = 0.0
 
     def _get_isolation_store(self):
         if self.isolation_store is None:
@@ -474,6 +475,7 @@ class Automation:
         self.active_action_id = None
         self.active_command = None
         self.active_started = None
+        self._last_ui_transition_at = 0.0
         if request_id is not None:
             self.last_action_id = request_id
             self.replies[request_id] = (status, reply)
@@ -887,6 +889,8 @@ class Automation:
             self.snapshot = None
             self.history.expire_refs()
         result = self.driver.execute(name, params)
+        if name not in _READ_ONLY_COMMANDS:
+            self._last_ui_transition_at = time.monotonic()
         if text_mode:
             result = self._verify_desktop_text(text_mode, params, result, before_field)
         if name in ("device.rotate", "device.orientation", "device.configure"):
@@ -1549,6 +1553,8 @@ class Automation:
                 last_obs = obs
                 self.check_live()
                 if obs["satisfied"]:
+                    if attempt > 1 or state == "absent":
+                        self._last_ui_transition_at = time.monotonic()
                     obs.pop("mismatches", None)
                     return obs
                 remaining = deadline - time.monotonic()
@@ -2835,9 +2841,9 @@ class Automation:
         scope_nodes = []
         seen_scope = set()
         if modal_node:
-            queue = [modal_node]
+            queue = deque([modal_node])
             while queue:
-                cur = queue.pop(0)
+                cur = queue.popleft()
                 if cur["id"] in seen_scope:
                     continue
                 seen_scope.add(cur["id"])
@@ -2861,10 +2867,10 @@ class Automation:
                 return lbl
             # Derive label from descendant text nodes (e.g. Jetpack Compose Material3 Button { Text("Ok") })
             parts = []
-            q = list(children_by_id.get(node["id"], ()))
+            q = deque(children_by_id.get(node["id"], ()))
             visited = set()
             while q:
-                c = q.pop(0)
+                c = q.popleft()
                 if c["id"] in visited:
                     continue
                 visited.add(c["id"])
@@ -3083,32 +3089,48 @@ class Automation:
         timed_out = False
 
         if wait_stable_ms > 0:
-            from PIL import Image
+            from PIL import Image, ImageChops, ImageStat
 
-            def sample_bytes(raw_png):
+            def sample_image(raw_png):
                 with Image.open(io.BytesIO(raw_png)) as img:
-                    rgb = img.convert("RGB")
                     if region:
                         x, y = region["x"], region["y"]
-                        rgb = rgb.crop((x, y, x + region["width"], y + region["height"]))
-                    return rgb.resize((96, 96)).tobytes()
+                        img = img.crop((x, y, x + region["width"], y + region["height"]))
+                    if img.mode not in ("RGB", "RGBA", "RGBX", "L"):
+                        img = img.convert("RGB")
+                    rgb = img.resize((64, 64), Image.Resampling.BILINEAR)
+                    if rgb.mode != "RGB":
+                        rgb = rgb.convert("RGB")
+                    return rgb, rgb.tobytes()
 
-            prev = sample_bytes(png)
+            flush_lag_ms = max(0.0, float(getattr(self.driver, "framebuffer_flush_lag_ms", 0) or 0))
+            min_flush_wait_ms = min(flush_lag_ms, timeout_ms * 0.6) if flush_lag_ms > 0 else 0.0
+            prev_img, prev_bytes = sample_image(png)
             stable_since = None
+            saw_frame_change = False
             while time.monotonic() < deadline:
                 time.sleep(0.12)
                 self.check_live()
                 png = self.session.capture()
                 frames += 1
-                cur = sample_bytes(png)
-                diff = sum(abs(a - b) for a, b in zip(prev, cur)) / len(prev)
-                prev = cur
+                cur_img, cur_bytes = sample_image(png)
+                if cur_bytes == prev_bytes:
+                    diff = 0.0
+                else:
+                    mean_ch = ImageStat.Stat(ImageChops.difference(prev_img, cur_img)).mean
+                    diff = sum(mean_ch) / len(mean_ch) if mean_ch else 0.0
+                prev_img, prev_bytes = cur_img, cur_bytes
+                now = time.monotonic()
                 if diff <= threshold:
-                    stable_since = stable_since if stable_since is not None else time.monotonic()
-                    if (time.monotonic() - stable_since) * 1000 >= wait_stable_ms:
+                    stable_since = stable_since if stable_since is not None else now
+                    if (now - stable_since) * 1000 >= wait_stable_ms:
+                        if min_flush_wait_ms > 0 and not saw_frame_change and self._last_ui_transition_at > 0:
+                            if (now - self._last_ui_transition_at) * 1000 < min_flush_wait_ms:
+                                continue
                         stable = True
                         break
                 else:
+                    saw_frame_change = True
                     stable_since = None
             if not stable:
                 timed_out = True

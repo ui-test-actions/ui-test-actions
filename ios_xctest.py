@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -654,6 +655,10 @@ class IosXCTestDriver:
                 raw = self.client.screenshot()
         else:
             raw = self.client.screenshot()
+        if raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 24:
+            png_dims = struct.unpack(">II", raw[16:24])
+            if self.viewport is not None and png_dims == self.viewport and png_dims == self.capture_size:
+                return raw
         with Image.open(BytesIO(raw)) as img:
             if self.viewport is None or img.size != self.capture_size:
                 snap = self.client.snapshot_raw(
@@ -665,10 +670,16 @@ class IosXCTestDriver:
                     snap, fallback_viewport=self.viewport, image_size=img.size,
                 )
                 self.capture_size = img.size
+            if img.size == self.viewport and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                return raw
             if img.size != self.viewport:
-                img = img.resize(self.viewport, Image.Resampling.LANCZOS)
+                resampling = getattr(Image.Resampling, "BILINEAR", Image.Resampling.LANCZOS)
+                img = img.resize(self.viewport, resampling)
             out = BytesIO()
-            img.save(out, "PNG")
+            try:
+                img.save(out, "PNG", compress_level=1)
+            except TypeError:
+                img.save(out, "PNG")
             return out.getvalue()
 
     # The runner serves one request at a time, so frames share the session lock with automation.

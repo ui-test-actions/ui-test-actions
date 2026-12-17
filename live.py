@@ -183,10 +183,16 @@ class FrameEncoder:
                     image.draft("RGB", (image.size[0] // factor, image.size[1] // factor))
         else:
             image = raw
-        if image.mode != "RGB":
-            image = image.convert("RGB")
         factor = scale_factor(image.size, max_edge)
-        small = image.reduce(factor) if factor > 1 else image
+        if factor > 1 and image.mode in ("RGB", "RGBA", "RGBX", "L"):
+            # Downscale before RGB conversion so RGBA/RGBX frames convert 4x-9x fewer pixels.
+            small = image.reduce(factor)
+            if small.mode != "RGB":
+                small = small.convert("RGB")
+        else:
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            small = image.reduce(factor) if factor > 1 else image
         previous = self.previous if self.edge == max_edge else None
         bbox = None
         if previous is not None and previous.size == small.size:

@@ -1720,7 +1720,7 @@ class MacAccessibility:
             # The menu bar belongs to the app, not the window, so the walk from the window never reached it and no
             # menu or menu item could be found (macOS report D1). It is read after the window, with only open
             # menus expanded, so a closed menu bar costs its top-level items only.
-            pending_roots = []
+            pending_roots = deque()
             menubar = self.value(app, "AXMenuBar")
             if menubar is not None and not self._element_seen(menubar, seen):
                 pending_roots.append((None, "m", menubar, None))
@@ -1731,7 +1731,7 @@ class MacAccessibility:
             try:
                 while (queue or pending_roots) and len(nodes) < limit and time.monotonic() < deadline:
                     if not queue:
-                        queue.append(pending_roots.pop(0))
+                        queue.append(pending_roots.popleft())
                     parent_id, key, item, clip_rect = queue.popleft()
                     role = self.string(item, "AXRole", 128)
                     role_norm = role.removeprefix("AX").lower()

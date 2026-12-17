@@ -37,6 +37,7 @@ from physical_devices import (
     probe_ios_physical_device,
 )
 from semantics import (
+    _ANDROID_CLASS_ROLES,
     annotate_modal_occlusion,
     normalize_android_role,
     parse_numeric_value,
@@ -380,16 +381,19 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
             parent_remap[raw_id] = resolved_parent
             continue
 
-        attrs = {
-            "class": class_name,
-            "package": pkg,
-            "resource-id": str(item.get("resource_id") or ""),
-            "checkable": "true" if item.get("checkable") else "false",
-            "clickable": "true" if item.get("clickable") else "false",
-            "scrollable": "true" if item.get("scrollable") else "false",
-            "password": "true" if secret else "false",
-        }
-        role = normalize_android_role(class_name, attrs)
+        short_kind = kind.rsplit("$", 1)[-1]
+        role = _ANDROID_CLASS_ROLES.get(short_kind)
+        if role is None:
+            attrs = {
+                "class": class_name,
+                "package": pkg,
+                "resource-id": str(item.get("resource_id") or ""),
+                "checkable": "true" if item.get("checkable") else "false",
+                "clickable": "true" if item.get("clickable") else "false",
+                "scrollable": "true" if item.get("scrollable") else "false",
+                "password": "true" if secret else "false",
+            }
+            role = normalize_android_role(class_name, attrs)
         if item.get("editable") and role == "view":
             role = "textbox"
         if item.get("range") and role == "view":

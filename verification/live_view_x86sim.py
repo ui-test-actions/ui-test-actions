@@ -543,7 +543,7 @@ def main(argv=None):
         calls = read_calls(call_log)
         documented = {"screenshot", "snapshot", "ax-inspect", "app-state", "install", "launch", "home", "app",
                       "terminate", "tap", "type", "text", "key", "swipe", "drag", "long-press", "pinch",
-                      "biometric", "pbcopy", "pbpaste"}
+                      "biometric", "pbcopy", "pbpaste", "rotate", "orientation"}
         unknown_calls = sorted(set(calls) - documented)
 
         before = report["phases"]["idle_before"]
