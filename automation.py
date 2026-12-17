@@ -475,7 +475,6 @@ class Automation:
         self.active_action_id = None
         self.active_command = None
         self.active_started = None
-        self._last_ui_transition_at = 0.0
         if request_id is not None:
             self.last_action_id = request_id
             self.replies[request_id] = (status, reply)
