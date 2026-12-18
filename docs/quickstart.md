@@ -1,6 +1,6 @@
 # Quick Start & Developer Recipes
 
-This guide walks through starting a live `ui-test-actions` session (`v5.6.0`) and exercising every core capability across **GitHub Actions**, **Python SDK**, **TypeScript SDK**, **CLI**, **HTTP API**, and **MCP**.
+This guide walks through starting a live `ui-test-actions` session (`v5.7.0`) and exercising every core capability across **GitHub Actions**, **Python SDK**, **TypeScript SDK**, **CLI**, **HTTP API**, and **MCP**.
 
 ---
 
@@ -10,7 +10,7 @@ Choose the pinning strategy that fits your repository policy:
 
 | Pin | Example | When to use |
 |---|---|---|
-| **Exact release tag (recommended)** | `ui-test-actions/ui-test-actions@v5.6.0` | Predictable, reproducible CI runs pinned to a tested release |
+| **Exact release tag (recommended)** | `ui-test-actions/ui-test-actions@v5.7.0` | Predictable, reproducible CI runs pinned to a tested release |
 | **Floating major tag** | `ui-test-actions/ui-test-actions@v5` | Automatically receive compatible `v5.x` fixes and performance improvements |
 | **Full commit SHA** | `ui-test-actions/ui-test-actions@<release-commit-sha>` | Strict supply-chain immutability in regulated environments (see [Releases](https://github.com/ui-test-actions/ui-test-actions/releases)) |
 
@@ -46,7 +46,7 @@ jobs:
           python-version: '3.12'
       - name: Build app
         run: bash ci/build-desktop-app.sh
-      - uses: ui-test-actions/ui-test-actions@v5.6.0
+      - uses: ui-test-actions/ui-test-actions@v5.7.0
         with:
           target: linux
           token-sha256: ${{ inputs.token_sha256 }}
