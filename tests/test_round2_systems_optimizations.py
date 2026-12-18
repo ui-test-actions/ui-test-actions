@@ -270,7 +270,8 @@ class WaveR2DesktopDriversTests(unittest.TestCase):
             cap = win32_capture.Win32ScreenCapture.open()
             self.assertIsNotNone(cap)
             try:
-                img = cap.capture()
+                img = cap.capture_image()
+                self.assertIsNotNone(img)
                 self.assertGreater(img.width, 0)
                 self.assertGreater(img.height, 0)
                 self.assertEqual(img.mode, "RGB")
@@ -409,7 +410,7 @@ class WaveR2LiveViewWebSocketAndTilesTests(unittest.TestCase):
 
     def test_compute_dirty_tiles_splits_disjoint_regions(self):
         try:
-            from PIL import Image
+            from PIL import Image, ImageChops
         except ImportError:
             self.skipTest("Pillow is not installed")
         prev = Image.new("RGB", (320, 320), (10, 10, 10))
@@ -420,7 +421,8 @@ class WaveR2LiveViewWebSocketAndTilesTests(unittest.TestCase):
             for y in range(16):
                 curr.putpixel((x, y), (240, 20, 20))
                 curr.putpixel((304 + x, 304 + y), (20, 240, 20))
-        tiles = live.compute_dirty_tiles(prev, curr)
+        diff = ImageChops.difference(prev, curr)
+        tiles = live.compute_dirty_tiles(diff, prev.size)
         self.assertIsNotNone(tiles)
         self.assertEqual(len(tiles), 2)
         total_area = sum((r[2] - r[0]) * (r[3] - r[1]) for r in tiles)

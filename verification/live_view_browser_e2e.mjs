@@ -293,10 +293,13 @@ async function run(config) {
       return value.width > 16 && value.nonzero > 100 ? value : null
     }, 20000, 'a rendered session frame')
     const sessionUrls = sessionPage.tracker.urls
-    const sessionFrameRequests = sessionUrls.filter((url) => pathOf(url) === '/v2/live/frame').length
+    const sessionFrameRequests = sessionUrls.filter((url) => {
+      const p = pathOf(url)
+      return p === '/v2/live/frame' || p === '/v2/live/ws-ticket' || p === '/v2/live/ws'
+    }).length
     checks.session_page_token_only_in_header = {
       ok: !sessionUrls.some((url) => url.includes(config.session.token)) && sessionFrameRequests > 0,
-      detail: `frame requests ${sessionFrameRequests}; token in ${sessionUrls.filter((url) => url.includes(config.session.token)).length} request URLs`,
+      detail: `frame/ws requests ${sessionFrameRequests}; token in ${sessionUrls.filter((url) => url.includes(config.session.token)).length} request URLs`,
     }
     checks.session_page_frames_render = {
       ok: sessionCanvas.width > 16 && sessionCanvas.nonzero > 100,
