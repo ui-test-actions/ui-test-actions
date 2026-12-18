@@ -1,6 +1,7 @@
 """Allowlisted automation commands for Android emulators and iOS simulators."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import plistlib
 import re
 import secrets
 from shlex import quote
+import shutil
 import socket
 import struct
 import subprocess
@@ -496,6 +498,117 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
     return out
 
 
+def _android_artifact_cache_dir():
+    """Return a private per-user directory for caching compiled Android helper APKs/DEXs and keystore."""
+    override = os.environ.get("UI_TEST_APK_CACHE_DIR", "").strip()
+    if override:
+        base = Path(override)
+    else:
+        uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
+        base = Path(tempfile.gettempdir()) / f"uita-android-cache-{uid}"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(base, 0o700)
+        return base
+    except OSError:
+        return None
+
+
+def _atomic_copy_to_cache(src: Path, dst: Path) -> None:
+    try:
+        tmp = dst.with_name(f"{dst.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _cached_debug_keystore(build_dir: Path) -> Path:
+    """Reuse a cached debug RSA keystore across sessions instead of regenerating a 2048-bit keypair every run."""
+    cache_dir = _android_artifact_cache_dir()
+    if cache_dir is not None:
+        ks = cache_dir / "uita-debug.jks"
+        if ks.is_file() and ks.stat().st_size > 100:
+            return ks
+        tmp = cache_dir / f"uita-debug.{os.getpid()}.{secrets.token_hex(4)}.jks"
+        try:
+            _run(
+                "keytool", "-genkeypair", "-noprompt", "-keystore", str(tmp), "-storepass", "android",
+                "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
+                "-validity", "365", "-dname", "CN=Temporary UI Test Session Helper", timeout=40,
+            )
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            os.replace(tmp, ks)
+            return ks
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    key = build_dir / "debug.jks"
+    _run(
+        "keytool", "-genkeypair", "-noprompt", "-keystore", str(key), "-storepass", "android",
+        "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
+        "-validity", "2", "-dname", "CN=Temporary UI Test Session Helper", timeout=40,
+    )
+    return key
+
+
+def _android_artifact_fingerprint(kind: str, source_root: Path, tools: Path, jar: Path, keystore: Path | None = None) -> str:
+    h = hashlib.sha256()
+    h.update(f"{kind}|tools={tools.name}|jar={jar.parent.name}\n".encode("utf-8"))
+    if source_root.is_file():
+        files = [source_root]
+    else:
+        files = sorted(p for p in source_root.rglob("*") if p.is_file())
+    for p in files:
+        rel = p.name if source_root.is_file() else p.relative_to(source_root).as_posix()
+        h.update(f"F:{rel}\n".encode("utf-8"))
+        h.update(p.read_bytes())
+    if keystore is not None and keystore.is_file():
+        h.update(b"KS:")
+        h.update(keystore.read_bytes())
+    return h.hexdigest()
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _device_installed_apk_sha256(driver, package: str) -> str | None:
+    """Return the SHA-256 hex digest of an installed package's base APK on-device, or None."""
+    try:
+        pm_out = driver.shell("pm", "path", package, timeout=5).decode("utf-8", errors="replace")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    apk_path = None
+    for line in pm_out.splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            apk_path = line.removeprefix("package:").strip()
+            break
+    if not apk_path or not apk_path.startswith("/"):
+        return None
+    try:
+        digest_out = driver.shell("sha256sum", apk_path, timeout=5).decode("utf-8", errors="replace").strip()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    token = digest_out.split()[0] if digest_out else ""
+    return token.lower() if len(token) == 64 and all(c in "0123456789abcdef" for c in token.lower()) else None
+
+
 class AndroidAccessibilityDaemon:
     """Persistent unrooted on-device Accessibility daemon over ADB-forwarded abstract Unix socket."""
 
@@ -526,11 +639,19 @@ class AndroidAccessibilityDaemon:
             raise RuntimeError("mobile_a11y/DaemonInstrumentation.java source missing")
         with tempfile.TemporaryDirectory(prefix="uitest-a11y-") as directory:
             build = Path(directory)
+            key = _cached_debug_keystore(build)
+            cache_dir = _android_artifact_cache_dir()
+            cache_apk = None
+            if cache_dir is not None:
+                fp = _android_artifact_fingerprint("a11y", source, tools, jar, key)
+                cache_apk = cache_dir / f"a11y-{fp[:16]}.apk"
+                if cache_apk.is_file() and cache_apk.stat().st_size > 1000:
+                    shutil.copy2(cache_apk, output_apk)
+                    return
             classes = build / "classes"
             dex = build / "dex"
             classes.mkdir()
             dex.mkdir()
-            key = build / "a11y.jks"
             _run("javac", "--release", "8", "-encoding", "UTF-8", "-classpath", str(jar),
                  "-d", str(classes), str(source / "DaemonInstrumentation.java"), timeout=45)
             bytecode = sorted(str(f) for f in classes.rglob("*.class"))
@@ -544,30 +665,33 @@ class AndroidAccessibilityDaemon:
             )
             if res.returncode:
                 raise RuntimeError("Could not package classes.dex into accessibility daemon APK")
-            _run("keytool", "-genkeypair", "-noprompt", "-keystore", str(key), "-storepass", "android",
-                 "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
-                 "-validity", "2", "-dname", "CN=Temporary UI Test Accessibility Daemon", timeout=40)
             zipalign = tools / "zipalign"
             if zipalign.is_file():
-                import shutil
                 aligned = build / "aligned.apk"
                 _run(str(zipalign), "-f", "4", str(output_apk), str(aligned), timeout=20)
                 shutil.move(str(aligned), str(output_apk))
             _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(output_apk),
                  timeout=30)
+            if cache_apk is not None:
+                _atomic_copy_to_cache(output_apk, cache_apk)
 
     def start(self):
         with tempfile.TemporaryDirectory(prefix="uitest-a11y-apk-") as td:
             apk = Path(td) / "a11y-daemon.apk"
             self.build_apk(apk)
-            inst = subprocess.run(
-                [*self.driver.legacy.adb, "install", "-r", "-t", str(apk)],
-                capture_output=True, text=True, timeout=60, check=False,
-            )
-            if inst.returncode != 0:
-                detail = ((inst.stderr or "") + " " + (inst.stdout or "")).strip()[:300]
-                raise RuntimeError(f"adb install a11y-daemon failed (rc={inst.returncode}): {detail}")
-            self.installed = True
+            local_sha = _file_sha256(apk)
+            remote_sha = _device_installed_apk_sha256(self.driver, _A11Y_DAEMON_PACKAGE)
+            if remote_sha == local_sha:
+                self.installed = False
+            else:
+                inst = subprocess.run(
+                    [*self.driver.legacy.adb, "install", "-r", "-t", str(apk)],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                if inst.returncode != 0:
+                    detail = ((inst.stderr or "") + " " + (inst.stdout or "")).strip()[:300]
+                    raise RuntimeError(f"adb install a11y-daemon failed (rc={inst.returncode}): {detail}")
+                self.installed = True
         try:
             self.driver.shell("dumpsys", "deviceidle", "whitelist", f"+{_A11Y_DAEMON_PACKAGE}", timeout=5)
         except (OSError, RuntimeError, subprocess.SubprocessError):
@@ -750,6 +874,15 @@ class AndroidTouch:
         source = Path(__file__).resolve().parent / "mobile_touch" / "TouchInjector.java"
         if not source.is_file():
             raise RuntimeError("TouchInjector.java source missing")
+        cache_dir = _android_artifact_cache_dir()
+        cache_dex = None
+        if cache_dir is not None:
+            fp = _android_artifact_fingerprint("touch", source, tools, jar)
+            cache_dex = cache_dir / f"touch-{fp[:16]}.dex"
+            if cache_dex.is_file() and cache_dex.stat().st_size > 200:
+                self.driver.adb("push", str(cache_dex), self.remote_path, timeout=20)
+                self.installed = True
+                return
         with tempfile.TemporaryDirectory(prefix="uitest-touch-") as directory:
             build = Path(directory)
             classes = build / "classes"
@@ -761,7 +894,10 @@ class AndroidTouch:
             bytecode = sorted(str(f) for f in classes.rglob("*.class"))
             _run(str(tools / "d8"), "--lib", str(jar), "--min-api", "26",
                  "--output", str(dex), *bytecode, timeout=40)
-            self.driver.adb("push", str(dex / "classes.dex"), self.remote_path, timeout=20)
+            dex_file = dex / "classes.dex"
+            if cache_dex is not None:
+                _atomic_copy_to_cache(dex_file, cache_dex)
+            self.driver.adb("push", str(dex_file), self.remote_path, timeout=20)
             self.installed = True
 
     def run(self, *args, timeout=20):
@@ -808,12 +944,21 @@ class AndroidIme:
             raise RuntimeError("A test IME with the reserved package ID is already installed")
         with tempfile.TemporaryDirectory(prefix="uitest-ime-") as directory:
             build = Path(directory)
+            apk = build / "ime.apk"
+            key = _cached_debug_keystore(build)
+            cache_dir = _android_artifact_cache_dir()
+            cache_apk = None
+            if cache_dir is not None:
+                fp = _android_artifact_fingerprint("ime", source, tools, jar, key)
+                cache_apk = cache_dir / f"ime-{fp[:16]}.apk"
+                if cache_apk.is_file() and cache_apk.stat().st_size > 1000:
+                    self.driver.adb("install", str(cache_apk), timeout=60)
+                    self.installed = True
+                    return
             classes = build / "classes"
             dex = build / "dex"
             classes.mkdir()
             dex.mkdir()
-            apk = build / "ime.apk"
-            key = build / "ime.jks"
             _run("javac", "--release", "8", "-encoding", "UTF-8", "-classpath", str(jar),
                  "-d", str(classes), str(source / "SessionIme.java"), timeout=40)
             bytecode = sorted(str(file) for file in classes.rglob("*.class"))
@@ -827,10 +972,9 @@ class AndroidIme:
             )
             if result.returncode:
                 raise RuntimeError("Android build tools could not add the IME bytecode")
-            _run("keytool", "-genkeypair", "-noprompt", "-keystore", str(key), "-storepass", "android",
-                 "-keypass", "android", "-alias", "uitest", "-keyalg", "RSA", "-keysize", "2048",
-                 "-validity", "2", "-dname", "CN=Temporary UI Test Session Input", timeout=40)
             _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(apk))
+            if cache_apk is not None:
+                _atomic_copy_to_cache(apk, cache_apk)
             self.driver.adb("install", str(apk), timeout=60)
             self.installed = True
 

@@ -1,5 +1,6 @@
 """UI input and framebuffer capture on local mobile simulators."""
 
+import io
 import json
 from shlex import quote
 import struct
@@ -56,6 +57,20 @@ class Android:
         self.transport = next(entry["transport"] for entry in parsed if entry["id"] == serial)
 
     def capture(self):
+        if self.adb[-1].startswith("emulator-") and not getattr(self, "raw_unavailable", False):
+            try:
+                image = raw_screencap_image(output(*self.adb, "exec-out", "screencap", timeout=15))
+            except ImportError:
+                image = None
+            else:
+                if image is not None:
+                    buf = io.BytesIO()
+                    try:
+                        image.save(buf, "PNG", compress_level=1)
+                    except TypeError:
+                        image.save(buf, "PNG")
+                    return buf.getvalue()
+                self.raw_unavailable = True
         return output(*self.adb, "exec-out", "screencap", "-p")
 
     # Screen captures run beside adb input and accessibility calls, at a reduced rate while a command runs.

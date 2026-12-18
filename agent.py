@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Small standard-library client for an existing agent's host."""
 
-import argparse
 import gzip
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead, RemoteDisconnected
 import io
@@ -379,7 +378,7 @@ class Client:
         retries = self.default_retries if retries is None else retries
         timeout = self.timeout if timeout is None else timeout
         busy_wait = self.busy_wait if busy_wait is None else busy_wait
-        payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8") if body is not None else None
         attempt = 0
         busy_since = None
         while True:
@@ -712,6 +711,8 @@ def uncertain_action(status=None, body=None):
 
 
 def main():
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("connection", type=Path)
     parser.add_argument("--token-file", required=True, type=Path)

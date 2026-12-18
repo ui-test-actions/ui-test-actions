@@ -453,11 +453,14 @@ class Automation:
              "total": len(commands)}
             if batch else {"request_id": request_id, **output[0]}
         )
-        if len(json.dumps(reply).encode()) > RESPONSE_LIMIT:
+        encoded_reply = json.dumps(reply, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded_reply) > RESPONSE_LIMIT:
             status = 413
             reply = {"ok": False, "request_id": request_id, "error": {
                 "code": "result_too_large", "message": "The driver returned more observation data than the session allows.",
             }}
+            encoded_reply = json.dumps(reply, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self._last_encoded_reply = (reply, encoded_reply)
 
         total_ms = round((time.monotonic() - exec_started) * 1000, 3)
         ledger_entry.update(
@@ -1711,12 +1714,13 @@ class Automation:
         else:
             self.dispatch("pointer.click", {"x": x, "y": y})
         self.trace.click(node, current["nodes"], x, y)
-        time.sleep(0.15)
         if native_source:
+            time.sleep(0.03)
             identity = {key: node[key] for key in ("accessibility_id", "owner_app", "role")}
             expected = want if want is not None else not before
             deadline = time.monotonic() + 5
             after_node = None
+            poll_s = 0.05
             while True:
                 self.check_live()
                 after_tree = self.capture_tree(scope="active", force_refresh=True)
@@ -1731,10 +1735,20 @@ class Automation:
                     after_node = None
                 if time.monotonic() >= deadline:
                     break
-                time.sleep(0.15)
+                time.sleep(poll_s)
+                poll_s = min(0.15, poll_s * 1.5)
         else:
+            time.sleep(0.03)
             after_tree = self.capture_tree()
             after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+            if after_node is not None:
+                ap = after_node.get("properties", {})
+                cur_after = ap.get("checked") if ap.get("checked") is not None else ap.get("selected")
+                expected_after = want if want is not None else (not before if before is not None else None)
+                if expected_after is not None and cur_after is not expected_after:
+                    time.sleep(0.12)
+                    after_tree = self.capture_tree(force_refresh=True)
+                    after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         if not native_source and after_node is None and "selector" in params:
             # Re-find by non-state part of selector
             base_sel = {k: v for k, v in params["selector"].items() if k != "properties"}
@@ -1823,7 +1837,7 @@ class Automation:
                 "duration_ms": 600, "steps": 60, "hold_ms": 60,
             }))
 
-        time.sleep(0.15)
+        time.sleep(0.03)
         after_tree = self.capture_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         after_val = None
@@ -1831,6 +1845,15 @@ class Automation:
             after_val = after_node.get("numeric_value")
             if after_val is None:
                 after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
+        if before_val is not None and after_val == before_val:
+            time.sleep(0.12)
+            after_tree = self.capture_tree(force_refresh=True)
+            after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
+            after_val = None
+            if after_node:
+                after_val = after_node.get("numeric_value")
+                if after_val is None:
+                    after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
         result = {
             "method": method,
             "target_percent": round(target_pct, 2),

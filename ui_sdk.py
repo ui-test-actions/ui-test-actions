@@ -1,17 +1,20 @@
 """Python interface to the existing live UI, replay, and device engines."""
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import secrets
 import time
 
 from agent import Client, ClientError
-from coordinate import load_devices, run_scenario
 from contract import REQUEST_ID, validate
-from explore import ASSERTION, PNG, UI, validate_assertion
-from live import decode_frame
-from workflow import read_mapping, replay
+
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _read_mapping(path: Path) -> dict:
+    from workflow import read_mapping
+    return read_mapping(path)
 
 
 class LiveUI:
@@ -21,7 +24,7 @@ class LiveUI:
     @classmethod
     def open(cls, connection: Path | str, token_file: Path | str, access_file: Path | str | None = None,
              *, timeout: int = 38, retries: int = 2):
-        return cls(Client(read_mapping(Path(connection)), Path(token_file),
+        return cls(Client(_read_mapping(Path(connection)), Path(token_file),
                           Path(access_file) if access_file is not None else None,
                           timeout=timeout, retries=retries))
 
@@ -83,11 +86,11 @@ class LiveUI:
                 params["region"] = region
             meta = self.action("screenshot.capture", params)
             image = self.client.fetch("/v2/screenshot/latest")
-            if not image.startswith(PNG) or len(image) > 24 * 1024 * 1024:
+            if not image.startswith(_PNG_MAGIC) or len(image) > 24 * 1024 * 1024:
                 raise ClientError("The session returned an invalid PNG.")
             return {"png": image, **meta["result"]}
         image = self.client.fetch("/v1/screenshot")
-        if not image.startswith(PNG) or len(image) > 24 * 1024 * 1024:
+        if not image.startswith(_PNG_MAGIC) or len(image) > 24 * 1024 * 1024:
             raise ClientError("The session returned an invalid PNG.")
         return image
 
@@ -215,6 +218,7 @@ class LiveUI:
         `meta["kind"]` is `key` (a complete JPEG or PNG), `delta` (a region at `x`,`y` of the previous frame, only when
         `delta=True`) or `idle` (no change within `wait_ms`; `image_bytes` is empty).
         """
+        from live import decode_frame
         return decode_frame(self.client.live_frame(viewer or self.live_viewer, after, edge=edge, fps=fps,
                                                    wait_ms=wait_ms, delta=delta))
 
@@ -386,6 +390,7 @@ class LiveUI:
         return self.action("app.wait_ready", {"id": app_id, "timeout_ms": timeout_ms, "require_tree": require_tree})
 
     def expect(self, expectation):
+        from explore import ASSERTION, UI, validate_assertion
         validate(expectation, ASSERTION, "expectation")
         validate_assertion(expectation, self.capabilities()["commands"])
         return {"satisfied": UI(self.client).check(expectation, wait=True)}
@@ -395,6 +400,7 @@ class LiveUI:
         return self.client.batch(steps, request_id=request_id, policy=policy, timeout_ms=timeout_ms, timeout=timeout)
 
     def run(self, workflow, output, *, inputs=None, screenshots=False):
+        from workflow import replay
         return replay(self.client, workflow, inputs if inputs is not None else {}, Path(output), screenshots)
 
 
@@ -404,6 +410,7 @@ class SessionGroup:
 
     @classmethod
     def open(cls, path: Path):
+        from coordinate import load_devices
         return cls(load_devices(path, minimum=1))
 
     def device(self, name):
@@ -420,10 +427,12 @@ class SessionGroup:
             except ClientError as error:
                 return {"device": name, "available": False, "http_status": error.status}
 
+        from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=4) as pool:
             return list(pool.map(observe, sorted(self.clients)))
 
     def coordinate(self, scenario, output, *, inputs=None):
         if len(self.clients) < 2:
             raise ValueError("A coordinated workflow needs at least two configured live devices.")
+        from coordinate import run_scenario
         return run_scenario(scenario, self.clients, inputs if inputs is not None else {}, Path(output))

@@ -45,7 +45,7 @@ from ios_remote import (
     validate_ipa_archive,
     validate_udid,
 )
-from ios_xctest import XCTestClient, xctest_window_command
+from ios_xctest import XCTestClient, live_scale, xctest_window_command
 from remote_device import is_private_or_vpn_host, redact_remote_secrets
 
 
@@ -102,8 +102,9 @@ class RemotePhysicalIosDriver:
     """First-class public `ui-test-actions` driver for remote physical iOS devices."""
 
     supports_semantic_click_target = True
-    # Live view is not offered here. Frames would share the RSD tunnel with automation and delay commands.
-    live_unsupported = "Live view is not available for remote physical iOS sessions. Use screenshot.capture."
+    # Frames share the encrypted RSD tunnel with automation, so live capture runs strictly serialized
+    # under the session lock (`exclusive: True`) and at a gentle DERP-friendly cadence.
+    live_policy = {"exclusive": True, "min_interval": 0.5, "duty": 0.25}
 
     def __init__(
         self,
@@ -758,6 +759,40 @@ class RemotePhysicalIosDriver:
             except TypeError:
                 img.save(out, "PNG")
             return out.getvalue()
+
+    def live_capture(self, max_edge: int) -> bytes:
+        """Capture a compact frame for live view without disrupting automation over UserspaceRsdTunnel.
+
+        In `hybrid` mode, fetches a runner-scaled JPEG over Keep-Alive (`~30-70 KB`).
+        In `native` mode (or hybrid fallback), reuses the warm `ScreenCaptureService` handle and
+        negotiates JPEG when CoreDevice supports it (falling back cleanly to PNG).
+        """
+        if self._loop_thread is None or self._native is None:
+            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
+
+        if self.mode == "hybrid" and self._xctest_client is not None:
+            try:
+                scale = live_scale(self.capture_size or self.viewport, max_edge)
+                raw = self._xctest_client.screenshot(fmt="jpeg", quality=70, scale=scale)
+                if raw:
+                    return raw
+            except Exception:
+                pass
+
+        shot = self._loop_thread.run(
+            self._native.screenshot(
+                prefer="coredevice",
+                allow_fallback=True,
+                timeout_s=15.0,
+                requested_format="jpeg",
+                keep_warm=True,
+            ),
+            timeout=20.0,
+        )
+        raw = shot.get("image_bytes") if isinstance(shot, dict) else None
+        if not raw:
+            raise CommandError("capture_failed", "Failed to capture live frame from physical iPhone.", retryable=True)
+        return raw
 
     def pointer(self, kind: str, points: list[tuple[float, float]], duration: float) -> dict[str, Any]:
         x, y = points[0]

@@ -90,6 +90,8 @@ class DesktopDriver:
         self.target = target
         self.win = WindowsDesktop() if target == "windows" else None
         self.x11_clipboard = target == "linux" and shutil.which("xclip") is not None
+        self._x11_session = None
+        self._x11_init_attempted = False
         self.x11_windows = target == "linux" and shutil.which("wmctrl") is not None
         if self.x11_windows:
             try:
@@ -118,7 +120,27 @@ class DesktopDriver:
             except (ImportError, AttributeError, OSError):
                 pass
 
+    def _x11(self):
+        """Lazily open an in-process X11/XTest session on Linux, returning None to fall back to xdotool."""
+        if self.target != "linux":
+            return None
+        if not getattr(self, "_x11_init_attempted", False):
+            self._x11_init_attempted = True
+            try:
+                from x11_native import X11Session
+                self._x11_session = X11Session.open()
+            except Exception:
+                self._x11_session = None
+        return getattr(self, "_x11_session", None)
+
     def close(self):
+        x11 = getattr(self, "_x11_session", None)
+        if x11 is not None:
+            self._x11_session = None
+            try:
+                x11.close()
+            except Exception:
+                pass
         if getattr(self, "jab", None) is not None:
             try:
                 self.jab.close()
@@ -143,6 +165,13 @@ class DesktopDriver:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+        win_script = getattr(self, "_win_script_path", None)
+        if win_script:
+            self._win_script_path = None
+            try:
+                Path(win_script).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def capabilities(self):
         supported = [*POINTER_COMMANDS, "keyboard.press", "device.info"]
@@ -236,6 +265,11 @@ class DesktopDriver:
                 return self.win.foreground()
             if self.ax:
                 return self.ax.foreground()
+            x11 = self._x11()
+            if x11 is not None:
+                wid = x11.active_window()
+                if wid is not None:
+                    return wid, None
             # The session installs xdotool and wmctrl, not xprop. xdotool reads _NET_ACTIVE_WINDOW in decimal.
             listing = os_command("xdotool", "getactivewindow", timeout=2).decode("ascii", "replace").strip()
             return (f"0x{int(listing):08x}" if listing.isdigit() and int(listing) else None), None
@@ -316,6 +350,12 @@ class DesktopDriver:
 
     def cursor(self):
         if self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                try:
+                    return x11.cursor()
+                except OSError:
+                    pass
             output = os_command("xdotool", "getmouselocation", "--shell").decode("ascii")
             position = dict(line.split("=", 1) for line in output.splitlines())
             return int(position["X"]), int(position["Y"])
@@ -386,6 +426,16 @@ class DesktopDriver:
     def mouse_event(self, action, point, button=None, count=1):
         x, y = point
         if self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                try:
+                    if action == "move":
+                        x11.move(x, y)
+                    else:
+                        x11.mouse_button(MOUSE_BUTTONS[button], action == "down")
+                    return
+                except OSError:
+                    pass
             args = ("mousemove", str(x), str(y)) if action == "move" else ("mouse" + action, str(MOUSE_BUTTONS[button]))
             os_command("xdotool", *args, read=False)
             return
@@ -412,11 +462,19 @@ class DesktopDriver:
         self.move((params["x"], params["y"]))
         dx, dy = params.get("dx", 0), params.get("dy", 0)
         if self.target == "linux":
+            x11 = self._x11()
             for delta, positive, negative in ((dy, 5, 4), (dx, 7, 6)):
                 if delta:
+                    btn = positive if delta > 0 else negative
+                    if x11 is not None:
+                        try:
+                            x11.click(btn, repeat=abs(delta))
+                            continue
+                        except OSError:
+                            pass
                     os_command(
                         "xdotool", "click", "--repeat", str(abs(delta)), "--delay", "0",
-                        str(positive if delta > 0 else negative), read=False,
+                        str(btn), read=False,
                     )
         elif self.win:
             self.win.scroll(dx, dy)
@@ -440,6 +498,9 @@ class DesktopDriver:
                     names.append(key.upper())
                 else:
                     raise ValueError("Unknown key for X11")
+            x11 = self._x11()
+            if x11 is not None and x11.press_keys(names):
+                return
             os_command("xdotool", "key", "--clearmodifiers", "+".join(names), read=False)
         elif self.win:
             names = [WINDOWS_KEYS.get(key, key) for key in keys]
@@ -902,9 +963,23 @@ class DesktopDriver:
                 data = jab_data
                 engine = "windows_jab"
             else:
+                win_script = getattr(self, "_win_script_path", None)
+                if not win_script or not Path(win_script).is_file():
+                    import tempfile
+                    fd, win_script = tempfile.mkstemp(prefix="uita-win-tree-", suffix=".ps1")
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8-sig") as fh:
+                            fh.write(WINDOWS_TREE_SERVER)
+                    except Exception:
+                        try:
+                            Path(win_script).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+                    self._win_script_path = win_script
                 data = self._query_line_worker(
                     "_win_worker",
-                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE_SERVER],
+                    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", win_script],
                     limit,
                     timeout=12.0,
                 )
@@ -912,9 +987,20 @@ class DesktopDriver:
                     t1 = time.monotonic()
                     engine = "windows_uia_worker"
                 else:
-                    encoded = os_command(
-                        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_TREE, timeout=14,
-                    )
+                    import tempfile
+                    fd, oneshot_script = tempfile.mkstemp(prefix="uita-win-once-", suffix=".ps1")
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8-sig") as fh:
+                            fh.write(WINDOWS_TREE)
+                        encoded = os_command(
+                            "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                            "-File", oneshot_script, timeout=14,
+                        )
+                    finally:
+                        try:
+                            Path(oneshot_script).unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     t1 = time.monotonic()
                     data = json.loads(encoded.decode("utf-8-sig"))
                     engine = "windows_uia"
@@ -1215,9 +1301,7 @@ $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $desktop = $elementType::RootElement
 # The managed UIA client has no proxies for classic Win32 controls: a Button, Edit or Static is a bare "pane" with
 # no state, and menus and list rows are missing (Windows report D3, D5, D9, D10). MSAA (oleacc) describes them.
-$msaa = $false
-try {
-    Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
+$msaaSrc = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -1279,8 +1363,333 @@ public static class UitaMsaa {
     }
 }
 '@
+$uiaUsings = "using System.Text;`nusing System.Windows;`nusing System.Windows.Automation;`n"
+$uiaWalkerSrc = @'
+public static class UitaTreeWalker {
+    static readonly CacheRequest RootCache = BuildCache(TreeScope.Element | TreeScope.Children);
+    static readonly CacheRequest ChildCache = BuildCache(TreeScope.Children);
+    static readonly Dictionary<int, string> MsaaRoles = new Dictionary<int, string> {
+        {2,"menubar"},{9,"window"},{11,"menu"},{12,"menuitem"},{18,"dialog"},{20,"group"},{22,"toolbar"},{23,"statusbar"},
+        {24,"table"},{25,"columnheader"},{28,"row"},{29,"cell"},{30,"link"},{33,"list"},{34,"listitem"},{35,"tree"},
+        {36,"treeitem"},{37,"tabitem"},{41,"text"},{42,"edit"},{43,"button"},{44,"checkbox"},{45,"radiobutton"},
+        {46,"combobox"},{48,"progressbar"},{51,"slider"},{52,"spinner"},{56,"splitbutton"},{57,"button"},{60,"tab"},{62,"button"}
+    };
+    static readonly HashSet<string> MsaaContainers = new HashSet<string> { "list","tree","tab","toolbar","statusbar","menu","table" };
+    struct Entry { public AutomationElement El; public string ParentId; public bool HasChildren; }
+    static CacheRequest BuildCache(TreeScope scope) {
+        var cr = new CacheRequest();
+        cr.TreeFilter = Automation.ControlViewCondition;
+        cr.TreeScope = scope;
+        cr.AutomationElementMode = AutomationElementMode.Full;
+        cr.Add(AutomationElement.ControlTypeProperty);
+        cr.Add(AutomationElement.BoundingRectangleProperty);
+        cr.Add(AutomationElement.NameProperty);
+        cr.Add(AutomationElement.NativeWindowHandleProperty);
+        cr.Add(AutomationElement.IsPasswordProperty);
+        cr.Add(AutomationElement.ProcessIdProperty);
+        cr.Add(AutomationElement.IsEnabledProperty);
+        cr.Add(AutomationElement.IsOffscreenProperty);
+        cr.Add(AutomationElement.HasKeyboardFocusProperty);
+        cr.Add(AutomationElement.IsKeyboardFocusableProperty);
+        cr.Add(AutomationElement.FrameworkIdProperty);
+        cr.Add(AutomationElement.RuntimeIdProperty);
+        cr.Add(AutomationElement.IsValuePatternAvailableProperty);
+        cr.Add(AutomationElement.IsTextPatternAvailableProperty);
+        cr.Add(AutomationElement.IsInvokePatternAvailableProperty);
+        cr.Add(AutomationElement.IsTogglePatternAvailableProperty);
+        cr.Add(AutomationElement.IsSelectionItemPatternAvailableProperty);
+        cr.Add(AutomationElement.IsExpandCollapsePatternAvailableProperty);
+        cr.Add(AutomationElement.IsWindowPatternAvailableProperty);
+        cr.Add(ValuePattern.Pattern);
+        cr.Add(ValuePattern.ValueProperty);
+        cr.Add(ValuePattern.IsReadOnlyProperty);
+        cr.Add(TogglePattern.Pattern);
+        cr.Add(TogglePattern.ToggleStateProperty);
+        cr.Add(SelectionItemPattern.Pattern);
+        cr.Add(SelectionItemPattern.IsSelectedProperty);
+        cr.Add(ExpandCollapsePattern.Pattern);
+        cr.Add(ExpandCollapsePattern.ExpandCollapseStateProperty);
+        cr.Add(WindowPattern.Pattern);
+        cr.Add(WindowPattern.IsModalProperty);
+        return cr;
+    }
+    static bool BoolProp(AutomationElement el, AutomationProperty prop) {
+        try { object v = el.GetCachedPropertyValue(prop, true); return v is bool && (bool)v; } catch { return false; }
+    }
+    static void AppendStr(StringBuilder sb, string s) {
+        sb.Append('"');
+        if (s != null) {
+            for (int i = 0; i < s.Length; i++) {
+                char c = s[i];
+                if (c == '"') sb.Append("\\\"");
+                else if (c == '\\') sb.Append("\\\\");
+                else if (c == '\b') sb.Append("\\b");
+                else if (c == '\f') sb.Append("\\f");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else if (c < 0x20) { sb.Append("\\u"); sb.Append(((int)c).ToString("x4")); }
+                else sb.Append(c);
+            }
+        }
+        sb.Append('"');
+    }
+    static void AppendProp(StringBuilder sb, ref bool firstProp, string k, bool v) {
+        if (!firstProp) sb.Append(',');
+        firstProp = false;
+        sb.Append('"').Append(k).Append("\":").Append(v ? "true" : "false");
+    }
+    static void AppendMsaaProps(StringBuilder sb, int state, string role, ref bool enabled) {
+        bool firstProp = true;
+        var psb = new StringBuilder();
+        if (role == "checkbox" || role == "radiobutton") {
+            AppendProp(psb, ref firstProp, "checkable", true);
+            AppendProp(psb, ref firstProp, "checked", (state & 0x10) != 0);
+        }
+        if ((state & 0x2) != 0) AppendProp(psb, ref firstProp, "selected", true);
+        if ((state & 0x4) != 0) AppendProp(psb, ref firstProp, "focused", true);
+        if ((state & 0x200) != 0) AppendProp(psb, ref firstProp, "expanded", true);
+        else if ((state & 0x400) != 0) AppendProp(psb, ref firstProp, "expanded", false);
+        if (role == "edit" && (state & 0x40) == 0) AppendProp(psb, ref firstProp, "editable", true);
+        if ((state & 0x1) != 0) enabled = false;
+        if (!firstProp) sb.Append(",\"properties\":{").Append(psb.ToString()).Append('}');
+    }
+    static void AppendNodeJson(List<string> nodes, string id, string parentId, string role, string name, string text,
+        bool enabled, bool visible, bool hasBounds, int bx, int by, int bw, int bh, string source, string propsJson) {
+        var sb = new StringBuilder(256);
+        sb.Append("{\"id\":"); AppendStr(sb, id);
+        sb.Append(",\"parent_id\":"); if (parentId == null) sb.Append("null"); else AppendStr(sb, parentId);
+        sb.Append(",\"role\":"); AppendStr(sb, role);
+        sb.Append(",\"name\":"); AppendStr(sb, name);
+        sb.Append(",\"text\":"); AppendStr(sb, text);
+        sb.Append(",\"enabled\":").Append(enabled ? "true" : "false");
+        sb.Append(",\"visible\":").Append(visible ? "true" : "false");
+        sb.Append(",\"bounds\":");
+        if (hasBounds) sb.Append("{\"x\":").Append(bx).Append(",\"y\":").Append(by).Append(",\"width\":").Append(bw).Append(",\"height\":").Append(bh).Append('}');
+        else sb.Append("null");
+        if (source != null) { sb.Append(",\"source\":"); AppendStr(sb, source); }
+        if (propsJson != null && propsJson.Length > 0) sb.Append(propsJson);
+        sb.Append('}');
+        nodes.Add(sb.ToString());
+    }
+    static void AddMsaaItems(List<string> nodes, long hwnd, bool menuBar, string parentId, int room, bool objects) {
+        if (room <= 0) return;
+        var items = UitaMsaa.Children(hwnd, menuBar, menuBar || objects, Math.Min(room, 400));
+        for (int i = 0; i < items.Count; i++) {
+            var it = items[i];
+            string role;
+            if (!MsaaRoles.TryGetValue(it.Role, out role)) role = "pane";
+            bool hb = it.W > 0 && it.H > 0;
+            bool enabled = true;
+            var psb = new StringBuilder();
+            AppendMsaaProps(psb, it.State, role, ref enabled);
+            bool visible = ((it.State & 0x8000) == 0) && hb;
+            AppendNodeJson(nodes, parentId + ".m" + it.ChildId, parentId, role, it.Name ?? "", it.Value ?? "",
+                enabled, visible, hb, it.X, it.Y, it.W, it.H, "msaa", psb.ToString());
+        }
+    }
+    public static string CollectJson(int limit, bool useMsaa) {
+        var nodes = new List<string>(Math.Min(limit, 512));
+        var queue = new Queue<Entry>();
+        bool truncated = false;
+        var desktop = AutomationElement.RootElement;
+        var walker = TreeWalker.ControlViewWalker;
+        AutomationElement root = null;
+        if (useMsaa) {
+            try { long fg = UitaMsaa.Foreground(); if (fg != 0) root = AutomationElement.FromHandle(new IntPtr(fg)); } catch { root = null; }
+        }
+        if (root == null) { try { root = AutomationElement.FocusedElement; } catch { root = null; } }
+        while (root != null) {
+            AutomationElement parent = null;
+            try { parent = walker.GetParent(root); } catch { parent = null; }
+            if (parent == null || Automation.Compare(parent, desktop)) break;
+            root = parent;
+        }
+        var roots = new List<AutomationElement>();
+        if (root != null) roots.Add(root);
+        if (root != null && useMsaa) {
+            try {
+                int rootPid = root.Current.ProcessId;
+                var cond = new PropertyCondition(AutomationElement.ClassNameProperty, "#32768");
+                var menus = desktop.FindAll(TreeScope.Children, cond);
+                for (int i = 0; i < menus.Count; i++) {
+                    try {
+                        var m = menus[i];
+                        if (m.Current.ProcessId == rootPid && !m.Current.IsOffscreen) roots.Add(m);
+                    } catch {}
+                }
+            } catch {}
+        }
+        for (int i = 0; i < roots.Count; i++) {
+            try {
+                var cr = roots[i].GetUpdatedCache(RootCache);
+                queue.Enqueue(new Entry { El = cr, ParentId = null, HasChildren = true });
+            } catch {}
+        }
+        bool first = true;
+        try {
+            while (queue.Count > 0 && nodes.Count < limit) {
+                var entry = queue.Dequeue();
+                var el = entry.El;
+                bool hasChildren = entry.HasChildren;
+                try {
+                    var cached = el.Cached;
+                    var ct = cached.ControlType;
+                    string prog = (ct != null && ct.ProgrammaticName != null) ? ct.ProgrammaticName : "pane";
+                    int dot = prog.LastIndexOf('.');
+                    string role = (dot >= 0 ? prog.Substring(dot + 1) : prog).ToLowerInvariant();
+                    Rect rect = cached.BoundingRectangle;
+                    bool hasBounds = !rect.IsEmpty && !double.IsNaN(rect.X) && !double.IsNaN(rect.Y) &&
+                        !double.IsInfinity(rect.X) && !double.IsInfinity(rect.Y) && rect.Width > 0 && rect.Height > 0;
+                    int bx = hasBounds ? (int)rect.X : 0, by = hasBounds ? (int)rect.Y : 0;
+                    int bw = hasBounds ? (int)rect.Width : 0, bh = hasBounds ? (int)rect.Height : 0;
+                    string name = cached.Name ?? "";
+                    string value = "";
+                    long hwnd = cached.NativeWindowHandle;
+                    UitaMsaa.Item item = null;
+                    bool editable = false;
+                    if (useMsaa && hwnd != 0 && role == "pane") {
+                        item = UitaMsaa.Self(hwnd);
+                        string mRole;
+                        if (item != null && MsaaRoles.TryGetValue(item.Role, out mRole)) {
+                            role = mRole;
+                            if (role == "edit") {
+                                name = item.Name ?? "";
+                                if ((item.State & 0x20000000) == 0) value = item.Value ?? "";
+                            }
+                        } else { item = null; }
+                    }
+                    bool isPassword = cached.IsPassword || (item != null && (item.State & 0x20000000) != 0);
+                    if (isPassword) {
+                        name = ""; value = "";
+                    } else if (item == null) {
+                        try {
+                            object pat;
+                            if (BoolProp(el, AutomationElement.IsValuePatternAvailableProperty) && el.TryGetCachedPattern(ValuePattern.Pattern, out pat)) {
+                                var vp = (ValuePattern)pat;
+                                value = vp.Cached.Value ?? "";
+                                editable = !vp.Cached.IsReadOnly && (role == "edit" || role == "document" || role == "combobox");
+                            } else if (BoolProp(el, AutomationElement.IsTextPatternAvailableProperty) && el.TryGetCurrentPattern(TextPattern.Pattern, out pat)) {
+                                value = ((TextPattern)pat).DocumentRange.GetText(2048) ?? "";
+                            }
+                        } catch {}
+                    }
+                    if (value.Length > 2048) value = value.Substring(0, 2048);
+                    if (name.Length > 512) name = name.Substring(0, 512);
+                    int[] rid = el.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty, true) as int[];
+                    if (rid == null) { try { rid = el.GetRuntimeId(); } catch { rid = new int[0]; } }
+                    string identity = (rid != null && rid.Length > 0) ? string.Join(".", rid) : "";
+                    string nodeId = "win:" + cached.ProcessId + ":" + identity;
+                    bool enabled = cached.IsEnabled;
+                    bool visible = !cached.IsOffscreen;
+                    var psb = new StringBuilder();
+                    if (isPassword) {
+                        psb.Append(",\"properties\":{\"password\":true}");
+                    } else if (item != null) {
+                        AppendMsaaProps(psb, item.State, role, ref enabled);
+                    } else {
+                        bool firstProp = true;
+                        var inner = new StringBuilder();
+                        if (cached.HasKeyboardFocus) AppendProp(inner, ref firstProp, "focused", true);
+                        if (editable) AppendProp(inner, ref firstProp, "editable", true);
+                        if (role == "pane" && name.Length > 0) {
+                            try {
+                                bool invokable = BoolProp(el, AutomationElement.IsInvokePatternAvailableProperty);
+                                if (!invokable && cached.IsKeyboardFocusable && hasBounds && bh <= 48) {
+                                    if (!hasChildren) {
+                                        try { el = el.GetUpdatedCache(ChildCache); hasChildren = true; } catch {}
+                                    }
+                                    try { invokable = (el.CachedChildren == null || el.CachedChildren.Count == 0); } catch {}
+                                }
+                                if (invokable) { role = "button"; AppendProp(inner, ref firstProp, "clickable", true); }
+                            } catch {}
+                        }
+                        try {
+                            object pat;
+                            if (BoolProp(el, AutomationElement.IsTogglePatternAvailableProperty) && el.TryGetCachedPattern(TogglePattern.Pattern, out pat)) {
+                                var ts = ((TogglePattern)pat).Cached.ToggleState;
+                                AppendProp(inner, ref firstProp, "checkable", true);
+                                if (ts == ToggleState.On) AppendProp(inner, ref firstProp, "checked", true);
+                                else if (ts == ToggleState.Off) AppendProp(inner, ref firstProp, "checked", false);
+                            }
+                            if (BoolProp(el, AutomationElement.IsSelectionItemPatternAvailableProperty) && el.TryGetCachedPattern(SelectionItemPattern.Pattern, out pat)) {
+                                AppendProp(inner, ref firstProp, "selected", ((SelectionItemPattern)pat).Cached.IsSelected);
+                            }
+                            if (BoolProp(el, AutomationElement.IsExpandCollapsePatternAvailableProperty) && el.TryGetCachedPattern(ExpandCollapsePattern.Pattern, out pat)) {
+                                var es = ((ExpandCollapsePattern)pat).Cached.ExpandCollapseState;
+                                if (es == ExpandCollapseState.Expanded) AppendProp(inner, ref firstProp, "expanded", true);
+                                else if (es == ExpandCollapseState.Collapsed) AppendProp(inner, ref firstProp, "expanded", false);
+                            }
+                            if (role == "window" && BoolProp(el, AutomationElement.IsWindowPatternAvailableProperty) && el.TryGetCachedPattern(WindowPattern.Pattern, out pat)) {
+                                if (((WindowPattern)pat).Cached.IsModal) AppendProp(inner, ref firstProp, "modal", true);
+                            }
+                        } catch {}
+                        if (!firstProp) psb.Append(",\"properties\":{").Append(inner.ToString()).Append('}');
+                    }
+                    AppendNodeJson(nodes, nodeId, entry.ParentId, role, name, value, enabled, visible, hasBounds, bx, by, bw, bh, null, psb.ToString());
+                    if (useMsaa && hwnd != 0 && !isPassword) {
+                        if (first && cached.FrameworkId == "Win32") {
+                            int before = nodes.Count;
+                            string barId = nodeId + ".menubar";
+                            AppendNodeJson(nodes, barId, nodeId, "menubar", "", "", true, true, false, 0, 0, 0, 0, "msaa", null);
+                            AddMsaaItems(nodes, hwnd, true, barId, limit - nodes.Count, false);
+                            if (nodes.Count == before + 1) nodes.RemoveAt(before);
+                        }
+                        if (item != null && MsaaContainers.Contains(role)) {
+                            AddMsaaItems(nodes, hwnd, false, nodeId, limit - nodes.Count, role == "menu");
+                        }
+                    }
+                    first = false;
+                    if (!isPassword && nodes.Count + queue.Count < limit) {
+                        if (!hasChildren) {
+                            try { el = el.GetUpdatedCache(ChildCache); hasChildren = true; } catch { hasChildren = false; }
+                        }
+                        if (hasChildren) {
+                            try {
+                                var children = el.CachedChildren;
+                                int cCount = children != null ? children.Count : 0;
+                                for (int ci = 0; ci < cCount; ci++) {
+                                    if (nodes.Count + queue.Count >= limit) { truncated = true; break; }
+                                    queue.Enqueue(new Entry { El = children[ci], ParentId = nodeId, HasChildren = false });
+                                }
+                            } catch {}
+                        }
+                    } else if (!isPassword && nodes.Count + queue.Count >= limit) {
+                        if (!hasChildren) {
+                            try { if (walker.GetFirstChild(el) != null) truncated = true; } catch {}
+                        } else {
+                            try { if (el.CachedChildren != null && el.CachedChildren.Count > 0) truncated = true; } catch {}
+                        }
+                    }
+                } catch (ElementNotAvailableException) {}
+            }
+        } catch { truncated = true; }
+        if (nodes.Count > limit) { nodes.RemoveRange(limit, nodes.Count - limit); truncated = true; }
+        bool isTrunc = truncated || queue.Count > 0;
+        var outSb = new StringBuilder(nodes.Count * 160 + 48);
+        outSb.Append("{\"nodes\":[");
+        for (int i = 0; i < nodes.Count; i++) {
+            if (i > 0) outSb.Append(',');
+            outSb.Append(nodes[i]);
+        }
+        outSb.Append("],\"truncated\":").Append(isTrunc ? "true" : "false").Append('}');
+        return outSb.ToString();
+    }
+}
+'@
+$msaa = $false
+$uiaFast = $false
+try {
+    Add-Type -AssemblyName WindowsBase
+    Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase, Accessibility -TypeDefinition ($uiaUsings + $msaaSrc + "`n" + $uiaWalkerSrc)
     $msaa = $true
-} catch {}
+    $uiaFast = $true
+} catch {
+    try {
+        Add-Type -ReferencedAssemblies Accessibility -TypeDefinition $msaaSrc
+        $msaa = $true
+    } catch {}
+}
 $msaaRoles = @{
     2 = 'menubar'; 9 = 'window'; 11 = 'menu'; 12 = 'menuitem'; 18 = 'dialog'; 20 = 'group'; 22 = 'toolbar'; 23 = 'statusbar'
     24 = 'table'; 25 = 'columnheader'; 28 = 'row'; 29 = 'cell'; 30 = 'link'; 33 = 'list'; 34 = 'listitem'; 35 = 'tree'
@@ -1474,13 +1883,19 @@ function Get-UitaTree([int]$limit) {
     if ($nodes.Count -gt $limit) { $nodes.RemoveRange($limit, $nodes.Count - $limit); $truncated = $true }
     return @{nodes = @($nodes.ToArray()); truncated = [bool]($truncated -or $queue.Count -gt 0)}
 }
+function Get-UitaTreeJson([int]$limit) {
+    if ($uiaFast) {
+        try { return [UitaTreeWalker]::CollectJson($limit, $msaa) } catch {}
+    }
+    return (ConvertTo-Json -InputObject (Get-UitaTree $limit) -Depth 5 -Compress)
+}
 """
 
 WINDOWS_TREE = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 """ + WINDOWS_TREE_CORE + r"""
-ConvertTo-Json -InputObject (Get-UitaTree 300) -Depth 5 -Compress
+Get-UitaTreeJson 300
 """
 
 WINDOWS_TREE_SERVER = r"""
@@ -1500,11 +1915,10 @@ while ($true) {
         $limit = [Math]::Max(1, [Math]::Min([int]$Matches[1], 2500))
     }
     try {
-        $result = Get-UitaTree $limit
+        $out = Get-UitaTreeJson $limit
     } catch {
-        $result = @{nodes = @(); truncated = $false}
+        $out = '{"nodes":[],"truncated":false}'
     }
-    $out = ConvertTo-Json -InputObject $result -Depth 5 -Compress
     [Console]::Out.WriteLine($out)
     [Console]::Out.Flush()
 }
@@ -1553,6 +1967,7 @@ class MacAccessibility:
         self.cf.CFGetTypeID.restype = ctypes.c_ulong
         self.cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
         self._ax_value_type_id = None
+        self._has_ax_value_get_type = False
         self._pressable = {}
         try:
             self.native.AXValueGetTypeID.restype = ctypes.c_ulong
@@ -1560,6 +1975,12 @@ class MacAccessibility:
             self._ax_value_type_id = int(self.native.AXValueGetTypeID())
         except Exception:
             self._ax_value_type_id = None
+        try:
+            self.native.AXValueGetType.restype = ctypes.c_int
+            self.native.AXValueGetType.argtypes = [ctypes.c_void_p]
+            self._has_ax_value_get_type = True
+        except Exception:
+            self._has_ax_value_get_type = False
 
     def app(self, pid):
         app = self.ax.AXUIElementCreateApplication(pid)
@@ -1570,9 +1991,41 @@ class MacAccessibility:
         code, result = self.ax.AXUIElementCopyAttributeValue(element, name, None)
         return result if code == 0 else None
 
-    def bounds(self, element):
-        position = self.value(element, "AXPosition")
-        size = self.value(element, "AXSize")
+    def _is_ax_error_value(self, value):
+        """Return True if *value* is None or a kAXValueAXErrorType sentinel from CopyMultipleAttributeValues."""
+        if value is None:
+            return True
+        ax_val_type = getattr(self, "_ax_value_type_id", None)
+        if not ax_val_type or not getattr(self, "_has_ax_value_get_type", False):
+            return False
+        try:
+            ptr = self.objc.pyobjc_id(value)
+            if isinstance(ptr, int) and ptr > 0 and int(self.cf.CFGetTypeID(ptr)) == ax_val_type:
+                # kAXValueAXErrorType == 5
+                return int(self.native.AXValueGetType(ptr)) == 5
+        except Exception:
+            pass
+        return False
+
+    def _can_batch_values(self):
+        multi = getattr(getattr(self, "ax", None), "AXUIElementCopyMultipleAttributeValues", None)
+        return callable(multi) and type(self).value is MacAccessibility.value and "value" not in self.__dict__
+
+    def values(self, element, names):
+        """Fetch multiple AX attributes in one Mach IPC round-trip, falling back to single reads."""
+        if self._can_batch_values():
+            try:
+                code, result = self.ax.AXUIElementCopyMultipleAttributeValues(element, list(names), 0, None)
+                if code == 0 and result is not None and len(result) == len(names):
+                    return {
+                        attr_name: (None if self._is_ax_error_value(raw_val) else raw_val)
+                        for attr_name, raw_val in zip(names, result)
+                    }
+            except Exception:
+                pass
+        return {attr_name: self.value(element, attr_name) for attr_name in names}
+
+    def _bounds_from_values(self, position, size):
         if position is None or size is None:
             return None
         try:
@@ -1599,14 +2052,23 @@ class MacAccessibility:
             return None
         return box(coordinates.x, coordinates.y, dimensions.width, dimensions.height)
 
-    def string(self, element, attribute, limit):
-        value = self.value(element, attribute)
+    def bounds(self, element):
+        if self._can_batch_values():
+            vals = self.values(element, ("AXPosition", "AXSize"))
+            return self._bounds_from_values(vals["AXPosition"], vals["AXSize"])
+        return self._bounds_from_values(self.value(element, "AXPosition"), self.value(element, "AXSize"))
+
+    @staticmethod
+    def _string_from_value(value, attribute, limit):
         if isinstance(value, str):
             return value[:limit]
         # PyObjC hands NSNumber back as an int or float subclass, so an exact type check would miss it (#49).
         if attribute == "AXValue" and isinstance(value, (int, float)):
             return str(int(value) if isinstance(value, bool) else value)[:limit]
         return ""
+
+    def string(self, element, attribute, limit):
+        return self._string_from_value(self.value(element, attribute), attribute, limit)
 
     def _element_seen(self, item, seen_buckets):
         """Deduplicate AXUIElementRef instances across AXChildren/AXVisibleChildren/AXContents.
@@ -1728,25 +2190,60 @@ class MacAccessibility:
             nodes = []
             truncated = False
             popup_or_root_roles = ("window", "sheet", "dialog", "popover", "menu", "menuitem")
+            use_batch = self._can_batch_values()
+            use_batch_bounds = use_batch and type(self).bounds is MacAccessibility.bounds and "bounds" not in self.__dict__
+            base_attrs = (
+                "AXRole", "AXSubrole", "AXPosition", "AXSize", "AXEnabled", "AXHidden",
+                "AXTitle", "AXDescription", "AXHelp", "AXValue", "AXIdentifier",
+                "AXChildren", "AXVisibleChildren", "AXContents",
+            )
+            menu_attrs = base_attrs + ("AXSelected",)
             try:
                 while (queue or pending_roots) and len(nodes) < limit and time.monotonic() < deadline:
                     if not queue:
                         queue.append(pending_roots.popleft())
                     parent_id, key, item, clip_rect = queue.popleft()
-                    role = self.string(item, "AXRole", 128)
+                    in_menu_bar = key == "m" or key.startswith("m.")
+                    if use_batch:
+                        attrs = self.values(item, menu_attrs if in_menu_bar else base_attrs)
+                        role = self._string_from_value(attrs["AXRole"], "AXRole", 128)
+                        subrole = self._string_from_value(attrs["AXSubrole"], "AXSubrole", 128)
+                        secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
+                        raw_bounds = (
+                            self._bounds_from_values(attrs["AXPosition"], attrs["AXSize"])
+                            if use_batch_bounds else self.bounds(item)
+                        )
+                        enabled = attrs["AXEnabled"]
+                        explicit_hidden = bool(attrs["AXHidden"])
+                        if secure:
+                            name = ""
+                            text = ""
+                            aid = ""
+                        else:
+                            name = (
+                                self._string_from_value(attrs["AXTitle"], "AXTitle", 512)
+                                or self._string_from_value(attrs["AXDescription"], "AXDescription", 512)
+                                or self._string_from_value(attrs["AXHelp"], "AXHelp", 512)
+                            )
+                            text = self._string_from_value(attrs["AXValue"], "AXValue", 2048)
+                            aid = self._string_from_value(attrs["AXIdentifier"], "AXIdentifier", 256)
+                    else:
+                        attrs = None
+                        role = self.string(item, "AXRole", 128)
+                        subrole = self.string(item, "AXSubrole", 128)
+                        secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
+                        raw_bounds = self.bounds(item)
+                        enabled = self.value(item, "AXEnabled")
+                        explicit_hidden = bool(self.value(item, "AXHidden"))
+                        name = "" if secure else (
+                            self.string(item, "AXTitle", 512)
+                            or self.string(item, "AXDescription", 512)
+                            or self.string(item, "AXHelp", 512)
+                        )
+                        text = "" if secure else self.string(item, "AXValue", 2048)
+                        aid = "" if secure else self.string(item, "AXIdentifier", 256)
                     role_norm = role.removeprefix("AX").lower()
-                    subrole = self.string(item, "AXSubrole", 128)
-                    secure = role == "AXSecureTextField" or subrole == "AXSecureTextField"
-                    raw_bounds = self.bounds(item)
-                    enabled = self.value(item, "AXEnabled")
-                    explicit_hidden = bool(self.value(item, "AXHidden"))
                     node_id = f"mac:{pid}:{key}"
-                    name = "" if secure else (
-                        self.string(item, "AXTitle", 512)
-                        or self.string(item, "AXDescription", 512)
-                        or self.string(item, "AXHelp", 512)
-                    )
-                    text = "" if secure else self.string(item, "AXValue", 2048)
 
                     clipped_bounds = raw_bounds
                     offscreen = False
@@ -1783,12 +2280,21 @@ class MacAccessibility:
                         node["offscreen"] = True
                     if owner_app:
                         node["owner_app"] = owner_app
-                    if not secure:
-                        aid = self.string(item, "AXIdentifier", 256)
-                        if aid:
-                            node["resource_id"] = aid
-                            node["accessibility_id"] = aid
-                    if role == "AXWindow" and (subrole == "AXSystemDialog" or self.value(item, "AXModal")):
+                    if aid:
+                        node["resource_id"] = aid
+                        node["accessibility_id"] = aid
+                    extra_attrs = None
+                    if use_batch and not secure:
+                        if role == "AXWindow":
+                            extra_attrs = self.values(
+                                item, ("AXSheets",) if subrole == "AXSystemDialog" else ("AXModal", "AXSheets")
+                            )
+                        elif role == "AXApplication":
+                            extra_attrs = self.values(item, ("AXSheets", "AXWindows"))
+                    if role == "AXWindow" and (
+                        subrole == "AXSystemDialog"
+                        or (bool(extra_attrs.get("AXModal")) if extra_attrs is not None else bool(self.value(item, "AXModal")))
+                    ):
                         # An NSAlert or app-modal panel: alert.present reads this (macOS report D10).
                         node["properties"] = {"modal": True}
                     if secure:
@@ -1816,12 +2322,36 @@ class MacAccessibility:
                         elif role_norm == "scrollarea":
                             child_clip = self._intersect_rects(clip_rect, own_rect)
 
-                    in_menu_bar = key == "m" or key.startswith("m.")
-                    if in_menu_bar and role in ("AXMenuBarItem", "AXMenuItem") and not self.value(item, "AXSelected"):
+                    menu_selected = (
+                        bool(attrs.get("AXSelected")) if attrs is not None else bool(self.value(item, "AXSelected"))
+                    ) if (in_menu_bar and role in ("AXMenuBarItem", "AXMenuItem")) else True
+                    if in_menu_bar and role in ("AXMenuBarItem", "AXMenuItem") and not menu_selected:
                         # A closed menu: its items exist in AX but are not on screen.
                         raw_children = ()
                     elif not secure:
-                        raw_children = self._iter_children(item, role)
+                        if attrs is not None:
+                            raw_children = []
+                            for rel in ("AXChildren", "AXVisibleChildren", "AXContents"):
+                                vals = attrs.get(rel)
+                                if isinstance(vals, (list, tuple)):
+                                    raw_children.extend(vals)
+                                elif vals is not None:
+                                    try:
+                                        raw_children.extend(list(vals))
+                                    except TypeError:
+                                        pass
+                            if extra_attrs is not None:
+                                for rel in ("AXSheets", "AXWindows"):
+                                    vals = extra_attrs.get(rel)
+                                    if isinstance(vals, (list, tuple)):
+                                        raw_children.extend(vals)
+                                    elif vals is not None:
+                                        try:
+                                            raw_children.extend(list(vals))
+                                        except TypeError:
+                                            pass
+                        else:
+                            raw_children = self._iter_children(item, role)
                     else:
                         raw_children = ()
                     if raw_children:
@@ -1961,24 +2491,48 @@ class MacAccessibility:
                         candidate_pids.append(pid)
             except Exception:
                 pass
+            use_batch = self._can_batch_values()
+            use_batch_bounds = use_batch and type(self).bounds is MacAccessibility.bounds and "bounds" not in self.__dict__
+            win_attrs = ("AXRole", "AXTitle", "AXPosition", "AXSize", "AXModal", "AXSheets", "AXChildren")
             for pid in candidate_pids:
                 if time.monotonic() >= deadline or len(result) >= 100:
                     break
+                owner = None
                 for window in self.value(self.app(pid), "AXWindows") or ():
                     if time.monotonic() >= deadline or len(result) >= 100:
                         break
-                    role = self.value(window, "AXRole")
-                    if role is not None and role != "AXWindow":
-                        continue
+                    if use_batch:
+                        wvals = self.values(window, win_attrs)
+                        role = wvals["AXRole"]
+                        if role is not None and role != "AXWindow":
+                            continue
+                        sheets = wvals["AXSheets"] or ()
+                        wchildren = wvals["AXChildren"] or ()
+                        title = self._string_from_value(wvals["AXTitle"], "AXTitle", 512)
+                        wbounds = (
+                            self._bounds_from_values(wvals["AXPosition"], wvals["AXSize"])
+                            if use_batch_bounds else self.bounds(window)
+                        )
+                        modal = bool(wvals["AXModal"])
+                    else:
+                        role = self.value(window, "AXRole")
+                        if role is not None and role != "AXWindow":
+                            continue
+                        sheets = self.value(window, "AXSheets") or ()
+                        wchildren = self.value(window, "AXChildren") or ()
+                        title = self.string(window, "AXTitle", 512)
+                        wbounds = self.bounds(window)
+                        modal = bool(self.value(window, "AXModal"))
                     identifier = f"mac:{pid}:{hash(window) & 0xffffffffffffffff:x}"
                     self.known_windows[identifier] = (pid, window)
-                    sheets = self.value(window, "AXSheets") or ()
                     has_sheet = len(sheets) > 0 or any(
-                        self.value(child, "AXRole") == "AXSheet" for child in (self.value(window, "AXChildren") or ()))
+                        self.value(child, "AXRole") == "AXSheet" for child in wchildren)
+                    if owner is None:
+                        owner = self.process_name(pid)
                     result.append({
-                        "id": identifier, "process_id": pid, "title": self.string(window, "AXTitle", 512),
-                        "bounds": self.bounds(window), "owner_app": self.process_name(pid),
-                        "modal": bool(self.value(window, "AXModal")),
+                        "id": identifier, "process_id": pid, "title": title,
+                        "bounds": wbounds, "owner_app": owner,
+                        "modal": modal,
                         # A sheet blocks its window: close and input wait for the sheet (macOS D11).
                         "blocked": has_sheet,
                     })
