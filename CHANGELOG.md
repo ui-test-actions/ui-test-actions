@@ -2,6 +2,38 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.6.0] - 2026-12-18
+
+Multi-wave performance optimization campaign across all 5 OS platform drivers, physical iOS live capture, Android artifact caching, snapshot diffing, session-group orchestration, and CLI/SDK cold-start paths—with full defensive fallbacks and byte-identical semantic parity.
+
+### Added
+- **Remote Physical iOS Live View (`ios_physical_driver.py`, `ios_native_driver.py`):**
+  - Implemented `RemotePhysicalIosDriver.live_capture()` with strict `exclusive: True` session-lock serialization (`min_interval: 0.5 s`, `duty: 0.25`) so live frames never contend with automation over `UserspaceRsdTunnel`.
+  - In `hybrid` mode, fetches runner-scaled JPEGs over Keep-Alive (`~30–70 KB`). In `native` mode (or hybrid fallback), reuses a warm CoreDevice `ScreenCaptureService` handle and negotiates JPEG when supported (falling back cleanly to PNG).
+- **In-Process Linux X11 Driver (`x11_native.py`):**
+  - Added pure-stdlib `ctypes` bindings for `libX11` + `libXtst` (`XTestFakeMotionEvent`, `XTestFakeButtonEvent`, `XTestFakeKeyEvent`, `XQueryPointer`, `_NET_ACTIVE_WINDOW`) and `libXext` MIT-SHM (`XShmGetImage`), with automatic fallback to `xdotool` / `ImageGrab` when `DISPLAY` or X extensions are absent (and shifted punctuation keysyms delegated to `xdotool`).
+
+### Performance (All Platforms)
+- **macOS Accessibility (`desktop_driver.py`):** Batches per-node Mach IPC calls via `AXUIElementCopyMultipleAttributeValues` in `MacAccessibility.tree()` and `windows()` (reducing ~14–16 Mach IPC calls/node down to 1, filtering `kAXValueAXErrorType` sentinels, preserving secure-field redaction, and falling back to single-attribute reads on error).
+- **Windows UIA (`desktop_driver.py`):** Added compiled C# 5.0 `UitaTreeWalker` inside the persistent worker using `System.Windows.Automation.CacheRequest` (`TreeScope.Element | TreeScope.Children`) and direct C# JSON serialization (preserving Win32/MSAA/`UitaMsaa` and task-dialog parity, invoked via `-ExecutionPolicy Bypass -File` temp scripts cleaned up on `close()` with automatic PowerShell fallback).
+- **Physical iOS (`ios_native_driver.py`):** Reuses a warm `ScreenCaptureService` handle serialized under `asyncio.Lock` with transparent reconnect on XPC stream drop, plus pure-stdlib `jpeg_dimensions` / `image_dimensions` header parsing.
+- **Android (`mobile.py`, `mobile_driver.py`):**
+  - `Android.capture()` on local emulators grabs raw framebuffers via `adb exec-out screencap` and encodes PNG on the host with `compress_level=1` (skipping slow guest-side software zlib compression; falls back cleanly to `screencap -p` on physical devices or unexpected headers).
+  - Caches compiled `AndroidAccessibilityDaemon` APK, `AndroidIme` APK, `AndroidTouch` DEX, and a reusable debug RSA keystore on disk keyed by source + Android SDK/build-tools SHA-256, and skips `adb install` for `AndroidAccessibilityDaemon` when the matching APK SHA-256 is already installed on-device.
+- **Linux Desktop (`x11_native.py`, `desktop_driver.py`, `session.py`):**
+  - Live `Xvfb` benchmarks: pointer move **352× faster** (`2.98 ms` → `0.008 ms`), cursor query **119× faster** (`3.35 ms` → `0.028 ms`), `1280×800` MIT-SHM frame grab **`0.58 ms/frame`**.
+  - Real GitHub Actions `ubuntu-24.04` live-view benchmark: **47.7% lower capture CPU time** (`1,815.2 ms` → `949.8 ms` across 376 frames).
+- **macOS iOS Simulator (`ios_axe.py`):** Streams `xcrun simctl io <udid> screenshot --type=... -` directly from stdout in `capture()` and `live_capture()` (eliminating temp-directory disk I/O with automatic temp-file fallback), plus tighter orientation-settlement polling.
+- **Linux `x86sim` (`ios_x86sim.py`):** Uses `/dev/shm` tmpfs for transient screenshot files on Linux, caches `SIMULATOR_UDID`, and skips redundant `os.environ` copying when `X86SIM_OCR=0` is already set.
+- **Snapshot diffing & JSON serialization (`snapshot_engine.py`, `automation.py`, `session.py`, `agent.py`):**
+  - Single-pass `_index_for_diff_with_cmp`, C-comparable unchanged-node tuple skip, O(M + K) bucketed positional pairing, bounded LRU diff-index cache, shared cleaned label cache into `build_compact_snapshot`, and O(1) `SnapshotHistory.resolve_ref` — **4.36× faster** steady-state 1,200-node `diff_snapshots` (`75 ms` → `17.2 ms`) with byte-identical v4.5.4 SHA-256 golden parity.
+  - Eliminated double `json.dumps()` serialization on `/v2` command responses by reusing the compact UTF-8 bytes computed for `RESPONSE_LIMIT` validation.
+- **Cold-start, adaptive waits & session groups (`session.py`, `automation.py`, `session_group.py`, `ui.py`, `ui_sdk.py`, `agent.py`):**
+  - `pip_install()` short-circuits via `importlib.metadata` when pinned package versions are already installed, installing only missing packages.
+  - Replaced unconditional `150 ms` post-action sleeps in `element.toggle` and `element.adjust` with a `30 ms` fast check + `120 ms` fallback only when the UI has not yet updated.
+  - Lazy CLI/SDK imports cut `import ui` cold-start p50 by **2.37×** (`97.5 ms` → `41.2 ms`).
+  - `SessionGroupManager` polls all seats concurrently every `50 ms` (failing fast if any seat exits early) and drains/terminates seats concurrently within a single shared `stop_all()` grace window.
+
 ## [v5.5.0] - 2026-12-17
 
 iOS on Linux (`ios-backend: x86sim`) input/rotation/scroll/keyboard/`resource_id` parity (#140, #142) and cross-platform performance optimizations across all desktop and mobile drivers.
