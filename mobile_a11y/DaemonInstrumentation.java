@@ -3,6 +3,7 @@ package dev.uitest.a11ydaemon;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
+import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.net.Credentials;
 import android.net.LocalServerSocket;
@@ -10,6 +11,7 @@ import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -18,6 +20,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.lang.reflect.Method;
@@ -298,6 +301,12 @@ public final class DaemonInstrumentation extends Instrumentation {
         if ("key".equals(cmd)) {
             return handleKey(parts);
         }
+        if ("set_text".equals(cmd)) {
+            return handleSetText(parts);
+        }
+        if ("screenshot".equals(cmd)) {
+            return handleScreenshot(parts);
+        }
         if ("snapshot".equals(cmd)) {
             boolean forceRefresh = false;
             boolean includeHidden = true;
@@ -335,6 +344,135 @@ public final class DaemonInstrumentation extends Instrumentation {
         cachedSeq = -1L;
         cachedJson = null;
         eventSeq.incrementAndGet();
+    }
+
+    private String handleSetText(String[] parts) {
+        String b64 = "";
+        boolean replace = true;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("b64=")) {
+                b64 = arg.substring(4);
+            } else if (arg.startsWith("replace=")) {
+                replace = !"0".equals(arg.substring(8));
+            }
+        }
+        String text;
+        try {
+            byte[] raw = b64.isEmpty() ? new byte[0] : Base64.decode(b64, Base64.DEFAULT);
+            text = new String(raw, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return "{\"ok\":false,\"error\":\"invalid_base64\"}";
+        }
+        UiAutomation ua = this.automation;
+        if (ua == null) {
+            return "{\"ok\":false,\"error\":\"no_automation\"}";
+        }
+        AccessibilityNodeInfo focused = null;
+        try {
+            focused = ua.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            if (focused == null) {
+                return "{\"ok\":false,\"error\":\"no_focused_input\"}";
+            }
+            if (!focused.isEditable()) {
+                return "{\"ok\":false,\"error\":\"not_editable\"}";
+            }
+            String desired = text;
+            if (!replace) {
+                if (focused.isPassword()) {
+                    return "{\"ok\":false,\"error\":\"append_password_unsupported\"}";
+                }
+                CharSequence cur = focused.getText();
+                boolean showingHint = Build.VERSION.SDK_INT >= 26 && focused.isShowingHintText();
+                String existing = (cur != null && !showingHint) ? cur.toString() : "";
+                desired = existing + text;
+            }
+            Bundle args = new Bundle();
+            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, desired);
+            boolean applied = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+            if (!applied) {
+                return "{\"ok\":false,\"error\":\"set_text_rejected\"}";
+            }
+            markMutated();
+            return "{\"ok\":true,\"applied\":true,\"length\":" + desired.length() + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"set_text_exception\"}";
+        } finally {
+            if (focused != null) {
+                try {
+                    focused.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private String handleScreenshot(String[] parts) {
+        String fmt = "png";
+        int quality = 75;
+        int maxEdge = 0;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("fmt=")) {
+                fmt = arg.substring(4);
+            } else if (arg.startsWith("quality=")) {
+                quality = Math.max(10, Math.min(100, parseInt(arg.substring(8), 75)));
+            } else if (arg.startsWith("max_edge=")) {
+                maxEdge = Math.max(0, Math.min(4096, parseInt(arg.substring(9), 0)));
+            }
+        }
+        UiAutomation ua = this.automation;
+        if (ua == null) {
+            return "{\"ok\":false,\"error\":\"no_automation\"}";
+        }
+        Bitmap bmp = null;
+        Bitmap scaled = null;
+        try {
+            bmp = ua.takeScreenshot();
+            if (bmp == null) {
+                return "{\"ok\":false,\"error\":\"screenshot_unavailable\"}";
+            }
+            Bitmap outBmp = bmp;
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            if (maxEdge > 0 && Math.max(w, h) > maxEdge) {
+                float ratio = (float) maxEdge / (float) Math.max(w, h);
+                int nw = Math.max(1, Math.round(w * ratio));
+                int nh = Math.max(1, Math.round(h * ratio));
+                scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                outBmp = scaled;
+                w = nw;
+                h = nh;
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(65536);
+            boolean useJpeg = "jpeg".equalsIgnoreCase(fmt) || "jpg".equalsIgnoreCase(fmt);
+            Bitmap.CompressFormat compressFmt = useJpeg ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG;
+            if (!outBmp.compress(compressFmt, useJpeg ? quality : 100, baos)) {
+                return "{\"ok\":false,\"error\":\"compress_failed\"}";
+            }
+            String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+            StringBuilder sb = new StringBuilder(b64.length() + 96);
+            sb.append("{\"ok\":true,\"fmt\":\"").append(useJpeg ? "jpeg" : "png")
+                    .append("\",\"width\":").append(w)
+                    .append(",\"height\":").append(h)
+                    .append(",\"data\":\"").append(b64).append("\"}");
+            return sb.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"screenshot_exception\"}";
+        } finally {
+            if (scaled != null && scaled != bmp) {
+                try {
+                    scaled.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (bmp != null) {
+                try {
+                    bmp.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private String handleTap(String[] parts) {

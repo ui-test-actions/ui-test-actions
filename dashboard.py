@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 from tempfile import mkdtemp
 from threading import Lock
 from urllib.parse import urlsplit
@@ -121,15 +122,21 @@ class Dashboard:
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def setup(self):
         self.request.settimeout(20)
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         super().setup()
 
     def log_message(self, *_args):
         pass
 
     def reply(self, status, value, kind="application/json"):
-        payload = json.dumps(value, ensure_ascii=False).encode() if kind == "application/json" else value
+        payload = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode() if kind == "application/json" else value
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
@@ -293,6 +300,7 @@ class Handler(BaseHTTPRequestHandler):
 def create_server(group, history, port=0):
     dashboard = Dashboard(group, history)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
     server.dashboard = dashboard
     return server
 

@@ -113,6 +113,7 @@ class X11Session:
         self._shm_info = None
         self._shm_size = (0, 0)
         self._shm_byte_size = 0
+        self._keysym_cache: dict[str, int | None] = {}
         self._net_active_window = x11.XInternAtom(display, b"_NET_ACTIVE_WINDOW", 0)
 
     @classmethod
@@ -331,16 +332,20 @@ class X11Session:
                 return False
             keycodes: list[int] = []
             for name in keysym_names:
-                ks = self._x11.XStringToKeysym(name.encode("ascii"))
-                if not ks:
-                    return False
-                kc = int(self._x11.XKeysymToKeycode(self._display, ks))
+                if name in self._keysym_cache:
+                    kc = self._keysym_cache[name]
+                else:
+                    ks = self._x11.XStringToKeysym(name.encode("ascii"))
+                    kc = int(self._x11.XKeysymToKeycode(self._display, ks)) if ks else 0
+                    # Verify level-0 keysym matches so shifted punctuation (e.g. 'plus', 'colon')
+                    # never types its unshifted sibling; let xdotool handle shifted keysyms.
+                    if kc:
+                        level0 = int(self._x11.XkbKeycodeToKeysym(self._display, kc, 0, 0))
+                        if level0 != int(ks):
+                            kc = 0
+                    self._keysym_cache[name] = kc or None
+                    kc = self._keysym_cache[name]
                 if not kc:
-                    return False
-                # Verify level-0 keysym matches so shifted punctuation (e.g. 'plus', 'colon')
-                # never types its unshifted sibling; let xdotool handle shifted keysyms.
-                level0 = int(self._x11.XkbKeycodeToKeysym(self._display, kc, 0, 0))
-                if level0 != int(ks):
                     return False
                 keycodes.append(kc)
             pressed: list[int] = []

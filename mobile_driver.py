@@ -13,7 +13,9 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -103,6 +105,46 @@ def _run(*args, stdin=None, timeout=20):
         raise subprocess.TimeoutExpired(Path(args[0]).name, error.timeout) from None
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"{Path(args[0]).name} returned exit code {error.returncode}") from None
+
+
+_DEFAULT_RUN = _run
+_SIMCTL_CACHE = {}
+_SIMCTL_CACHE_LOCK = threading.Lock()
+
+
+def _simctl_argv():
+    """Return direct cached simctl binary path on macOS to skip `xcrun` shim overhead.
+
+    Keyed by `DEVELOPER_DIR` so Xcode switches invalidate automatically. Falls back to
+    `("xcrun", "simctl")` whenever `_run` is mocked, non-macOS, disabled via
+    `UI_TEST_SIMCTL_DIRECT=0`, or `xcrun --find simctl` fails.
+    """
+    if _run is not _DEFAULT_RUN or sys.platform != "darwin":
+        return ("xcrun", "simctl")
+    if os.environ.get("UI_TEST_SIMCTL_DIRECT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return ("xcrun", "simctl")
+    key = os.environ.get("DEVELOPER_DIR", "")
+    with _SIMCTL_CACHE_LOCK:
+        cached = _SIMCTL_CACHE.get(key)
+        if cached is not None:
+            return cached
+    resolved = ("xcrun", "simctl")
+    try:
+        proc = subprocess.run(
+            ["xcrun", "--find", "simctl"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        candidate = (proc.stdout or "").strip()
+        if proc.returncode == 0 and candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            resolved = (candidate,)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    with _SIMCTL_CACHE_LOCK:
+        _SIMCTL_CACHE[key] = resolved
+    return resolved
 
 
 def _utf8(text):
@@ -744,7 +786,9 @@ class AndroidAccessibilityDaemon:
         self._rfile = self._wfile = self._sock = None
 
     def _send(self, command_line: str, timeout: float = 10.0) -> dict:
-        mutates_input = command_line.partition(" ")[0] in ("tap", "swipe", "key")
+        op = command_line.partition(" ")[0]
+        mutates_input = op in ("tap", "swipe", "key")
+        non_idempotent = mutates_input or op == "set_text"
         last_err = None
         for attempt in range(2):
             sent = False
@@ -770,7 +814,7 @@ class AndroidAccessibilityDaemon:
                         "action_outcome_unknown", "Android input was sent but its outcome could not be confirmed.",
                         503, retryable=False,
                     ) from None
-                if attempt == 0 and self.proc and self.proc.poll() is None:
+                if attempt == 0 and not (non_idempotent and sent) and self.proc and self.proc.poll() is None:
                     continue
                 raise
         raise RuntimeError(str(last_err))
@@ -828,6 +872,25 @@ class AndroidAccessibilityDaemon:
         if meta:
             parts.append(f"meta={int(meta)}")
         return self._send(" ".join(parts), timeout=4.0)
+
+    def set_text(self, text: str, *, replace: bool = True) -> dict:
+        encoded = base64.b64encode(_utf8(text)).decode("ascii")
+        return self._send(f"set_text b64={encoded} replace={1 if replace else 0}", timeout=5.0)
+
+    def screenshot(self, *, fmt: str = "png", quality: int = 75, max_edge: int = 0) -> bytes | None:
+        resp = self._send(
+            f"screenshot fmt={fmt} quality={int(quality)} max_edge={int(max_edge)}",
+            timeout=8.0,
+        )
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            return None
+        raw_b64 = resp.get("data")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            return None
+        try:
+            return base64.b64decode(raw_b64, validate=True)
+        except ValueError:
+            return None
 
     def close(self):
         try:
@@ -1096,6 +1159,10 @@ class MobileDriver:
                         daemon.close()
                     else:
                         self.a11y_daemon = daemon
+                        try:
+                            legacy.daemon = daemon
+                        except Exception:
+                            pass
         else:
             requested = os.environ.get("UI_TEST_DEVICE", "")
             if checked_ios_device:
@@ -1111,7 +1178,7 @@ class MobileDriver:
                     self.device = requested
                     self.is_physical_ios = True
             else:
-                booted = json.loads(_run("xcrun", "simctl", "list", "devices", "booted", "-j", timeout=40))
+                booted = json.loads(_run(*_simctl_argv(), "list", "devices", "booted", "-j", timeout=40))
                 available = [
                     item["udid"] for runtime, devices in booted["devices"].items()
                     if ".iOS-" in runtime for item in devices if item["state"] == "Booted"
@@ -1184,10 +1251,31 @@ class MobileDriver:
 
     def shell(self, *args, timeout=20):
         # adb passes this command to a remote POSIX shell.
-        return self.adb("shell", " ".join(quote(item) for item in args), timeout=timeout)
+        cmd = " ".join(quote(item) for item in args)
+        if (
+            _run is _DEFAULT_RUN
+            and type(self).adb is MobileDriver.adb
+            and "adb" not in self.__dict__
+            and getattr(self, "legacy", None) is not None
+            and isinstance(getattr(self.legacy, "adb", None), (list, tuple))
+            and len(self.legacy.adb) >= 3
+            and self.legacy.adb[0] == "adb"
+        ):
+            try:
+                import adb_wire
+                rc, stdout, _ = adb_wire.shell_v2(self.legacy.adb[-1], cmd, timeout=timeout)
+            except TimeoutError:
+                raise subprocess.TimeoutExpired("adb", timeout) from None
+            except Exception:
+                pass
+            else:
+                if rc != 0:
+                    raise RuntimeError(f"adb returned exit code {rc}")
+                return stdout
+        return self.adb("shell", cmd, timeout=timeout)
 
     def simctl(self, command, *args, stdin=None, timeout=20):
-        return _run("xcrun", "simctl", command, self.device, *args, stdin=stdin, timeout=timeout)
+        return _run(*_simctl_argv(), command, self.device, *args, stdin=stdin, timeout=timeout)
 
     def _ios_simulator_biometric(self, params):
         """Control macOS iOS Simulator Face ID / Touch ID via notifyutil (simulator-only, #89)."""
@@ -1312,14 +1400,36 @@ class MobileDriver:
             retryable=False,
         )
 
+    def _try_daemon_set_text(self, text, *, replace=True):
+        """Fast in-process Android ACTION_SET_TEXT via the warm Accessibility daemon (~15 ms vs ~300 ms am broadcast)."""
+        daemon = getattr(self, "a11y_daemon", None)
+        if self.target != "android" or daemon is None:
+            return False
+        if os.environ.get("UI_TEST_ANDROID_DAEMON_TEXT", "1") == "0":
+            return False
+        try:
+            res = daemon.set_text(text, replace=replace)
+            return bool(isinstance(res, dict) and res.get("ok") and res.get("applied"))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     def _text(self, params, *, force_replace=False):
         entry = params["text"]
         replace = True if force_replace else bool(params.get("replace"))
-        if self.ime:
-            target = params.get("_target_resource_id") if self.target == "android" else None
+        if self.target == "android":
+            target = params.get("_target_resource_id")
             verify = target is not None and not params.get("_sensitive") and params.get("verify_text", True) is not False
             before = self._android_field_values() if verify else None
-            self.ime.execute("text.replace" if replace else "text.insert", entry)
+            applied_via_daemon = self._try_daemon_set_text(entry, replace=replace)
+            if not applied_via_daemon:
+                if self.ime:
+                    self.ime.execute("text.replace" if replace else "text.insert", entry)
+                else:
+                    raise CommandError(
+                        "unsupported_command",
+                        "Android text entry requires the accessibility daemon or temporary test IME.",
+                        422,
+                    )
             if not verify:
                 return {}
             try:
@@ -1336,10 +1446,12 @@ class MobileDriver:
         return {}
 
     def _text_clear(self):
-        if self.ime:
-            self.ime.execute("text.clear")
-            return {"cleared": True}
         if self.target == "android":
+            if self._try_daemon_set_text("", replace=True):
+                return {"cleared": True, "method": "a11y_daemon"}
+            if self.ime:
+                self.ime.execute("text.clear")
+                return {"cleared": True}
             self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
             self.shell("input", "keyevent", "KEYCODE_DEL")
             return {"cleared": True}
@@ -2035,7 +2147,7 @@ class MobileDriver:
         args.extend((self.device, identifier))
         if locale:
             args.extend(("-AppleLanguages", f'("{locale}")', "-AppleLocale", locale.replace("-", "_")))
-        _run("xcrun", "simctl", "launch", *args)
+        _run(*_simctl_argv(), "launch", *args)
 
     def _ios_app(self, command, identifier, params=None):
         params = params or {}
@@ -2240,6 +2352,8 @@ class MobileDriver:
     def close(self):
         self.environment.close()
         if self.target == "android":
+            if getattr(self, "legacy", None) is not None and hasattr(self.legacy, "daemon"):
+                self.legacy.daemon = None
             try:
                 if self.a11y_daemon:
                     self.a11y_daemon.close()

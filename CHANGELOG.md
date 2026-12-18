@@ -2,6 +2,44 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.7.0] - 2026-12-18
+
+Round 2 systems-level optimization campaign across Android wire transport & daemon, Linux AT-SPI2, Windows & macOS native screen capture, binary WebSocket live view with multi-tile dirty rects & WebP, iOS Simulator/XCTest runner, direct `http.client` pooling, `/v2/batch` snapshot reuse, settling/selector engines, and automated CI performance & IPC invariant gates.
+
+### Added
+- **Live View Binary WebSocket Push, Multi-Tile Dirty Rects & Opt-In WebP (`live.py`, `session.py`, `client.html`, `dashboard_assets/live.js`, `dashboard_assets/dashboard.js`):**
+  - Pure-stdlib RFC 6455 binary WebSocket endpoint (`GET /v2/live/ws`) authenticated with single-use 15 s tickets minted via Bearer-protected `POST /v2/live/ws-ticket` (keeping raw session tokens out of URLs), using client ACK windowing (`WS_MAX_IN_FLIGHT = 2`) to eliminate frame queue buildup over high-RTT tunnels, with automatic fallback to HTTP long-poll (`/v2/live/frame`).
+  - Disjoint multi-tile dirty-rect encoding (`kind: "tiles"`, `tiles=1`) coalescing an 8×8 grid into 2–12 TILE-aligned strips when a single union bounding box would exceed `DELTA_MAX_AREA`, plus opt-in WebP (`codec=webp`, `method=0`) when Pillow's WebP codec is available, and a zero-allocation `previous == small` static-screen fast path.
+  - Verified end-to-end in headless Chrome across `ubuntu-24.04`, `windows-2025`, and `macos-15`.
+- **Direct Android ADB Wire Protocol (`adb_wire.py`):**
+  - Pure-stdlib TCP client speaking the ADB server wire protocol (`127.0.0.1:5037`, honoring `ADB_SERVER_SOCKET` and `ANDROID_ADB_SERVER_PORT`, opt-out via `UI_TEST_ADB_WIRE=0`) for `exec-out` and `shell,v2` — eliminating per-command `adb` CLI subprocess forks (**`0.113 ms`** p50 wire round-trip vs `0.916 ms` minimal subprocess fork, **8.1× faster**) with transparent fallback to the `adb` binary when server bootstrap/auth is needed.
+- **Persistent Win32 Native Screen Capture (`win32_capture.py`, `session.py`):**
+  - In-process `ctypes` Win32 `BitBlt(SRCCOPY | CAPTUREBLT)` into a reusable top-down 32-bit BGRX `CreateDIBSection` (automatically reallocating on resolution change, opt-out via `UI_TEST_WIN32_NATIVE_CAPTURE=0`, falling back transparently to `PIL.ImageGrab.grab()`).
+- **Automated CI Performance & IPC Invariant Gates (`tests/test_performance_gates.py`, `tests/test_round2_systems_optimizations.py`):**
+  - Deterministic call-count & import invariants (zero eager `urllib.request` load in `agent.py`, `/v2/batch` read-only tree reuse call count, AT-SPI2 interface query pruning) plus calibrated micro-benchmark regression budgets enforced across Ubuntu, Windows, and macOS CI.
+
+### Performance (All Platforms)
+- **Android In-Daemon Text & Screenshots (`mobile_a11y/DaemonInstrumentation.java`, `mobile_driver.py`, `mobile.py`):**
+  - Added `set_text` (`ACTION_SET_TEXT`, Base64 UTF-8 payload, no text logged, automatic fallback to `AndroidIme`) and `screenshot` (`UiAutomation.takeScreenshot()` with optional on-device scaling and JPEG/PNG compression, automatic fallback to raw/PNG `screencap`) over the warm `TCP_NODELAY` daemon socket.
+- **Linux AT-SPI2 Bulk D-Bus Cache (`desktop_driver.py`):**
+  - Enables `set_cache_mask(Atspi.Cache.ALL)` on the desktop root and prunes unneeded D-Bus `queryAction()` / `queryComponent()` / `queryText()` calls via `get_interfaces()`, checking visibility before `getExtents()`.
+- **macOS Desktop Hardware-Scaled Capture (`session.py`):**
+  - `Desktop.quartz_frame()` downscales Retina frames in CoreGraphics (`CGBitmapContextCreate` + `CGContextDrawImage`) before copying pixel bytes into Python, with `CGWindowListCreateImage` fallback for macOS 15+/26+. Real `macos-15` CI `measure`: single-viewer frame latency p50 **`18.7 ms` → `15.7 ms`** (`-16.0%`), command p50 **`2.4 ms` → `1.5 ms`** (`-37.5%`).
+- **macOS iOS Simulator & On-Device `UitaXCTestRunner.swift` (`mobile_driver.py`, `ios_axe.py`, `ios_xctest/RunnerTests/UitaXCTestRunner.swift`):**
+  - Caches the resolved `simctl` binary path (`xcrun --find simctl`, keyed by `DEVELOPER_DIR`, opt-out via `UI_TEST_SIMCTL_DIRECT=0`) to skip `xcrun` shim overhead.
+  - Enabled `TCP_NODELAY` on `NWListener`, cached `XCUIApplication` proxies (`appCache`), wrapped `/snapshot` and `/screenshot` in `autoreleasepool`, switched scaled live screenshots to 8-bit standard range (`preferredRange = .standard`), combined snapshot serialization + node counting into a single pass, and avoided redundant ObjC property reads.
+- **Direct `http.client`, `/v2/batch` Snapshot Reuse, Settling & Deep Sweep (`agent.py`, `automation.py`, `settling.py`, `semantics.py`, `dashboard.py`, `ios_native_driver.py`, `mcp_server.py`):**
+  - Replaced `urllib.request.build_opener` hot path in `agent.py` with `_DirectOpener` over `_KeepAlivePool` (with lazy `NoRedirect` compatibility): **`agent.py` cold import 2.4× faster** (`7.80 ms` → `3.24 ms`, zero `urllib.request` import), loopback HTTP keep-alive **p95 `-38.4%`** (`0.518 ms` → `0.319 ms`).
+  - `/v2/batch` reuses the active tree snapshot across consecutive read-only `element.find` / `element.assert` steps (invalidating immediately on any mutating step and re-checking live before failing an assertion): 5 consecutive batch reads **3.13× faster** (`161.76 ms` / 5 walks → `51.68 ms` / 1 walk).
+  - Single-pass `settling._tree_map` (**1.63× faster**, `3.324 ms` → `2.043 ms` on 500 nodes) + non-relational `target` selector index skip + tighter `25 ms` native-idle poll; inlined `semantics.match_node` string checks (**1.46× faster**, `0.317 ms` → `0.217 ms`).
+  - Enabled HTTP/1.1 keep-alive + `TCP_NODELAY` on `dashboard.py`, `TCP_NODELAY` + 256 KiB pump buffers on `RsdLoopbackForwarder`, and compact JSON on `mcp_server.py`.
+
+### Fixed
+- **Round 1 (`v5.6.0`) Re-Audit Hardening (`session.py`, `snapshot_engine.py`, `x11_native.py`):**
+  - Closed `backend` handles (X11/Win32 capture sessions) cleanly on shutdown even when `backend is not driver`, and initialized `backend = None` before device-isolation reservation.
+  - Added thread-safety locking (`_DIFF_INDEX_CACHE_LOCK`) and `(snapshot_id, len(nodes))` mutation guards to `snapshot_engine._DIFF_INDEX_CACHE`.
+  - Cached X11 `keysym -> keycode` lookups per `X11Session` and guarded `AndroidAccessibilityDaemon` against replaying non-idempotent `set_text` on lost replies.
+
 ## [v5.6.0] - 2026-12-18
 
 Multi-wave performance optimization campaign across all 5 OS platform drivers, physical iOS live capture, Android artifact caching, snapshot diffing, session-group orchestration, and CLI/SDK cold-start paths—with full defensive fallbacks and byte-identical semantic parity.

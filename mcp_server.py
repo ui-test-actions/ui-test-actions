@@ -83,7 +83,7 @@ TOOLS = {
 
 def tool_result(value, *, error=False, content=None):
     if content is None:
-        content = [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}]
+        content = [{"type": "text", "text": json.dumps(value, separators=(",", ":"), ensure_ascii=False)}]
     return {"content": content, "structuredContent": value, "isError": error}
 
 
@@ -261,7 +261,7 @@ class MCP:
             except (ValueError, RecursionError):
                 result = self.error(None, -32700, "Parse error")
             if result is not None:
-                sink.write(json.dumps(result).encode("utf-8") + b"\n")
+                sink.write(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n")
                 sink.flush()
 
 

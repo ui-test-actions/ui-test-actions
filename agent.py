@@ -17,7 +17,6 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 import uuid
 
 
@@ -198,43 +197,42 @@ class _PooledResponse:
         return False
 
 
-class _KeepAliveHandlerMixin:
+class _DirectOpener:
+    """Direct persistent http.client opener eliminating urllib.request.OpenerDirector overhead."""
+
     def __init__(self, pool):
         self._pool = pool
+        self._uita_pool = pool
 
-    def _pooled_open(self, req):
-        parsed = urlsplit(req.full_url)
-        path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
-        method = req.get_method()
-        body = req.data
-        headers = {}
-        for k, v in req.header_items():
-            low = k.lower()
-            if low in ("content-length", "host", "connection"):
-                continue
-            headers[k] = v
-        headers["Connection"] = "keep-alive"
+    def request_direct(self, path, *, body=None, headers=None, timeout=38, url=""):
+        method = "POST" if body is not None else "GET"
+        req_headers = {}
+        if headers:
+            for k, v in headers.items():
+                low = k.lower()
+                if low in ("content-length", "host", "connection"):
+                    continue
+                req_headers[k] = v
+        req_headers["Connection"] = "keep-alive"
         if body is not None:
-            headers["Content-Length"] = str(len(body))
-        timeout = getattr(req, "timeout", None) or 38
+            req_headers["Content-Length"] = str(len(body))
 
         try:
             conn, reused = self._pool.acquire(timeout)
             sent_body = False
             try:
                 try:
-                    conn.request(method, path, body=body, headers=headers)
+                    conn.request(method, path, body=body, headers=req_headers)
                     sent_body = True
+                    resp = conn.getresponse()
                 except (BrokenPipeError, ConnectionResetError, RemoteDisconnected, OSError):
                     self._pool._close_quietly(conn)
                     if reused and (body is None or not sent_body):
                         conn = self._pool._new_connection(timeout)
-                        conn.request(method, path, body=body, headers=headers)
+                        conn.request(method, path, body=body, headers=req_headers)
+                        resp = conn.getresponse()
                     else:
                         raise
-                resp = conn.getresponse()
             except Exception:
                 self._pool._close_quietly(conn)
                 raise
@@ -250,27 +248,50 @@ class _KeepAliveHandlerMixin:
                 self._pool.release(conn)
             else:
                 self._pool._close_quietly(conn)
-            raise HTTPError(req.full_url, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
+            raise HTTPError(url or path, resp.status, resp.reason, resp.headers, io.BytesIO(raw))
 
-        return _PooledResponse(self._pool, conn, resp, url=req.full_url)
+        return _PooledResponse(self._pool, conn, resp, url=url or path)
+
+    def open(self, req, timeout=None):
+        parsed = urlsplit(req.full_url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        headers = dict(req.header_items())
+        eff_timeout = timeout if timeout is not None else (getattr(req, "timeout", None) or 38)
+        return self.request_direct(
+            path,
+            body=req.data,
+            headers=headers,
+            timeout=eff_timeout,
+            url=req.full_url,
+        )
 
 
-class KeepAliveHTTPHandler(_KeepAliveHandlerMixin, HTTPHandler):
-    def __init__(self, pool):
-        HTTPHandler.__init__(self)
-        _KeepAliveHandlerMixin.__init__(self, pool)
+def _build_proxy_opener():
+    from urllib.request import build_opener
 
-    def http_open(self, req):
-        return self._pooled_open(req)
+    return build_opener(_get_no_redirect()())
 
 
-class KeepAliveHTTPSHandler(_KeepAliveHandlerMixin, HTTPSHandler):
-    def __init__(self, pool):
-        HTTPSHandler.__init__(self, context=pool.ssl_context)
-        _KeepAliveHandlerMixin.__init__(self, pool)
+def _get_no_redirect():
+    cls = globals().get("NoRedirect")
+    if cls is None:
+        from urllib.request import HTTPRedirectHandler
 
-    def https_open(self, req):
-        return self._pooled_open(req)
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, request, fp, code, message, headers, newurl):
+                return None
+
+        globals()["NoRedirect"] = NoRedirect
+        cls = NoRedirect
+    return cls
+
+
+def __getattr__(name):
+    if name == "NoRedirect":
+        return _get_no_redirect()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _decompress_bounded(data, limit):
@@ -292,11 +313,6 @@ def _decompress_bounded(data, limit):
             if out.tell() + len(block) > limit:
                 raise ClientError("The response exceeds the client download limit.")
             out.write(block)
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, newurl):
-        return None
 
 
 class ClientError(Exception):
@@ -383,8 +399,20 @@ class Client:
         busy_since = None
         while True:
             try:
-                request = Request(self.origin + path, data=payload, headers=self.headers)
-                with self.opener.open(request, timeout=timeout) as response:
+                if type(self.opener) is _DirectOpener and "open" not in self.opener.__dict__:
+                    response_cm = self.opener.request_direct(
+                        path,
+                        body=payload,
+                        headers=self.headers,
+                        timeout=timeout,
+                        url=self.origin + path,
+                    )
+                else:
+                    from urllib.request import Request
+
+                    request = Request(self.origin + path, data=payload, headers=self.headers)
+                    response_cm = self.opener.open(request, timeout=timeout)
+                with response_cm as response:
                     data = response.read(MAX_DOWNLOAD + 1)
                     if len(data) <= MAX_DOWNLOAD and isinstance(response, (HTTPResponse, _PooledResponse)) and response.length:
                         raise IncompleteRead(b"", response.length)
@@ -664,9 +692,7 @@ def open_origin(connection):
             raise ValueError()
         if kind == "local" and parsed.scheme == "http" and port and parsed.netloc == f"127.0.0.1:{port}":
             pool = _KeepAlivePool("http", "127.0.0.1", port)
-            opener = build_opener(NoRedirect(), ProxyHandler({}), KeepAliveHTTPHandler(pool))
-            opener._uita_pool = pool
-            return parsed.geturl().rstrip("/"), opener
+            return parsed.geturl().rstrip("/"), _DirectOpener(pool)
         if parsed.scheme == "https" and kind == "private" and port:
             if parsed.netloc != f"{IPv4Address(parsed.hostname)}:{port}":
                 raise ValueError()
@@ -677,18 +703,14 @@ def open_origin(connection):
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_verify_locations(cadata=certificate)
             pool = _KeepAlivePool("https", parsed.hostname, port, ssl_context=context)
-            opener = build_opener(NoRedirect(), ProxyHandler({}), KeepAliveHTTPSHandler(pool))
-            opener._uita_pool = pool
-            return parsed.geturl().rstrip("/"), opener
+            return parsed.geturl().rstrip("/"), _DirectOpener(pool)
         if parsed.scheme == "https" and kind in (None, "cloudflare-quick", "cloudflare-named"):
             if _has_https_proxy():
-                return parsed.geturl().rstrip("/"), build_opener(NoRedirect())
+                return parsed.geturl().rstrip("/"), _build_proxy_opener()
             context = ssl.create_default_context()
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             pool = _KeepAlivePool("https", parsed.hostname, port or 443, ssl_context=context)
-            opener = build_opener(NoRedirect(), KeepAliveHTTPSHandler(pool))
-            opener._uita_pool = pool
-            return parsed.geturl().rstrip("/"), opener
+            return parsed.geturl().rstrip("/"), _DirectOpener(pool)
     except (ValueError, KeyError, TypeError, ssl.SSLError):
         pass
     raise ClientError("Invalid transport or origin. Use the connection artifact from your trusted run.")

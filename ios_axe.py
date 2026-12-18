@@ -700,10 +700,11 @@ class AxeSimulator:
         """Capture Simulator screenshot directly from `simctl io ... screenshot -` stdout,
         falling back cleanly to a temporary file if stdout streaming is unsupported or `_run` is mocked."""
         magic = b"\x89PNG\r\n\x1a\n" if fmt == "png" else b"\xff\xd8"
+        simctl = _mobile_driver._simctl_argv() if _run is _mobile_driver._DEFAULT_RUN else ("xcrun", "simctl")
         if getattr(self, "_simctl_stdout_ok", None) is not False and _run is _mobile_driver._run:
             try:
                 raw = _run(
-                    "xcrun", "simctl", "io", self.mobile.device, "screenshot", f"--type={fmt}", "-",
+                    *simctl, "io", self.mobile.device, "screenshot", f"--type={fmt}", "-",
                     timeout=timeout,
                 )
                 if isinstance(raw, (bytes, bytearray)) and raw.startswith(magic):
@@ -716,7 +717,7 @@ class AxeSimulator:
         with TemporaryDirectory(prefix=f"ios-ui-{fmt}-") as directory:
             target = Path(directory) / f"screen.{ext}"
             _run(
-                "xcrun", "simctl", "io", self.mobile.device, "screenshot", f"--type={fmt}", str(target),
+                *simctl, "io", self.mobile.device, "screenshot", f"--type={fmt}", str(target),
                 timeout=timeout,
             )
             if not target.is_file():
@@ -883,7 +884,8 @@ class AxeSimulator:
         if meta is None:
             meta = {"model": "iOS Simulator", "os_version": "", "arch": platform.machine()}
             try:
-                raw = json.loads(_run("xcrun", "simctl", "list", "devices", "-j", timeout=20))
+                simctl = _mobile_driver._simctl_argv() if _run is _mobile_driver._DEFAULT_RUN else ("xcrun", "simctl")
+                raw = json.loads(_run(*simctl, "list", "devices", "-j", timeout=20))
                 for runtime, devices in raw.get("devices", {}).items():
                     for dev in devices:
                         if dev.get("udid") == self.mobile.device:
