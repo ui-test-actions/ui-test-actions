@@ -228,6 +228,17 @@ class WaveR2AdbWireAndDaemonTests(unittest.TestCase):
         self.assertIn("handleScreenshot", java)
         self.assertNotIn("Log.d(", java)
 
+    def test_android_live_capture_uses_daemon_png_when_pillow_absent(self):
+        android = object.__new__(mobile.Android)
+        android.adb = ["adb", "-s", "emulator-5554"]
+        fake_png = b"\x89PNG\r\n\x1a\nFAKE"
+        android.daemon = MagicMock()
+        android.daemon.screenshot.return_value = fake_png
+        with patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+            out = android.live_capture(720)
+        self.assertEqual(out, fake_png)
+        android.daemon.screenshot.assert_called_once_with(fmt="png", quality=75, max_edge=720)
+
 
 class WaveR2DesktopDriversTests(unittest.TestCase):
     def test_linux_atspi_bulk_cache_and_interface_pruning(self):

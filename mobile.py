@@ -117,12 +117,18 @@ class Android:
     live_policy = {"exclusive": False, "min_interval": 0.1, "duty": 0.35, "busy_interval": 0.75}
 
     def live_capture(self, max_edge):
-        """Frame for live view: hardware daemon JPEG when attached, else direct raw framebuffer / PNG."""
+        """Frame for live view: hardware daemon JPEG when attached (PNG when Pillow is absent),
+        else direct raw framebuffer / PNG."""
         daemon = getattr(self, "daemon", None)
         if daemon is not None:
             try:
-                shot = daemon.screenshot(fmt="jpeg", quality=75, max_edge=int(max_edge or 0))
-                if shot and shot.startswith(b"\xff\xd8"):
+                import PIL.Image  # noqa: F401
+                fmt, magic = "jpeg", b"\xff\xd8"
+            except ImportError:
+                fmt, magic = "png", b"\x89PNG\r\n\x1a\n"
+            try:
+                shot = daemon.screenshot(fmt=fmt, quality=75, max_edge=int(max_edge or 0))
+                if shot and shot.startswith(magic):
                     return shot
             except Exception:
                 pass

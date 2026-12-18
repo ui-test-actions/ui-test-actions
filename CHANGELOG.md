@@ -21,6 +21,7 @@ Round 2 systems-level optimization campaign across Android wire transport & daem
 ### Performance (All Platforms)
 - **Android In-Daemon Text & Screenshots (`mobile_a11y/DaemonInstrumentation.java`, `mobile_driver.py`, `mobile.py`):**
   - Added `set_text` (`ACTION_SET_TEXT`, Base64 UTF-8 payload, no text logged, automatic fallback to `AndroidIme`) and `screenshot` (`UiAutomation.takeScreenshot()` with optional on-device scaling and JPEG/PNG compression, automatic fallback to raw/PNG `screencap`) over the warm `TCP_NODELAY` daemon socket.
+  - Real GitHub Actions `ubuntu-24.04` Android emulator benchmark (`v5.6.0` → `v5.7.0`): live frame age p50 **7.16× faster** (`111.7 ms` → `15.6 ms` with 1 viewer + commands; `133.4 ms` → `27.7 ms` with 4 viewers), Android command p50 **1.67× faster** (`149.8 ms` → `89.8 ms`), SessionGroup dashboard relay RTT p50 **1.89× faster** (`702.9 ms` → `371.7 ms`, `5.62` → `6.86 FPS`), and 4-viewer host CPU **-29.6%** (`1.35%` → `0.95%`).
 - **Linux AT-SPI2 Bulk D-Bus Cache (`desktop_driver.py`):**
   - Enables `set_cache_mask(Atspi.Cache.ALL)` on the desktop root and prunes unneeded D-Bus `queryAction()` / `queryComponent()` / `queryText()` calls via `get_interfaces()`, checking visibility before `getExtents()`.
 - **macOS Desktop Hardware-Scaled Capture (`session.py`):**
