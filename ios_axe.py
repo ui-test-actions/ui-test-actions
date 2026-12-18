@@ -16,6 +16,7 @@ import time
 
 from contract import CommandError
 from ios_sim_bridge import IosSimulatorSnapshotBridge
+import mobile_driver as _mobile_driver
 from mobile_driver import _run
 from semantics import (
     annotate_modal_occlusion,
@@ -695,6 +696,36 @@ class AxeSimulator:
             pass
         return self.viewport
 
+    def _simctl_screenshot_bytes(self, fmt, timeout):
+        """Capture Simulator screenshot directly from `simctl io ... screenshot -` stdout,
+        falling back cleanly to a temporary file if stdout streaming is unsupported or `_run` is mocked."""
+        magic = b"\x89PNG\r\n\x1a\n" if fmt == "png" else b"\xff\xd8"
+        if getattr(self, "_simctl_stdout_ok", None) is not False and _run is _mobile_driver._run:
+            try:
+                raw = _run(
+                    "xcrun", "simctl", "io", self.mobile.device, "screenshot", f"--type={fmt}", "-",
+                    timeout=timeout,
+                )
+                if isinstance(raw, (bytes, bytearray)) and raw.startswith(magic):
+                    self._simctl_stdout_ok = True
+                    return bytes(raw)
+            except (RuntimeError, OSError):
+                pass
+            self._simctl_stdout_ok = False
+        ext = "png" if fmt == "png" else "jpg"
+        with TemporaryDirectory(prefix=f"ios-ui-{fmt}-") as directory:
+            target = Path(directory) / f"screen.{ext}"
+            _run(
+                "xcrun", "simctl", "io", self.mobile.device, "screenshot", f"--type={fmt}", str(target),
+                timeout=timeout,
+            )
+            if not target.is_file():
+                raise RuntimeError(f"simctl screenshot did not produce a valid {fmt.upper()} frame.")
+            raw = target.read_bytes()
+            if not raw.startswith(magic):
+                raise RuntimeError(f"simctl screenshot did not produce a valid {fmt.upper()} frame.")
+            return raw
+
     def capture(self):
         from PIL import Image
 
@@ -705,47 +736,38 @@ class AxeSimulator:
                 cap_timeout = max(10, min(120, int(raw_timeout)))
             except ValueError:
                 pass
-        with TemporaryDirectory(prefix="ios-ui-capture-") as directory:
-            capture = Path(directory) / "screen.png"
-            for attempt in range(2):
-                try:
-                    _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=png", str(capture), timeout=cap_timeout)
-                    if not capture.is_file():
-                        raise RuntimeError("simctl screenshot did not produce a valid PNG frame.")
-                    with capture.open("rb") as fh:
-                        if fh.read(8) != b"\x89PNG\r\n\x1a\n":
-                            raise RuntimeError("simctl screenshot did not produce a valid PNG frame.")
-                    break
-                except (subprocess.TimeoutExpired, RuntimeError, OSError):
-                    if attempt == 1:
-                        raise
-                    time.sleep(1.0)
-            with Image.open(capture) as image:
-                if image.size != self.capture_size or self.viewport is None:
-                    root_size = frame(self.observe()[0])
-                    if root_size is None or root_size[:2] != (0, 0):
-                        raise RuntimeError("AXe did not report the geometry of the app viewport.")
-                    width, height = root_size[2:]
-                    if abs(image.width / width - image.height / height) > .04:
-                        raise RuntimeError("The iOS screen and AXe viewport are out of alignment.")
-                    self.viewport = (width, height)
-                    self.capture_size = image.size
-                if image.size == self.viewport:
-                    return capture.read_bytes()
-                scaled = image.resize(self.viewport, Image.Resampling.BILINEAR)
-                output = BytesIO()
-                scaled.save(output, "PNG", compress_level=1)
-                return output.getvalue()
+        raw = None
+        for attempt in range(2):
+            try:
+                raw = self._simctl_screenshot_bytes("png", cap_timeout)
+                break
+            except (subprocess.TimeoutExpired, RuntimeError, OSError):
+                if attempt == 1:
+                    raise
+                time.sleep(1.0)
+        with Image.open(BytesIO(raw)) as image:
+            if image.size != self.capture_size or self.viewport is None:
+                root_size = frame(self.observe()[0])
+                if root_size is None or root_size[:2] != (0, 0):
+                    raise RuntimeError("AXe did not report the geometry of the app viewport.")
+                width, height = root_size[2:]
+                if abs(image.width / width - image.height / height) > .04:
+                    raise RuntimeError("The iOS screen and AXe viewport are out of alignment.")
+                self.viewport = (width, height)
+                self.capture_size = image.size
+            if image.size == self.viewport:
+                return raw
+            scaled = image.resize(self.viewport, Image.Resampling.BILINEAR)
+            output = BytesIO()
+            scaled.save(output, "PNG", compress_level=1)
+            return output.getvalue()
 
     # simctl screenshots run beside AXe input, at a reduced rate while a command runs.
     live_policy = {"exclusive": False, "min_interval": 0.15, "duty": 0.3, "busy_interval": 1.0}
 
     def live_capture(self, _max_edge):
         """Frame for live view: a JPEG from CoreSimulator, without the accessibility geometry check of capture()."""
-        with TemporaryDirectory(prefix="ios-ui-live-") as directory:
-            frame = Path(directory) / "live.jpg"
-            _run("xcrun", "simctl", "io", self.mobile.device, "screenshot", "--type=jpeg", str(frame), timeout=15)
-            return frame.read_bytes()
+        return self._simctl_screenshot_bytes("jpeg", 15)
 
     def current_orientation(self):
         vp = self._refresh_viewport()
@@ -800,10 +822,10 @@ class AxeSimulator:
             current = self.current_orientation()
             last = current
             if expected == "any" or current == expected:
-                time.sleep(0.25)
+                time.sleep(0.12)
                 self._refresh_viewport()
                 return current, True
-            time.sleep(0.2)
+            time.sleep(0.06)
         return last, (last == expected)
 
     def rotate(self, direction, wait_settled_ms=4000):

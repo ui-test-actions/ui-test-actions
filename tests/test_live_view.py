@@ -401,16 +401,16 @@ class DriverHookTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             driver.live_capture(960)
 
-    def test_physical_ios_offers_no_live_view_and_never_captures(self):
-        from ios_physical_driver import RemotePhysicalIosDriver
-        driver = object.__new__(RemotePhysicalIosDriver)
-        driver.size = (393, 852)
-        driver.capture = mock.Mock(side_effect=AssertionError("live view must not capture"))
-        driver.recover = mock.Mock()
-        self.assertFalse(hasattr(driver, "live_capture"))
-        self.assertFalse(hasattr(driver, "live_policy"))
+    def test_live_unsupported_backend_offers_no_live_view_and_never_captures(self):
+        from types import SimpleNamespace
+        driver = SimpleNamespace(
+            size=(393, 852),
+            live_unsupported="Live view is not available for this backend.",
+            capture=mock.Mock(side_effect=AssertionError("live view must not capture")),
+            recover=mock.Mock(),
+        )
         stream = LiveStream(FakeSession(driver))
-        self.assertIn("remote physical iOS", stream.unsupported)
+        self.assertIn("not available", stream.unsupported)
         for attempt in (lambda: stream.slot().__enter__(), lambda: stream.next_frame("viewer-ios", wait_ms=0)):
             with self.assertRaises(CommandError) as rejected:
                 attempt()
@@ -422,6 +422,25 @@ class DriverHookTests(unittest.TestCase):
         self.assertEqual(stream.viewers, {})
         driver.capture.assert_not_called()
         driver.recover.assert_not_called()
+
+    def test_physical_ios_offers_exclusive_serialized_live_capture(self):
+        from types import SimpleNamespace
+        from ios_physical_driver import RemotePhysicalIosDriver
+        driver = object.__new__(RemotePhysicalIosDriver)
+        driver.mode = "hybrid"
+        driver.capture_size = (1179, 2556)
+        driver.viewport = (393, 852)
+        driver._loop_thread = SimpleNamespace(run=mock.Mock())
+        driver._native = SimpleNamespace(screenshot=mock.Mock())
+        driver._xctest_client = SimpleNamespace(screenshot=mock.Mock(return_value=b"\xff\xd8\xff\xe0hybrid-jpeg"))
+        self.assertTrue(RemotePhysicalIosDriver.live_policy["exclusive"])
+        self.assertGreaterEqual(RemotePhysicalIosDriver.live_policy["min_interval"], 0.4)
+        self.assertEqual(driver.live_capture(960), b"\xff\xd8\xff\xe0hybrid-jpeg")
+        driver._xctest_client.screenshot.assert_called_once()
+        _, kwargs = driver._xctest_client.screenshot.call_args
+        self.assertEqual(kwargs["fmt"], "jpeg")
+        self.assertEqual(kwargs["quality"], 70)
+        self.assertLessEqual(kwargs["scale"], 0.5)
 
     def test_simulator_and_x86sim_frames_skip_the_accessibility_pass(self):
         import ios_axe
@@ -500,12 +519,11 @@ class SessionLiveTests(unittest.TestCase):
             connection.close()
 
     def test_a_backend_without_live_view_rejects_every_live_request_with_422(self):
-        from ios_physical_driver import RemotePhysicalIosDriver
-        self.device.live_unsupported = RemotePhysicalIosDriver.live_unsupported
+        self.device.live_unsupported = "Live view is not available for this backend. Use screenshot.capture."
         client = self.client()
         capabilities = json.loads(client.fetch("/v2/capabilities"))
         self.assertEqual((capabilities["live"]["enabled"], capabilities["live"]["supported"]), (False, False))
-        self.assertIn("remote physical iOS", capabilities["live"]["reason"])
+        self.assertIn("not available", capabilities["live"]["reason"])
         for method, path, body in (("GET", "/v2/live/frame?viewer=ios-viewer&wait=2000", None),
                                    ("GET", "/v2/live/overlay", None),
                                    ("POST", "/v2/live/input", {"hold_id": "x", "action": "pointer.click", "x": 1, "y": 1})):

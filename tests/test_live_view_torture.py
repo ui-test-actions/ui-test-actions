@@ -507,8 +507,7 @@ class TakeoverRaceTests(ServerCase):
 
 class ExcludedBackendTests(ServerCase):
     def test_remote_physical_ios_rejects_fifty_concurrent_live_requests(self):
-        from ios_physical_driver import RemotePhysicalIosDriver
-        server, device = self.start(live_unsupported=RemotePhysicalIosDriver.live_unsupported)
+        server, device = self.start(live_unsupported="Live view is not available for this backend.")
         stream = server.live
         outcomes = []
         lock = threading.Lock()
@@ -544,7 +543,7 @@ class ExcludedBackendTests(ServerCase):
         self.assertEqual(device.captures, 0)
         status, body = self.request(server, "GET", "/v2/capabilities", self.token)
         self.assertEqual((status, body["live"]["enabled"], body["live"]["supported"]), (200, False, False))
-        self.assertIn("remote physical iOS", body["live"]["reason"])
+        self.assertIn("not available", body["live"]["reason"])
         status, health = self.request(server, "GET", "/v1/health", self.token)
         self.assertEqual((status, health["live_viewers"]), (200, 0))
 

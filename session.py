@@ -35,13 +35,42 @@ ROOT = Path(__file__).resolve().parent
 BUSY_RETRY_AFTER_MS = 500
 
 
+def _missing_requirements(requirements):
+    """Return requirements not already satisfied at the exact pinned version in this interpreter."""
+    import importlib.metadata
+
+    missing = []
+    for req in requirements:
+        spec = str(req).strip()
+        if not spec:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9._-]+)(?:==([^\s;]+))?", spec)
+        if not match:
+            missing.append(spec)
+            continue
+        pkg_name, pinned = match.group(1), match.group(2)
+        try:
+            installed = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            missing.append(spec)
+            continue
+        if pinned is not None and installed != pinned:
+            missing.append(spec)
+    return missing
+
+
 def pip_install(*requirements, timeout=180):
     """Installs requirements into this interpreter and makes them importable in this process.
 
+    Short-circuits immediately when all pinned requirements are already installed, avoiding
+    redundant pip subprocess startup on cached or pre-provisioned runners.
     Without a writable site-packages (a system python3), pip installs into the user site. When that directory did
     not exist at interpreter start, site left it off sys.path, so the import right after the install failed
     (x86sim track run 48527019502: Pillow installed, then `No module named 'PIL'`)."""
-    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *requirements, timeout=timeout)
+    missing = _missing_requirements(requirements)
+    if not missing:
+        return
+    run(sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *missing, timeout=timeout)
     import importlib
     import site
 
@@ -140,6 +169,8 @@ def setup_desktop(target, processes):
 class Desktop:
     def __init__(self, target):
         self.target = target
+        self._x11_session = None
+        self._x11_init_attempted = False
         if self.target in ("windows", "ios"):
             import pyautogui
             self.gui = pyautogui
@@ -148,10 +179,35 @@ class Desktop:
             import Quartz
             self.quartz = Quartz
 
+    def _x11(self):
+        if self.target != "linux":
+            return None
+        if not getattr(self, "_x11_init_attempted", False):
+            self._x11_init_attempted = True
+            try:
+                from x11_native import X11Session
+                self._x11_session = X11Session.open()
+            except Exception:
+                self._x11_session = None
+        return getattr(self, "_x11_session", None)
+
+    def close(self):
+        x11 = getattr(self, "_x11_session", None)
+        if x11 is not None:
+            self._x11_session = None
+            try:
+                x11.close()
+            except Exception:
+                pass
+
     def capture(self):
         import io
         from PIL import Image, ImageGrab
         image = self.quartz_frame() if self.target in ("macos", "ios") else None
+        if image is None and self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                image = x11.capture_image()
         if image is None:
             image = ImageGrab.grab()
         logical_size = image.size
@@ -174,6 +230,12 @@ class Desktop:
             image = self.quartz_frame()
             if image is not None:
                 return image
+        if self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                image = x11.capture_image()
+                if image is not None:
+                    return image
         from PIL import ImageGrab
         return ImageGrab.grab()
 
@@ -212,6 +274,21 @@ class Desktop:
             else:
                 self.gui.dragTo(*points[1], duration=duration, button="left")
         elif self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                try:
+                    x11.move(x, y)
+                    if kind == "click":
+                        x11.click(1)
+                    else:
+                        x11.mouse_button(1, True)
+                        try:
+                            self.interpolate(points, duration, x11.move)
+                        finally:
+                            x11.mouse_button(1, False)
+                    return
+                except OSError:
+                    pass
             run("xdotool", "mousemove", str(x), str(y))
             if kind == "click":
                 run("xdotool", "click", "1")
@@ -931,6 +1008,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.server.automation.check_live()
                 status, payload = self.server.automation.execute(request, batch=self.path == "/v2/batch")
+                cached = getattr(self.server.automation, "_last_encoded_reply", None)
+                if cached is not None and cached[0] is payload:
+                    payload = cached[1]
             finally:
                 self.server.release_command_lock()
         except CommandError as error:

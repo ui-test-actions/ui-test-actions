@@ -360,29 +360,41 @@ class SessionGroupManager:
                 )
                 self.seats.append(seat)
 
-            # Wait concurrently for all seats to publish connection.json within their startup budgets
-            for seat, spec in zip(self.seats, self.roster):
-                deadline = seat.started_at + spec["startup_timeout_seconds"] + 60
-                while not seat.connection_path.is_file():
-                    if self._cancelled.is_set():
-                        raise InterruptedError("Session group startup cancelled.")
+            # Wait concurrently across all seats so any early crash fails fast instead of waiting on earlier seats.
+            pending = [
+                (seat, seat.started_at + spec["startup_timeout_seconds"] + 60)
+                for seat, spec in zip(self.seats, self.roster)
+            ]
+            while pending:
+                if self._cancelled.is_set():
+                    raise InterruptedError("Session group startup cancelled.")
+                still_pending = []
+                progressed = False
+                now = time.monotonic()
+                for seat, deadline in pending:
+                    if seat.connection_path.is_file():
+                        seat.metadata = self._read_connection(seat, deadline)
+                        seat.ready_at = time.monotonic()
+                        print(
+                            f"UI_SESSION_READY seat={seat.name} session_id={seat.metadata.get('session_id')} "
+                            "UI_SESSION_URL=<redacted>",
+                            flush=True,
+                        )
+                        progressed = True
+                        continue
                     rc = seat.process.poll()
                     if rc is not None:
                         raise RuntimeError(
                             f"Seat {seat.name!r} (device={seat.device!r}) exited early with status {rc}."
                         )
-                    if time.monotonic() >= deadline:
+                    if now >= deadline:
                         raise RuntimeError(
                             f"Timed out waiting for seat {seat.name!r} (device={seat.device!r}) readiness."
                         )
-                    time.sleep(0.15)
-                seat.metadata = self._read_connection(seat, deadline)
-                seat.ready_at = time.monotonic()
-                print(
-                    f"UI_SESSION_READY seat={seat.name} session_id={seat.metadata.get('session_id')} "
-                    "UI_SESSION_URL=<redacted>",
-                    flush=True,
-                )
+                    still_pending.append((seat, deadline))
+                pending = still_pending
+                if pending and not progressed:
+                    time.sleep(0.05)
 
             manifest = self._write_manifest()
             readiness = self.control_readiness_summary()
@@ -480,18 +492,39 @@ class SessionGroupManager:
         self._cancelled.set()
 
     def stop_all(self) -> None:
-        """Bounded cleanup of all seats and heartbeat thread."""
+        """Bounded concurrent cleanup of all seats and heartbeat thread."""
         self._stop_hb.set()
         if self._hb_thread is not None and self._hb_thread.is_alive():
             self._hb_thread.join(timeout=3.0)
-        # Touch all stop files first so seats drain concurrently within the grace window
-        for seat in self.seats:
-            if not seat.closed:
+        # Touch all stop files first so seats drain concurrently within one shared grace window.
+        active = [seat for seat in self.seats if not seat.closed or seat.process.poll() is None]
+        for seat in active:
+            with suppress(OSError):
+                (seat.control_dir / "stop").touch()
+
+        def _wait_group(remaining: list[_SeatHandle], timeout_s: float) -> list[_SeatHandle]:
+            deadline = time.monotonic() + max(0.2, timeout_s)
+            pending = [s for s in remaining if s.process.poll() is None]
+            while pending and time.monotonic() < deadline:
+                time.sleep(0.05)
+                pending = [s for s in pending if s.process.poll() is None]
+            return pending
+
+        still_running = _wait_group(active, self.stop_grace_s)
+        if still_running:
+            for seat in still_running:
+                self._terminate_process_group(seat.process)
+            still_running = _wait_group(still_running, 5.0)
+        if still_running:
+            for seat in still_running:
+                self._kill_process_group(seat.process)
+            _wait_group(still_running, 3.0)
+        for seat in active:
+            seat.closed = True
+            outcome_file = seat.control_dir / "outcome"
+            if outcome_file.is_file():
                 with suppress(OSError):
-                    (seat.control_dir / "stop").touch()
-        for seat in reversed(self.seats):
-            if not seat.closed or seat.process.poll() is None:
-                self._stop_seat(seat)
+                    seat.outcome = outcome_file.read_text(encoding="utf-8", errors="replace").strip()
 
     def __enter__(self) -> "SessionGroupManager":
         self.start_all()

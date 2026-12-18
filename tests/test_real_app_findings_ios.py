@@ -342,7 +342,7 @@ class UserSiteBootstrapTest(unittest.TestCase):
                 with patch.object(session, "run", side_effect=fake_pip), \
                         patch.object(site, "getusersitepackages", return_value=user_site), \
                         patch.object(site, "ENABLE_USER_SITE", True):
-                    session.pip_install("Pillow==12.2.0")
+                    session.pip_install("uita-test-bootstrap-pkg==0.0.1")
                     self.assertEqual(importlib.import_module(module).VALUE, 7)
             finally:
                 sys.path[:] = saved_path

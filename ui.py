@@ -1,17 +1,30 @@
 """Command-line entry point for named live runner sessions."""
 
-import argparse
 import json
 from pathlib import Path
 import sys
 
-from agent import ClientError
-from contract import BATCH_REQUEST, public_error_code, validate
-from ui_sdk import SessionGroup
-from workflow import read_mapping
+
+def __getattr__(name):
+    """Lazily expose re-exported symbols so `import ui` stays fast while mocks/imports keep working."""
+    if name == "SessionGroup":
+        from ui_sdk import SessionGroup
+        globals()["SessionGroup"] = SessionGroup
+        return SessionGroup
+    if name == "ClientError":
+        from agent import ClientError
+        globals()["ClientError"] = ClientError
+        return ClientError
+    if name == "read_mapping":
+        from workflow import read_mapping
+        globals()["read_mapping"] = read_mapping
+        return read_mapping
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main():
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sessions", required=True, type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -37,8 +50,12 @@ def main():
         commands[name].add_argument("--inputs", type=Path)
         commands[name].add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    from contract import BATCH_REQUEST, public_error_code, validate
+    client_error = globals().get("ClientError") or __getattr__("ClientError")
+    session_group_cls = globals().get("SessionGroup") or __getattr__("SessionGroup")
+    read_mapping_fn = globals().get("read_mapping") or __getattr__("read_mapping")
     try:
-        group = SessionGroup.open(args.sessions)
+        group = session_group_cls.open(args.sessions)
         outcome = "passed"
         if args.command == "watch":
             # The private link is printed once; the session tokens never leave this process.
@@ -48,8 +65,8 @@ def main():
         if args.command == "sessions":
             value = {"sessions": group.sessions()}
         elif args.command == "coordinate":
-            value = group.coordinate(read_mapping(args.scenario), args.output,
-                                     inputs=read_mapping(args.inputs) if args.inputs else {})
+            value = group.coordinate(read_mapping_fn(args.scenario), args.output,
+                                     inputs=read_mapping_fn(args.inputs) if args.inputs else {})
             outcome = value["status"]
         else:
             device = group.device(args.device)
@@ -63,22 +80,22 @@ def main():
                     image.write(data)
                 value = {"saved": str(args.output)}
             elif args.command == "action":
-                value = device.action(args.operation, read_mapping(args.params) if args.params else {},
+                value = device.action(args.operation, read_mapping_fn(args.params) if args.params else {},
                                       request_id=args.request_id)
             elif args.command == "batch":
-                data = read_mapping(args.operations)
+                data = read_mapping_fn(args.operations)
                 validate(data, BATCH_REQUEST, "batch")
                 value = device.batch(data["steps"], request_id=args.request_id or data.get("request_id"),
                                      policy=data.get("policy"), timeout_ms=data.get("timeout_ms"))
             elif args.command == "assert":
-                value = device.expect(read_mapping(args.expectation))
+                value = device.expect(read_mapping_fn(args.expectation))
             else:
-                value = device.run(read_mapping(args.workflow), args.output,
-                                   inputs=read_mapping(args.inputs) if args.inputs else {})
+                value = device.run(read_mapping_fn(args.workflow), args.output,
+                                   inputs=read_mapping_fn(args.inputs) if args.inputs else {})
                 outcome = value["status"]
         print(json.dumps(value, ensure_ascii=False))
         return 1 if outcome != "passed" or value.get("ok") is False or value.get("satisfied") is False else 0
-    except ClientError as error:
+    except client_error as error:
         print(json.dumps({"ok": False, "http_status": error.status, "error": {"code": public_error_code(error.code),
                           "message": "The session could not complete the request."}}, ensure_ascii=False), file=sys.stderr)
         return 1

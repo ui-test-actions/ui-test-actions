@@ -248,11 +248,12 @@ def _structural_identity_key(
     ordinal_map: dict[str, int],
     *,
     cleaned_lbl: str | None = None,
+    cleaned_aid: str | None = None,
 ) -> str:
     """Build a stable semantic identity key for cross-snapshot diff matching."""
     win = node.get("window_id") or ""
     role = node.get("role") or "view"
-    aid = clean_text(node.get("accessibility_id") or node.get("resource_id") or "")
+    aid = clean_text(node.get("accessibility_id") or node.get("resource_id") or "") if cleaned_aid is None else cleaned_aid
     lbl = _node_label_cleaned(node) if cleaned_lbl is None else cleaned_lbl
     if aid and not _GENERIC_RES_ID_RE.fullmatch(aid):
         return f"aid:{win}:{role}:{aid}"
@@ -280,6 +281,7 @@ def build_compact_snapshot(
     next_ref_counter: int = 1,
     viewport: tuple[int, int] | None = None,
     target: str = "",
+    _label_cache: dict[str, str] | None = None,
 ) -> dict:
     """Produce a token-optimized compact/summary representation + internal ref table."""
     raw_nodes = snapshot.get("nodes") or []
@@ -315,7 +317,7 @@ def build_compact_snapshot(
     # 2. Compose / UIKit folding:
     # Fold unlabeled clickable containers (e.g. Compose Button wrapping a single TextView)
     # and skip redundant same-label child text/image nodes directly inside an interactive parent.
-    label_cache: dict[str, str] = {}
+    label_cache: dict[str, str] = _label_cache if _label_cache is not None else {}
 
     def _cached_label(node: dict) -> str:
         cid = node["id"]
@@ -323,6 +325,16 @@ def build_compact_snapshot(
         if cached is None:
             cached = _node_label_cleaned(node)
             label_cache[cid] = cached
+        return cached
+
+    interactive_cache: dict[str, bool] = {}
+
+    def _cached_interactive(node: dict) -> bool:
+        cid = node["id"]
+        cached = interactive_cache.get(cid)
+        if cached is None:
+            cached = _is_interactive(node)
+            interactive_cache[cid] = cached
         return cached
 
     folded_label: dict[str, str] = {}
@@ -343,12 +355,12 @@ def build_compact_snapshot(
                     promoted = " · ".join(dict.fromkeys(desc_labels))
                     folded_label[nid] = promoted
                     for k in kids:
-                        if not _is_interactive(k) and k.get("role") in ("text", "image", "view"):
+                        if not _cached_interactive(k) and k.get("role") in ("text", "image", "view"):
                             absorbed_ids.add(k["id"])
             elif own_lbl and kids:
                 # Absorb direct non-interactive child text/image with identical label
                 for k in kids:
-                    if not _is_interactive(k) and k.get("role") in ("text", "image"):
+                    if not _cached_interactive(k) and k.get("role") in ("text", "image"):
                         if _cached_label(k) == own_lbl:
                             absorbed_ids.add(k["id"])
 
@@ -368,7 +380,7 @@ def build_compact_snapshot(
         props = n.get("properties") or {}
         lbl = folded_label.get(nid) or _cached_label(n)
         val = clean_text(str(n["value"])) if n.get("value") is not None else ""
-        interactive = _is_interactive(n)
+        interactive = _cached_interactive(n)
         scrollable = role in SCROLL_ROLES or bool(props.get("scrollable"))
 
         vp_pos = _in_viewport(n.get("bounds") or n.get("raw_bounds"), viewport)
@@ -474,11 +486,11 @@ def build_compact_snapshot(
         nid = n["id"]
         role = n.get("role") or "view"
         props = n.get("properties") or {}
-        skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map, cleaned_lbl=_cached_label(n))
+        skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map, cleaned_lbl=label_cache.get(nid))
         parent_keys[nid] = skey
 
         ref = None
-        if _is_ref_eligible(n, ref_all=ref_all):
+        if ref_all or interactive or scrollable or props.get("focused"):
             prior_ref = prior_ref_map.get(skey)
             if prior_ref and prior_ref not in used_refs:
                 ref = prior_ref
@@ -587,7 +599,12 @@ def build_compact_snapshot(
     return out
 
 
-def _semantic_node_signature(node: dict) -> dict:
+def _semantic_node_signature(
+    node: dict,
+    *,
+    cleaned_lbl: str | None = None,
+    cleaned_aid: str | None = None,
+) -> dict:
     """Extract normalized comparable semantic attributes for keyed diffing & reconstruction."""
     props = node.get("properties") or {}
     bounds = node.get("bounds")
@@ -599,11 +616,12 @@ def _semantic_node_signature(node: dict) -> dict:
             "width": int(bounds.get("width", 0)),
             "height": int(bounds.get("height", 0)),
         }
+    raw_val = node.get("value")
     return {
         "role": node.get("role") or "view",
-        "label": _node_label_cleaned(node),
+        "label": _node_label_cleaned(node) if cleaned_lbl is None else cleaned_lbl,
         "text": clean_text(node.get("text")),
-        "value": clean_text(str(node["value"])) if node.get("value") is not None else None,
+        "value": clean_text(str(raw_val)) if raw_val is not None else None,
         "numeric_value": node.get("numeric_value"),
         "enabled": node.get("enabled", True),
         "visible": node.get("visible", True),
@@ -615,8 +633,22 @@ def _semantic_node_signature(node: dict) -> dict:
         "bounds": q_bounds,
         "parent_id": node.get("parent_id"),
         "window_id": node.get("window_id"),
-        "accessibility_id": clean_text(node.get("accessibility_id") or node.get("resource_id") or ""),
+        "accessibility_id": (
+            clean_text(node.get("accessibility_id") or node.get("resource_id") or "")
+            if cleaned_aid is None else cleaned_aid
+        ),
     }
+
+
+def _sig_cmp_tuple(sig: dict) -> tuple:
+    b = sig["bounds"]
+    bt = (b["x"], b["y"], b["width"], b["height"]) if b is not None else None
+    return (
+        sig["role"], sig["label"], sig["text"], sig["value"], sig["numeric_value"],
+        sig["enabled"], sig["visible"], sig["occluded"],
+        sig["checked"], sig["selected"], sig["focused"], sig["expanded"],
+        sig["parent_id"], sig["window_id"], bt, sig["sibling_index"],
+    )
 
 
 def _bounds_changed(b1: dict | None, b2: dict | None, tolerance: int = 2) -> bool:
@@ -624,46 +656,88 @@ def _bounds_changed(b1: dict | None, b2: dict | None, tolerance: int = 2) -> boo
         return False
     if b1 is None or b2 is None:
         return True
-    return any(abs(b1.get(k, 0) - b2.get(k, 0)) > tolerance for k in ("x", "y", "width", "height"))
+    return (
+        abs(b1.get("x", 0) - b2.get("x", 0)) > tolerance
+        or abs(b1.get("y", 0) - b2.get("y", 0)) > tolerance
+        or abs(b1.get("width", 0) - b2.get("width", 0)) > tolerance
+        or abs(b1.get("height", 0) - b2.get("height", 0)) > tolerance
+    )
+
+
+def _index_for_diff_with_cmp(
+    snapshot: dict,
+) -> tuple[OrderedDict[str, dict], dict[str, int], dict[str, tuple], dict[str, str]]:
+    """Index nodes by unique structural key plus sibling order, C-comparable tuples, and cleaned labels."""
+    nodes = snapshot.get("nodes") or []
+    by_id: dict[str, dict] = {}
+    sibling_order: dict[str, int] = {}
+    sib_counts: dict[str, int] = {}
+    ord_counts: dict[tuple, int] = {}
+    ord_map: dict[str, int] = {}
+    cleaned_labels: dict[str, str] = {}
+
+    for n in nodes:
+        nid = n["id"]
+        by_id[nid] = n
+        pid = n.get("parent_id") or "__root__"
+        sib_idx = sib_counts.get(pid, 0)
+        sib_counts[pid] = sib_idx + 1
+        sibling_order[nid] = sib_idx
+
+        role = n.get("role") or "view"
+        lbl = _node_label_cleaned(n)
+        cleaned_labels[nid] = lbl
+        t = (pid, role, lbl)
+        oidx = ord_counts.get(t, 0)
+        ord_map[nid] = oidx
+        ord_counts[t] = oidx + 1
+
+    key_counts: dict[str, int] = {}
+    parent_keys: dict[str, str] = {}
+    indexed: OrderedDict[str, dict] = OrderedDict()
+    cmp_map: dict[str, tuple] = {}
+
+    for n in nodes:
+        nid = n["id"]
+        lbl = cleaned_labels[nid]
+        aid = clean_text(n.get("accessibility_id") or n.get("resource_id") or "")
+        base_key = _structural_identity_key(n, by_id, parent_keys, ord_map, cleaned_lbl=lbl, cleaned_aid=aid)
+        seen = key_counts.get(base_key, 0)
+        key_counts[base_key] = seen + 1
+        unique_key = base_key if seen == 0 else f"{base_key}@{seen}"
+        parent_keys[nid] = unique_key
+        sig = _semantic_node_signature(n, cleaned_lbl=lbl, cleaned_aid=aid)
+        sig["id"] = nid
+        sig["sibling_index"] = sibling_order[nid]
+        sig["key"] = unique_key
+        indexed[unique_key] = sig
+        cmp_map[unique_key] = _sig_cmp_tuple(sig)
+    return indexed, sibling_order, cmp_map, cleaned_labels
+
+
+_DIFF_INDEX_CACHE: OrderedDict[int, tuple[dict, OrderedDict[str, dict], dict[str, tuple], dict[str, str]]] = OrderedDict()
+_DIFF_INDEX_CACHE_MAX = 8
+
+
+def _get_or_build_diff_index(
+    snapshot: dict,
+) -> tuple[OrderedDict[str, dict], dict[str, tuple], dict[str, str]]:
+    """Return cached (indexed, cmp_map, cleaned_labels) for *snapshot* without mutating any public dict."""
+    key = id(snapshot)
+    cached = _DIFF_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] is snapshot:
+        _DIFF_INDEX_CACHE.move_to_end(key)
+        return cached[1], cached[2], cached[3]
+    idx, _, cmp_map, cleaned_labels = _index_for_diff_with_cmp(snapshot)
+    _DIFF_INDEX_CACHE[key] = (snapshot, idx, cmp_map, cleaned_labels)
+    while len(_DIFF_INDEX_CACHE) > _DIFF_INDEX_CACHE_MAX:
+        _DIFF_INDEX_CACHE.popitem(last=False)
+    return idx, cmp_map, cleaned_labels
 
 
 def _index_for_diff(snapshot: dict) -> tuple[OrderedDict[str, dict], dict[str, int]]:
     """Index nodes by unique structural key plus sibling order."""
-    nodes = snapshot.get("nodes") or []
-    by_id, _ = build_index(nodes)
-    sibling_order: dict[str, int] = {}
-    sib_counts: dict[str, int] = {}
-    key_counts: dict[str, int] = {}
-    parent_keys: dict[str, str] = {}
-    indexed: OrderedDict[str, dict] = OrderedDict()
-
-    for n in nodes:
-        pid = n.get("parent_id") or "__root__"
-        sib_idx = sib_counts.get(pid, 0)
-        sib_counts[pid] = sib_idx + 1
-        sibling_order[n["id"]] = sib_idx
-
-    ord_counts: dict[tuple, int] = {}
-    ord_map: dict[str, int] = {}
-    for n in nodes:
-        pid = n.get("parent_id") or "__root__"
-        role = n.get("role") or "view"
-        lbl = _node_label_cleaned(n)
-        t = (pid, role, lbl)
-        ord_map[n["id"]] = ord_counts.get(t, 0)
-        ord_counts[t] = ord_map[n["id"]] + 1
-
-    for n in nodes:
-        base_key = _structural_identity_key(n, by_id, parent_keys, ord_map)
-        seen = key_counts.get(base_key, 0)
-        key_counts[base_key] = seen + 1
-        unique_key = base_key if seen == 0 else f"{base_key}@{seen}"
-        parent_keys[n["id"]] = unique_key
-        sig = _semantic_node_signature(n)
-        sig["id"] = n["id"]
-        sig["sibling_index"] = sibling_order[n["id"]]
-        sig["key"] = unique_key
-        indexed[unique_key] = sig
+    indexed, sibling_order, _, _ = _index_for_diff_with_cmp(snapshot)
     return indexed, sibling_order
 
 
@@ -716,13 +790,13 @@ def diff_snapshots(
     elif prev_owner and curr_owner and prev_owner != curr_owner:
         recovery_reason = "app_changed"
 
-    prev_idx, _ = _index_for_diff(prev_snap)
-    curr_idx, _ = _index_for_diff(curr_snapshot)
+    prev_idx, prev_cmp, _ = _get_or_build_diff_index(prev_snap)
+    curr_idx, curr_cmp, curr_labels = _get_or_build_diff_index(curr_snapshot)
 
     prev_keys = list(prev_idx.keys())
     curr_keys = list(curr_idx.keys())
-    prev_set = set(prev_keys)
-    curr_set = set(curr_keys)
+    prev_set = prev_idx.keys()
+    curr_set = curr_idx.keys()
 
     added_keys = [k for k in curr_keys if k not in prev_set]
     removed_keys = [k for k in prev_keys if k not in curr_set]
@@ -731,25 +805,28 @@ def diff_snapshots(
     # Secondary positional pairing: pair removed+added nodes that represent the same
     # dynamic widget (e.g. Compose Text("Clicks: 0") -> Text("Clicks: 1") without resource_id)
     # sharing (window_id, parent_id, role) and same sibling_index or near-identical bounds.
+    # Bucket added nodes by (window_id, parent_id, role) for O(M + K) pairing.
     paired_updates: list[tuple[str, str]] = []
     if added_keys and removed_keys:
+        added_by_group: dict[tuple, list[str]] = {}
+        for ak in added_keys:
+            c = curr_idx[ak]
+            added_by_group.setdefault((c["window_id"], c["parent_id"], c["role"]), []).append(ak)
         matched_added = set()
         matched_removed = set()
+        pair_tol = max(8, bounds_tolerance)
         for rk in removed_keys:
             p = prev_idx[rk]
-            for ak in added_keys:
+            candidates = added_by_group.get((p["window_id"], p["parent_id"], p["role"]))
+            if not candidates:
+                continue
+            p_sib = p["sibling_index"]
+            p_bounds = p["bounds"]
+            for ak in candidates:
                 if ak in matched_added:
                     continue
                 c = curr_idx[ak]
-                if (
-                    p.get("role") == c.get("role")
-                    and p.get("parent_id") == c.get("parent_id")
-                    and p.get("window_id") == c.get("window_id")
-                    and (
-                        p.get("sibling_index") == c.get("sibling_index")
-                        or not _bounds_changed(p.get("bounds"), c.get("bounds"), tolerance=max(8, bounds_tolerance))
-                    )
-                ):
+                if p_sib == c["sibling_index"] or not _bounds_changed(p_bounds, c["bounds"], tolerance=pair_tol):
                     paired_updates.append((rk, ak))
                     matched_removed.add(rk)
                     matched_added.add(ak)
@@ -767,6 +844,7 @@ def diff_snapshots(
         compact = build_compact_snapshot(
             curr_snapshot, mode=format_mode if format_mode != "full" else "compact",
             generation=curr_generation, viewport=curr_viewport, target=target,
+            _label_cache=dict(curr_labels),
         )
         return {
             "mode": "full_recovery",
@@ -788,6 +866,7 @@ def diff_snapshots(
         next_ref_counter=prev_entry.get("next_ref_counter", 1),
         viewport=curr_viewport,
         target=target,
+        _label_cache=dict(curr_labels),
     )
     curr_id_to_ref = compact["_node_id_to_ref"]
     prev_id_to_ref = prev_entry.get("node_id_to_ref") or {}
@@ -848,24 +927,28 @@ def diff_snapshots(
     )
     comparison_pairs = [(k, k) for k in common_keys] + paired_updates
     for pk, ck in comparison_pairs:
+        if prev_cmp[pk] == curr_cmp[ck]:
+            continue
         p = prev_idx[pk]
         c = curr_idx[ck]
         changes = {}
         for f in scalar_fields:
-            if p.get(f) != c.get(f):
-                changes[f] = {"before": p.get(f), "after": c.get(f)}
-        if _bounds_changed(p.get("bounds"), c.get("bounds"), tolerance=bounds_tolerance):
-            changes["bounds"] = {"before": p.get("bounds"), "after": c.get("bounds")}
-        if p.get("sibling_index") != c.get("sibling_index"):
+            pv = p[f]
+            cv = c[f]
+            if pv != cv:
+                changes[f] = {"before": pv, "after": cv}
+        if _bounds_changed(p["bounds"], c["bounds"], tolerance=bounds_tolerance):
+            changes["bounds"] = {"before": p["bounds"], "after": c["bounds"]}
+        if p["sibling_index"] != c["sibling_index"]:
             reordered.append({
-                "key": ck, "id": c["id"], "role": c.get("role", "unknown"), "label": c.get("label", ""),
+                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
                 "ref": curr_id_to_ref.get(c["id"]),
-                "before_index": p.get("sibling_index"), "after_index": c.get("sibling_index"),
+                "before_index": p["sibling_index"], "after_index": c["sibling_index"],
             })
-            changes["sibling_index"] = {"before": p.get("sibling_index"), "after": c.get("sibling_index")}
+            changes["sibling_index"] = {"before": p["sibling_index"], "after": c["sibling_index"]}
         if changes:
             entry = {
-                "key": ck, "id": c["id"], "role": c.get("role", "unknown"), "label": c.get("label", ""),
+                "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
                 "changes": changes,
             }
             if pk != ck:
@@ -1033,7 +1116,11 @@ class SnapshotHistory:
                     if older is not entry and body in older["ref_to_node_id"]:
                         raise KeyError(f"ref_from_older_snapshot:{body}:{older['generation']}")
             raise LookupError(f"ref_not_found:{body}")
-        node = next((n for n in entry["raw"]["nodes"] if n.get("id") == nid), None)
+        nodes_by_id = entry.get("_nodes_by_id")
+        if nodes_by_id is None:
+            nodes_by_id = {n["id"]: n for n in entry["raw"]["nodes"] if "id" in n}
+            entry["_nodes_by_id"] = nodes_by_id
+        node = nodes_by_id.get(nid)
         if node is None:
             raise LookupError(f"ref_node_missing:{body}")
         return node, entry

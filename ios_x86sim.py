@@ -183,6 +183,13 @@ def _native_metadata(element):
     return metadata
 
 
+def _shm_temp_dir():
+    """Prefer Linux `/dev/shm` tmpfs for transient screenshot files to avoid disk I/O."""
+    if os.name != "nt" and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK):
+        return "/dev/shm"
+    return None
+
+
 class X86Sim:
     # x86sim interpolates touch gestures itself and refuses a `steps` hint, and its drag holds before it moves
     # (a drag-and-drop gesture). Automation scrolls here with pointer.swipe and sends drags without `steps`.
@@ -235,7 +242,7 @@ class X86Sim:
 
     def _run(self, *args, timeout=30, retryable=False, stdin=None):
         env = None
-        if self.disable_ocr:
+        if self.disable_ocr and os.environ.get("X86SIM_OCR") != "0":
             env = {**os.environ, "X86SIM_OCR": "0"}
         try:
             result = subprocess.run(
@@ -308,7 +315,7 @@ class X86Sim:
     def capture(self):
         from PIL import Image
 
-        with TemporaryDirectory(prefix="x86sim-capture-") as directory:
+        with TemporaryDirectory(prefix="x86sim-capture-", dir=_shm_temp_dir()) as directory:
             path = Path(directory) / "frame.png"
             self._run("screenshot", str(path), retryable=True)
             try:
@@ -339,7 +346,7 @@ class X86Sim:
 
     def live_capture(self, _max_edge):
         """Frame for live view, without the accessibility observation that capture() performs."""
-        with TemporaryDirectory(prefix="x86sim-live-") as directory:
+        with TemporaryDirectory(prefix="x86sim-live-", dir=_shm_temp_dir()) as directory:
             path = Path(directory) / "frame.png"
             self._run("screenshot", str(path), timeout=15, retryable=True)
             return path.read_bytes()
@@ -378,12 +385,15 @@ class X86Sim:
                 if snapshot["phone"] != self.device or type(pid) is not int or pid <= 0 or not isinstance(oid, str) or not oid:
                     raise ValueError("invalid focused element")
                 stage = "device-profile"
-                device_id = f"device-a64-{self.device}"
-                config = Path(os.environ["X86SIM_DATA"]) / "var" / device_id / "sim.env"
-                settings = dict(line.split("=", 1) for line in config.read_text().splitlines() if "=" in line)
-                udid = settings["SIMULATOR_UDID"]
-                if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", udid):
-                    raise ValueError("invalid device UDID")
+                udid = getattr(self, "_sim_udid_cache", None)
+                if not udid:
+                    device_id = f"device-a64-{self.device}"
+                    config = Path(os.environ["X86SIM_DATA"]) / "var" / device_id / "sim.env"
+                    settings = dict(line.split("=", 1) for line in config.read_text().splitlines() if "=" in line)
+                    udid = settings["SIMULATOR_UDID"]
+                    if not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", udid):
+                        raise ValueError("invalid device UDID")
+                    self._sim_udid_cache = udid
                 runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
                 endpoint = runtime / f"x86sim-ax-{udid}-{pid}.sock"
                 stage = "native-endpoint"

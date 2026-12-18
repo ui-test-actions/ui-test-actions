@@ -62,6 +62,43 @@ def png_dimensions(raw: bytes) -> tuple[int, int] | None:
     return (int(w), int(h)) if w > 0 and h > 0 else None
 
 
+def jpeg_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Parse (width, height) from a JPEG SOF marker without external dependencies."""
+    if not raw or len(raw) < 4 or not raw.startswith(b"\xff\xd8"):
+        return None
+    idx = 2
+    n = len(raw)
+    while idx + 3 < n:
+        if raw[idx] != 0xFF:
+            idx += 1
+            continue
+        while idx < n and raw[idx] == 0xFF:
+            idx += 1
+        if idx >= n:
+            break
+        marker = raw[idx]
+        idx += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if idx + 1 >= n:
+            break
+        seg_len = struct.unpack(">H", raw[idx:idx + 2])[0]
+        if seg_len < 2 or idx + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            if seg_len >= 7:
+                h, w = struct.unpack(">HH", raw[idx + 3:idx + 7])
+                return (int(w), int(h)) if w > 0 and h > 0 else None
+            break
+        idx += seg_len
+    return None
+
+
+def image_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Parse (width, height) from PNG or JPEG bytes without external dependencies."""
+    return png_dimensions(raw) or jpeg_dimensions(raw)
+
+
 def point_to_hid_u16(
     x: float,
     y: float,
@@ -400,13 +437,34 @@ class NativeIos27Session:
         self.rsd = rsd
         self.capabilities = probe_rsd_capabilities(rsd)
         self._remote_ax: Any = None
+        self._screen_capture: Any = None
+        self._screen_capture_lock: asyncio.Lock | None = None
+        self._screen_capture_jpeg_supported: bool | None = None
 
-    async def close(self) -> None:
-        """Close any warm persistent native service handles (such as `RemoteAXServiceClient`)."""
+    async def _close_remote_ax(self) -> None:
         ax, self._remote_ax = self._remote_ax, None
         if ax is not None:
             with suppress(Exception):
                 await ax.close()
+
+    async def _close_screen_capture(self) -> None:
+        sc, self._screen_capture = self._screen_capture, None
+        if sc is not None:
+            with suppress(Exception):
+                aexit = getattr(sc, "__aexit__", None)
+                if callable(aexit):
+                    await aexit(None, None, None)
+                else:
+                    close_fn = getattr(sc, "close", None)
+                    if callable(close_fn):
+                        res = close_fn()
+                        if asyncio.iscoroutine(res):
+                            await res
+
+    async def close(self) -> None:
+        """Close any warm persistent native service handles (`RemoteAXServiceClient`, `ScreenCaptureService`)."""
+        await self._close_remote_ax()
+        await self._close_screen_capture()
 
     async def snapshot_tree(
         self,
@@ -439,7 +497,7 @@ class NativeIos27Session:
                     timeout_s=timeout_s,
                 )
             except Exception:
-                await self.close()
+                await self._close_remote_ax()
                 raise
         async with RemoteAXServiceClient(self.rsd, connect_timeout_s=timeout_s, rpc_timeout_s=timeout_s) as client:
             return await client.snapshot_app(
@@ -529,46 +587,97 @@ class NativeIos27Session:
             "lock_state": lock_state,
         }
 
+    async def _coredevice_capture(self, requested_format: str, *, timeout_s: float, keep_warm: bool) -> Any:
+        from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
+
+        if self._screen_capture_lock is None:
+            self._screen_capture_lock = asyncio.Lock()
+        async with self._screen_capture_lock:
+            if not keep_warm:
+                async with ScreenCaptureService(self.rsd) as sc:
+                    return await asyncio.wait_for(
+                        sc.capture_screenshot(requested_format=requested_format),
+                        timeout=timeout_s,
+                    )
+            for attempt in range(2):
+                was_warm = self._screen_capture is not None
+                try:
+                    if self._screen_capture is None:
+                        sc = ScreenCaptureService(self.rsd)
+                        aenter = getattr(sc, "__aenter__", None)
+                        entered = await asyncio.wait_for(aenter(), timeout=timeout_s) if callable(aenter) else sc
+                        self._screen_capture = entered if entered is not None else sc
+                    return await asyncio.wait_for(
+                        self._screen_capture.capture_screenshot(requested_format=requested_format),
+                        timeout=timeout_s,
+                    )
+                except Exception:
+                    await self._close_screen_capture()
+                    if not was_warm or attempt == 1:
+                        raise
+
     async def screenshot(
         self,
         *,
         prefer: str = "coredevice",
         allow_fallback: bool = True,
         timeout_s: float = 20.0,
+        requested_format: str = "png",
+        keep_warm: bool = True,
     ) -> dict[str, Any]:
-        """Capture a runner-free PNG screenshot via CoreDevice ScreenCaptureService (optional DVT fallback)."""
+        """Capture a runner-free screenshot via CoreDevice ScreenCaptureService (optional DVT fallback)."""
         errors: list[str] = []
         if allow_fallback:
             order: tuple[str, ...] = ("coredevice", "dvt") if prefer == "coredevice" else ("dvt", "coredevice")
         else:
             order = (prefer,)
+        want_fmt = (requested_format or "png").strip().lower()
+        if want_fmt == "jpg":
+            want_fmt = "jpeg"
+        if want_fmt not in ("png", "jpeg"):
+            want_fmt = "png"
 
         for backend in order:
             if backend == "coredevice" and self.capabilities.get("coredevice_screen_capture"):
                 t0 = time.monotonic()
-                try:
-                    from pymobiledevice3.remote.core_device.screen_capture_service import ScreenCaptureService
-
-                    async with ScreenCaptureService(self.rsd) as sc:
-                        resp = await asyncio.wait_for(sc.capture_screenshot(requested_format="png"), timeout=timeout_s)
-                    img = resp.get("image") if isinstance(resp, dict) else None
-                    if isinstance(img, (bytes, bytearray)) and len(img) > 1000:
-                        raw = bytes(img)
-                        dims = png_dimensions(raw)
-                        return {
-                            "ok": dims is not None,
-                            "backend": "coredevice_screen_capture",
-                            "fallback_used": prefer != "coredevice",
-                            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
-                            "bytes": len(raw),
-                            "width": dims[0] if dims else None,
-                            "height": dims[1] if dims else None,
-                            "format": str(resp.get("imageFormat") or "png"),
-                            "image_bytes": raw,
-                        }
-                    errors.append("coredevice_screen_capture returned empty image payload")
-                except Exception as exc:
-                    errors.append(f"coredevice_screen_capture: {redact_remote_secrets(f'{type(exc).__name__}: {exc}')}")
+                formats = (
+                    ("jpeg", "png")
+                    if want_fmt == "jpeg" and self._screen_capture_jpeg_supported is not False
+                    else ("png",)
+                )
+                for fmt in formats:
+                    try:
+                        resp = await self._coredevice_capture(fmt, timeout_s=timeout_s, keep_warm=keep_warm)
+                        img = resp.get("image") if isinstance(resp, dict) else None
+                        if isinstance(img, (bytes, bytearray)) and len(img) > 1000:
+                            raw = bytes(img)
+                            dims = image_dimensions(raw)
+                            if dims is not None:
+                                if fmt == "jpeg":
+                                    self._screen_capture_jpeg_supported = raw.startswith(b"\xff\xd8")
+                                actual_fmt = "jpeg" if raw.startswith(b"\xff\xd8") else str(resp.get("imageFormat") or fmt)
+                                return {
+                                    "ok": True,
+                                    "backend": "coredevice_screen_capture",
+                                    "fallback_used": prefer != "coredevice",
+                                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                                    "bytes": len(raw),
+                                    "width": dims[0],
+                                    "height": dims[1],
+                                    "format": actual_fmt,
+                                    "image_bytes": raw,
+                                }
+                        if fmt == "jpeg":
+                            self._screen_capture_jpeg_supported = False
+                            continue
+                        errors.append("coredevice_screen_capture returned empty image payload")
+                    except Exception as exc:
+                        if fmt == "jpeg":
+                            self._screen_capture_jpeg_supported = False
+                            continue
+                        errors.append(
+                            f"coredevice_screen_capture: {redact_remote_secrets(f'{type(exc).__name__}: {exc}')}"
+                        )
 
             elif backend == "dvt" and self.capabilities.get("dvt_instruments"):
                 t0 = time.monotonic()

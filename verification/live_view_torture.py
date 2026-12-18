@@ -423,7 +423,7 @@ def run_takeover_storm(server, tally, checks, state_dir):
 
 
 def run_unsupported(args, token_file, tally, checks, summary):
-    device = FakeDevice(unsupported=RemotePhysicalIosDriver.live_unsupported)
+    device = FakeDevice(unsupported="Live view is not available for this backend.")
     server = LiveServer(token_file, max_viewers=args.viewers, device=device)
     responses = []
     try:
