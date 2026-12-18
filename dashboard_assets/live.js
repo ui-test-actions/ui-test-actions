@@ -31,10 +31,11 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 export class LivePlayer {
   // fetchFrame({ after, edge, fps, wait, viewer, signal }) resolves to an ArrayBuffer.
   // leave(viewer) tells the server this viewer stopped watching.
-  constructor({ canvas, fetchFrame, leave, onFrame, onStatus, edge = 960, fps = 8, wait = 8000 }) {
+  constructor({ canvas, fetchFrame, openSocket, leave, onFrame, onStatus, edge = 960, fps = 8, wait = 8000 }) {
     this.canvas = canvas
     this.context = canvas.getContext("2d", { alpha: false })
     this.fetchFrame = fetchFrame
+    this.openSocket = openSocket ?? null
     this.leave = leave
     this.onFrame = onFrame ?? (() => {})
     this.onStatus = onStatus ?? (() => {})
@@ -45,6 +46,7 @@ export class LivePlayer {
     this.running = false
     this.history = []
     this.rtt = null
+    this.socket = null
     this.visibility = () => this.visibilityChanged()
   }
 
@@ -60,23 +62,41 @@ export class LivePlayer {
     this.running = false
     document.removeEventListener("visibilitychange", this.visibility)
     this.controller?.abort()
+    this.closeSocket()
     this.wake?.()
     this.sendLeave()
+  }
+
+  closeSocket() {
+    const ws = this.socket
+    this.socket = null
+    if (ws) {
+      try { ws.close() } catch {}
+    }
   }
 
   setProfile(profile) {
     const changed = Object.entries(profile).some(([key, value]) => this.profile[key] !== value)
     Object.assign(this.profile, profile)
-    // A new size needs a full frame. Abort the pending request so the change applies at once.
+    // A new size needs a full frame. Abort the pending request or notify the active WebSocket.
     if (changed && this.running) {
       if (profile.edge !== undefined) this.seq = 0
-      this.controller?.abort()
+      if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+        try {
+          this.socket.send(JSON.stringify({ edge: this.profile.edge, fps: this.profile.fps }))
+        } catch {
+          this.closeSocket()
+        }
+      } else {
+        this.controller?.abort()
+      }
     }
   }
 
   visibilityChanged() {
     if (document.hidden) {
       this.controller?.abort()
+      this.closeSocket()
       this.sendLeave()
     } else this.wake?.()
   }
@@ -85,14 +105,58 @@ export class LivePlayer {
     Promise.resolve().then(() => this.leave?.(this.viewer)).catch(() => {})
   }
 
+  async runWebSocket(generation, current) {
+    const { edge, fps } = this.profile
+    const ws = await this.openSocket({ edge, fps, viewer: this.viewer })
+    if (!ws || !current()) {
+      try { ws?.close() } catch {}
+      return false
+    }
+    this.socket = ws
+    ws.binaryType = "arraybuffer"
+    let receivedAny = false
+    let chain = Promise.resolve()
+    await new Promise((resolve) => {
+      ws.onmessage = (event) => {
+        if (!current() || !(event.data instanceof ArrayBuffer)) return
+        receivedAny = true
+        const data = event.data
+        const arrived = performance.now()
+        chain = chain.then(async () => {
+          if (!current()) return
+          const { meta, image } = parseFrame(data)
+          await this.apply(meta, image, data.byteLength, 0, arrived)
+          if (ws.readyState === WebSocket.OPEN && meta.kind !== "idle") {
+            try { ws.send(JSON.stringify({ ack: meta.seq })) } catch {}
+          }
+        }).catch(() => { try { ws.close() } catch {} })
+      }
+      ws.onerror = () => resolve()
+      ws.onclose = () => resolve()
+    })
+    if (this.socket === ws) this.socket = null
+    return receivedAny
+  }
+
   async loop(generation) {
     let failures = 0
+    let wsDisabled = !this.openSocket
     // A stopped and restarted player starts a new loop. The older loop ends at its next step.
     const current = () => this.running && generation === this.generation
     while (current()) {
       if (document.hidden) {
         await new Promise((resolve) => { this.wake = resolve })
         continue
+      }
+      if (!wsDisabled && this.openSocket) {
+        try {
+          const ok = await this.runWebSocket(generation, current)
+          if (!current()) break
+          if (!ok) wsDisabled = true
+          else continue
+        } catch {
+          wsDisabled = true
+        }
       }
       const controller = this.controller = new AbortController()
       const sent = performance.now()
@@ -123,23 +187,40 @@ export class LivePlayer {
     this.meta = meta
     // When the request for this frame was sent. State in `meta` (such as `takeover`) is at least this recent.
     this.requested = sent
-    if (meta.kind === "key" || meta.kind === "delta") {
-      if (meta.kind === "delta" && meta.base !== this.seq) {
+    if (meta.kind === "key" || meta.kind === "delta" || meta.kind === "tiles") {
+      if ((meta.kind === "delta" || meta.kind === "tiles") && meta.base !== this.seq) {
         // The delta belongs to a frame this viewer did not draw. Ask for a full frame.
         this.seq = 0
         return
       }
-      const bitmap = await createImageBitmap(new Blob([image], { type: meta.mime }))
-      try {
-        if (meta.kind === "key") {
-          if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
-            this.canvas.width = bitmap.width
-            this.canvas.height = bitmap.height
+      if (meta.kind === "tiles" && Array.isArray(meta.tiles)) {
+        let offset = 0
+        const decoded = await Promise.all(meta.tiles.map(async (tile) => {
+          const slice = image.subarray(offset, offset + tile.len)
+          offset += tile.len
+          const bitmap = await createImageBitmap(new Blob([slice], { type: meta.mime }))
+          return { tile, bitmap }
+        }))
+        try {
+          for (const { tile, bitmap } of decoded) {
+            this.context.drawImage(bitmap, tile.x, tile.y)
           }
-          this.context.drawImage(bitmap, 0, 0)
-        } else this.context.drawImage(bitmap, meta.x, meta.y)
-      } finally {
-        bitmap.close()
+        } finally {
+          for (const { bitmap } of decoded) bitmap.close()
+        }
+      } else {
+        const bitmap = await createImageBitmap(new Blob([image], { type: meta.mime }))
+        try {
+          if (meta.kind === "key") {
+            if (this.canvas.width !== bitmap.width || this.canvas.height !== bitmap.height) {
+              this.canvas.width = bitmap.width
+              this.canvas.height = bitmap.height
+            }
+            this.context.drawImage(bitmap, 0, 0)
+          } else this.context.drawImage(bitmap, meta.x, meta.y)
+        } finally {
+          bitmap.close()
+        }
       }
       this.seq = meta.seq
       const now = performance.now()

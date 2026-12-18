@@ -251,7 +251,7 @@ function focusFrame(name, meta, source) {
   if (bounds && meta.gen !== overlayGeneration) refreshOverlay(meta.gen).catch(handle)
   else if ($("surface").width !== $("frame").width || $("surface").height !== $("frame").height) paintOverlay()
   const tile = tiles.get(name)
-  if (tile && (meta.kind === "key" || meta.kind === "delta")) {
+  if (tile && (meta.kind === "key" || meta.kind === "delta" || meta.kind === "tiles")) {
     const scale = Math.min(1, THUMB.edge / Math.max($("frame").width, $("frame").height))
     tile.canvas.width = Math.round($("frame").width * scale)
     tile.canvas.height = Math.round($("frame").height * scale)

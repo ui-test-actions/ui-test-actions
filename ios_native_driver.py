@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, contextmanager, suppress
 import math
+import socket
 import struct
 import threading
 import time
@@ -327,6 +328,10 @@ class RsdLoopbackForwarder:
             with suppress(Exception):
                 local_writer.close()
             return
+        sock = local_writer.get_extra_info("socket")
+        if sock is not None:
+            with suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         task = asyncio.create_task(self._handle_client(local_reader, local_writer))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
@@ -348,7 +353,7 @@ class RsdLoopbackForwarder:
 
             async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, is_tx: bool) -> None:
                 while True:
-                    chunk = await asyncio.wait_for(src.read(65536), timeout=self.idle_timeout_s)
+                    chunk = await asyncio.wait_for(src.read(262144), timeout=self.idle_timeout_s)
                     if not chunk:
                         # Legitimate EOF: half-close destination so peer can still finish its reply.
                         with suppress(Exception):

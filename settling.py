@@ -23,32 +23,64 @@ SETTLE_PRESETS = {
 }
 
 
-def _is_inherently_volatile(node: dict) -> bool:
+_RELATIONAL_SELECTOR_KEYS = frozenset({
+    "ancestor", "within", "has_descendant", "near", "left_of", "right_of", "above", "below",
+})
+
+
+def _selector_needs_index(selector: dict | None) -> bool:
+    if not isinstance(selector, dict):
+        return False
+    for k in selector:
+        if k in _RELATIONAL_SELECTOR_KEYS:
+            return True
+    for key in ("all", "any"):
+        sub = selector.get(key)
+        if isinstance(sub, list) and any(_selector_needs_index(item) for item in sub):
+            return True
+    sub_not = selector.get("not")
+    if isinstance(sub_not, dict) and _selector_needs_index(sub_not):
+        return True
+    return False
+
+
+def _is_inherently_volatile(node: dict, _label: str | None = None) -> bool:
     role = (node.get("role") or "").lower()
     if role in _ALWAYS_VOLATILE_ROLES:
         return True
     if node.get("owner_app") in _STATUS_BAR_PACKAGES:
         return True
-    lbl = clean_text(unified_label(node.get("label"), node.get("name"), node.get("text")))
+    lbl = clean_text(unified_label(node.get("label"), node.get("name"), node.get("text"))) if _label is None else _label
     if lbl and _TIMER_RE.search(lbl) and len(lbl) <= 16:
         return True
     return False
 
 
-def _node_stability_fp(node: dict) -> tuple:
+def _node_stability_fp(node: dict, _label: str | None = None) -> tuple:
     """Quantized stability fingerprint for a visible node (tolerance ±2px)."""
-    b = node.get("bounds") or {}
+    b = node.get("bounds")
     q = None
     if isinstance(b, dict) and b:
-        values = tuple(b.get(key, 0) for key in ("x", "y", "width", "height"))
-        if (all(type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max for v in values)
-                and values[2] > 0 and values[3] > 0):
-            q = tuple(round(v / 2) for v in values)
+        x = b.get("x", 0)
+        y = b.get("y", 0)
+        w = b.get("width", 0)
+        h = b.get("height", 0)
+        if (
+            type(x) in (int, float) and type(y) in (int, float)
+            and type(w) in (int, float) and type(h) in (int, float)
+            and -sys.float_info.max <= x <= sys.float_info.max
+            and -sys.float_info.max <= y <= sys.float_info.max
+            and 0 < w <= sys.float_info.max
+            and 0 < h <= sys.float_info.max
+        ):
+            q = (round(x / 2), round(y / 2), round(w / 2), round(h / 2))
     props = node.get("properties") or {}
+    lbl = clean_text(unified_label(node.get("label"), node.get("name"), node.get("text"))) if _label is None else _label
+    raw_val = node.get("value")
     return (
         node.get("role") or "view",
-        clean_text(unified_label(node.get("label"), node.get("name"), node.get("text"))),
-        clean_text(str(node["value"])) if node.get("value") is not None else "",
+        lbl,
+        clean_text(str(raw_val)) if raw_val is not None else "",
         node.get("enabled", True),
         props.get("checked"),
         props.get("selected"),
@@ -72,7 +104,11 @@ def _tree_map(snapshot: dict, ignore_keys: set[str]) -> dict[str, tuple]:
     for idx, n in enumerate(snapshot.get("nodes") or ()):
         if not n.get("visible", True):
             continue
-        if _is_inherently_volatile(n):
+        role = (n.get("role") or "").lower()
+        if role in _ALWAYS_VOLATILE_ROLES or n.get("owner_app") in _STATUS_BAR_PACKAGES:
+            continue
+        lbl = clean_text(unified_label(n.get("label"), n.get("name"), n.get("text")))
+        if lbl and len(lbl) <= 16 and _TIMER_RE.search(lbl):
             continue
         key = _node_identity_key(n, idx)
         occurrence = occurrences.get(key, 0)
@@ -81,7 +117,7 @@ def _tree_map(snapshot: dict, ignore_keys: set[str]) -> dict[str, tuple]:
             key = f"{key}#{occurrence}"
         if key in ignore_keys:
             continue
-        out[key] = _node_stability_fp(n)
+        out[key] = _node_stability_fp(n, _label=lbl)
     return out
 
 
@@ -159,7 +195,7 @@ def settle_ui(
                             "ignored_volatile_nodes": [],
                             "snapshot": snap,
                         }
-                time.sleep(min(0.06, max(0.0, native_cap - time.monotonic())))
+                time.sleep(min(0.025, max(0.0, native_cap - time.monotonic())))
 
     # Phase 2: Adaptive tree-stability loop with volatile-widget quarantine
     quarantined: set[str] = set()
@@ -185,8 +221,12 @@ def settle_ui(
 
         # Target-scoped fast settling
         if mode == "target" and target_selector:
-            by_id, children_by_id = build_index(snap.get("nodes") or [])
-            matches = [n for n in (snap.get("nodes") or []) if match_node(n, target_selector, by_id, children_by_id)]
+            nodes = snap.get("nodes") or []
+            if _selector_needs_index(target_selector):
+                by_id, children_by_id = build_index(nodes)
+            else:
+                by_id, children_by_id = None, None
+            matches = [n for n in nodes if match_node(n, target_selector, by_id, children_by_id)]
             actionable = [n for n in matches if not viewport or is_actionable(n, viewport)]
             if not actionable:
                 target_prev_bounds = None

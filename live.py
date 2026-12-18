@@ -13,11 +13,15 @@ that frame instead of returning `session_busy`.
 
 from contextlib import contextmanager
 from collections import deque
+import base64
 import hashlib
 import io
 import json
 import math
+import os
 import re
+import secrets
+import select
 import struct
 import threading
 import time
@@ -77,11 +81,35 @@ def decode_frame(data):
     return meta, bytes(data[8 + size:])
 
 
+# RFC 6455 WebSocket handshake GUID and ACK-windowed push cap
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_TICKET_TTL_S = 15.0
+WS_MAX_TICKETS = 32
+WS_MAX_IN_FLIGHT = 2
+_WEBP_SUPPORTED = None
+
+
+def webp_available():
+    """Return True when Pillow's WebP encoder is compiled in (and not disabled via env)."""
+    global _WEBP_SUPPORTED
+    if os.environ.get("UI_TEST_LIVE_CODEC", "").strip().lower() == "jpeg":
+        return False
+    if _WEBP_SUPPORTED is None:
+        try:
+            from PIL import features
+            _WEBP_SUPPORTED = bool(features.check("webp"))
+        except Exception:
+            _WEBP_SUPPORTED = False
+    return _WEBP_SUPPORTED
+
+
 def image_kind(data):
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
     raise ValueError("The backend returned an unsupported frame format.")
 
 
@@ -118,32 +146,179 @@ def jpeg(image, quality):
     return output.getvalue()
 
 
-class Frame:
-    """One published frame. The full image is encoded lazily for viewers that cannot use the delta."""
+def webp(image, quality):
+    output = io.BytesIO()
+    image.save(output, "WEBP", quality=quality, method=0)
+    return output.getvalue()
 
-    __slots__ = ("seq", "base", "image", "key_bytes", "mime", "size", "delta", "captured", "capture_ms", "quality",
-                 "lock")
+
+def encode_image(image, quality, codec="jpeg"):
+    """Encode a PIL RGB Image into WebP (when requested & available) or JPEG, returning (bytes, mime)."""
+    if codec == "webp" and webp_available():
+        try:
+            return webp(image, quality), "image/webp"
+        except Exception:
+            pass
+    return jpeg(image, quality), "image/jpeg"
+
+
+def compute_dirty_tiles(diff, size, *, grid=8):
+    """Find disjoint dirty rectangles on a coarse grid when a single union bbox exceeds DELTA_MAX_AREA.
+
+    Coalesces horizontally adjacent dirty cells per row into compact TILE-aligned strips,
+    returning a list of `(left, top, right, bottom)` boxes only when 2..12 disjoint regions
+    stay within DELTA_MAX_AREA of the full frame.
+    """
+    w, h = size
+    if w < TILE * 2 or h < TILE * 2:
+        return []
+    cols = min(grid, max(2, w // (TILE * 2)))
+    rows = min(grid, max(2, h // (TILE * 2)))
+    cell_w = w / cols
+    cell_h = h / rows
+    rects = []
+    for row in range(rows):
+        y0 = int(round(row * cell_h))
+        y1 = int(round((row + 1) * cell_h))
+        if y1 <= y0:
+            continue
+        run_start = None
+        for col in range(cols):
+            x0 = int(round(col * cell_w))
+            x1 = int(round((col + 1) * cell_w))
+            if x1 <= x0:
+                continue
+            cell_box = diff.crop((x0, y0, x1, y1)).getbbox()
+            if cell_box is not None:
+                if run_start is None:
+                    run_start = x0 + cell_box[0]
+                run_end = x0 + cell_box[2]
+            elif run_start is not None:
+                rects.append(aligned((run_start, y0, run_end, y1), size))
+                run_start = None
+        if run_start is not None:
+            rects.append(aligned((run_start, y0, run_end, y1), size))
+    if not 2 <= len(rects) <= 12:
+        return []
+    total_area = sum((r[2] - r[0]) * (r[3] - r[1]) for r in rects)
+    if total_area > DELTA_MAX_AREA * w * h:
+        return []
+    return rects
+
+
+def ws_accept_key(client_key: str) -> str:
+    digest = hashlib.sha1((client_key.strip() + _WS_GUID).encode("ascii")).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def ws_send_frame(conn, payload: bytes, *, opcode: int = 0x02) -> None:
+    """Write a single unmasked server-to-client RFC 6455 WebSocket frame."""
+    length = len(payload)
+    first = 0x80 | (opcode & 0x0F)
+    if length < 126:
+        header = struct.pack("!BB", first, length)
+    elif length < 65536:
+        header = struct.pack("!BBH", first, 126, length)
+    else:
+        header = struct.pack("!BBQ", first, 127, length)
+    conn.sendall(header + payload)
+
+
+def _recv_ws_exact(conn, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = conn.recv(count - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket peer closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def ws_recv_frame(conn, *, max_bytes: int = 65536) -> tuple[int, bytes]:
+    """Read one RFC 6455 client-to-server WebSocket frame (unmasking client payloads)."""
+    b0, b1 = _recv_ws_exact(conn, 2)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _recv_ws_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _recv_ws_exact(conn, 8))[0]
+    if length > max_bytes:
+        raise ValueError("WebSocket frame exceeds limit")
+    mask = _recv_ws_exact(conn, 4) if masked else None
+    raw = bytearray(_recv_ws_exact(conn, length)) if length else bytearray()
+    if mask is not None and raw:
+        for i in range(len(raw)):
+            raw[i] ^= mask[i & 3]
+    return opcode, bytes(raw)
+
+
+class Frame:
+    """One published frame. Full images, WebP variants, and tiles are encoded lazily."""
+
+    __slots__ = ("seq", "base", "image", "key_bytes", "webp_key_bytes", "mime", "size",
+                 "delta", "delta_box", "webp_delta", "tile_boxes", "tiles_cache",
+                 "captured", "capture_ms", "quality", "lock")
 
     def __init__(self, seq, base, *, image=None, key_bytes=None, mime="image/jpeg", size=None, delta=None,
-                 captured=0.0, capture_ms=0.0, quality=70):
+                 delta_box=None, tile_boxes=None, captured=0.0, capture_ms=0.0, quality=70):
         self.seq = seq
         self.base = base
         self.image = image
         self.key_bytes = key_bytes
+        self.webp_key_bytes = None
         self.mime = mime
         self.size = size
         self.delta = delta
+        self.delta_box = delta_box
+        self.webp_delta = None
+        self.tile_boxes = tile_boxes
+        self.tiles_cache = {}
         self.captured = captured
         self.capture_ms = capture_ms
         self.quality = quality
         self.lock = threading.Lock()
 
-    def key(self):
+    def key(self, codec="jpeg"):
         with self.lock:
+            if codec == "webp" and self.image is not None and webp_available():
+                if self.webp_key_bytes is None:
+                    self.webp_key_bytes, _ = encode_image(self.image, self.quality, "webp")
+                return self.webp_key_bytes, "image/webp"
             if self.key_bytes is None:
                 self.key_bytes = jpeg(self.image, self.quality)
-                self.image = None
-            return self.key_bytes
+            return self.key_bytes, self.mime
+
+    def delta_for(self, codec="jpeg"):
+        with self.lock:
+            if codec == "webp" and self.delta_box is not None and self.image is not None and webp_available():
+                if self.webp_delta is None:
+                    l, t, r, b = self.delta_box
+                    data, mime = encode_image(self.image.crop((l, t, r, b)), self.quality, "webp")
+                    self.webp_delta = (l, t, r - l, b - t, data, mime)
+                return self.webp_delta
+            if self.delta is not None:
+                x, y, w, h, data = self.delta
+                return (x, y, w, h, data, self.mime)
+            return None
+
+    def tiles_for(self, codec="jpeg"):
+        with self.lock:
+            if not self.tile_boxes or self.image is None:
+                return None
+            eff_codec = "webp" if (codec == "webp" and webp_available()) else "jpeg"
+            cached = self.tiles_cache.get(eff_codec)
+            if cached is not None:
+                return cached
+            out = []
+            mime = "image/jpeg"
+            for l, t, r, b in self.tile_boxes:
+                data, mime = encode_image(self.image.crop((l, t, r, b)), self.quality, eff_codec)
+                out.append((l, t, r - l, b - t, data))
+            result = (out, mime)
+            self.tiles_cache[eff_codec] = result
+            return result
 
 
 class FrameEncoder:
@@ -195,9 +370,15 @@ class FrameEncoder:
             small = image.reduce(factor) if factor > 1 else image
         previous = self.previous if self.edge == max_edge else None
         bbox = None
+        diff_img = None
         if previous is not None and previous.size == small.size:
+            # Zero-allocation static-frame fast path before allocating an RGB difference image.
+            if previous == small:
+                self.digest = digest
+                return None
             from PIL import ImageChops
-            bbox = ImageChops.difference(previous, small).getbbox()
+            diff_img = ImageChops.difference(previous, small)
+            bbox = diff_img.getbbox()
             if bbox is None:
                 self.digest = digest
                 return None
@@ -206,8 +387,13 @@ class FrameEncoder:
         if bbox is not None:
             left, top, right, bottom = aligned(bbox, small.size)
             if (right - left) * (bottom - top) <= DELTA_MAX_AREA * small.size[0] * small.size[1]:
+                frame["delta_box"] = (left, top, right, bottom)
                 frame["delta"] = (left, top, right - left, bottom - top,
                                   jpeg(small.crop((left, top, right, bottom)), quality))
+            elif diff_img is not None:
+                tiles = compute_dirty_tiles(diff_img, small.size)
+                if tiles:
+                    frame["tile_boxes"] = tiles
         return frame
 
 
@@ -247,9 +433,33 @@ class LiveStream:
         self.hook_disabled = False
         self.policy = dict(DEFAULT_POLICY)
         self.published = deque(maxlen=32)
-        self.counters = {"captures": 0, "unchanged": 0, "frames": 0, "deltas": 0, "errors": 0,
+        self.counters = {"captures": 0, "unchanged": 0, "frames": 0, "deltas": 0, "tiles": 0, "errors": 0,
                          "threads_started": 0, "bytes_sent": 0, "capture_cpu_ms": 0.0}
         self.last_capture_ms = None
+        self._ws_tickets = {}
+
+    def issue_ws_ticket(self):
+        """Mint a single-use short-lived ticket for browser WebSocket upgrades (never exposes session bearer)."""
+        self.require_available()
+        now = time.monotonic()
+        ticket = secrets.token_hex(32)
+        with self.cond:
+            expired = [k for k, exp in self._ws_tickets.items() if exp <= now]
+            for k in expired:
+                del self._ws_tickets[k]
+            while len(self._ws_tickets) >= WS_MAX_TICKETS:
+                oldest = next(iter(self._ws_tickets))
+                del self._ws_tickets[oldest]
+            self._ws_tickets[ticket] = now + WS_TICKET_TTL_S
+        return {"ticket": ticket, "ttl_s": int(WS_TICKET_TTL_S)}
+
+    def consume_ws_ticket(self, ticket):
+        if not isinstance(ticket, str) or len(ticket) != 64:
+            return False
+        now = time.monotonic()
+        with self.cond:
+            exp = self._ws_tickets.pop(ticket, None)
+        return exp is not None and exp > now
 
     # Viewer requests -------------------------------------------------------------------------------------------
 
@@ -290,7 +500,8 @@ class LiveStream:
         if type(wait_ms) is not int or not 0 <= wait_ms <= MAX_WAIT_MS:
             raise CommandError("invalid_arguments", f"wait must be between 0 and {MAX_WAIT_MS} milliseconds.")
 
-    def next_frame(self, viewer, *, after=0, edge=960, fps=8, wait_ms=8000, delta=True, connected=None):
+    def next_frame(self, viewer, *, after=0, edge=960, fps=8, wait_ms=8000, delta=True, tiles=False,
+                   codec="jpeg", connected=None):
         """Wait for a frame newer than `after` and return the encoded response, or None if the viewer left."""
         self.require_available()
         self.validate(viewer, after, edge, fps, wait_ms)
@@ -333,7 +544,87 @@ class LiveStream:
                 state.seen = time.monotonic()
                 if self.viewers.get(viewer) is not state:
                     state.pending = 0
-        return self._response(frame, after if delta else 0, round((time.monotonic() - started) * 1000))
+        return self._response(
+            frame, after if delta else 0, round((time.monotonic() - started) * 1000),
+            tiles=tiles and delta, codec=codec,
+        )
+
+    def serve_websocket(self, conn, viewer, *, edge=960, fps=8, delta=True, tiles=True, codec="webp"):
+        """Stream ACK-windowed binary ULF1 frames over an upgraded RFC 6455 WebSocket connection."""
+        self.validate(viewer, 0, edge, fps, 0)
+        last_sent_seq = 0
+        acked_seq = 0
+        in_flight = 0
+        cur_edge = edge
+        cur_fps = fps
+        try:
+            conn.settimeout(0.05)
+            while not self.closed and not self._session_ended():
+                # Drain any client ACK / profile / ping / close frames without blocking push.
+                while True:
+                    try:
+                        readable = select.select([conn], [], [], 0)[0]
+                    except (OSError, ValueError):
+                        return
+                    if not readable:
+                        break
+                    try:
+                        opcode, payload = ws_recv_frame(conn)
+                    except (EOFError, OSError, ValueError):
+                        return
+                    if opcode == 0x08:  # Close
+                        try:
+                            ws_send_frame(conn, b"", opcode=0x08)
+                        except OSError:
+                            pass
+                        return
+                    if opcode == 0x09:  # Ping -> Pong
+                        try:
+                            ws_send_frame(conn, payload[:125], opcode=0x0A)
+                        except OSError:
+                            return
+                        continue
+                    if opcode == 0x01 and payload:  # JSON ACK / profile update
+                        try:
+                            msg = json.loads(payload.decode("utf-8"))
+                        except (ValueError, UnicodeDecodeError):
+                            continue
+                        if isinstance(msg, dict):
+                            if isinstance(msg.get("ack"), int) and msg["ack"] >= acked_seq:
+                                acked_seq = msg["ack"]
+                                in_flight = max(0, last_sent_seq - acked_seq)
+                            if isinstance(msg.get("edge"), int) and EDGE_LIMITS[0] <= msg["edge"] <= EDGE_LIMITS[1]:
+                                if msg["edge"] != cur_edge:
+                                    cur_edge = msg["edge"]
+                                    last_sent_seq = 0
+                                    in_flight = 0
+                            if isinstance(msg.get("fps"), int) and FPS_LIMITS[0] <= msg["fps"] <= FPS_LIMITS[1]:
+                                cur_fps = msg["fps"]
+                if in_flight >= WS_MAX_IN_FLIGHT:
+                    try:
+                        select.select([conn], [], [], 0.1)
+                    except (OSError, ValueError):
+                        return
+                    continue
+                data = self.next_frame(
+                    viewer, after=last_sent_seq, edge=cur_edge, fps=cur_fps,
+                    wait_ms=1000, delta=delta, tiles=tiles, codec=codec,
+                )
+                if data is None:
+                    return
+                meta, _ = decode_frame(data)
+                try:
+                    ws_send_frame(conn, data, opcode=0x02)
+                except OSError:
+                    return
+                if meta.get("kind") in ("key", "delta", "tiles"):
+                    last_sent_seq = int(meta.get("seq", last_sent_seq))
+                    in_flight += 1
+        finally:
+            try:
+                self.leave(viewer)
+            except Exception:
+                pass
 
     def leave(self, viewer):
         if not isinstance(viewer, str) or not VIEWER_ID.fullmatch(viewer):
@@ -362,7 +653,7 @@ class LiveStream:
             return None
         return max(state.edge for state in waiting), max(state.fps for state in waiting)
 
-    def _response(self, frame, after, waited_ms):
+    def _response(self, frame, after, waited_ms, *, tiles=False, codec="jpeg"):
         session = self.session
         width, height = getattr(session, "size", (0, 0))
         automation = getattr(session, "automation", None)
@@ -377,12 +668,23 @@ class LiveStream:
                         age_ms=round((time.monotonic() - frame.captured) * 1000))
             if frame.size:
                 meta.update(fw=frame.size[0], fh=frame.size[1])
-            if frame.delta is not None and frame.base == after and after:
-                x, y, w, h, payload = frame.delta
-                meta.update(kind="delta", base=frame.base, x=x, y=y, w=w, h=h)
+            d = frame.delta_for(codec) if (frame.base == after and after) else None
+            t = frame.tiles_for(codec) if (tiles and d is None and frame.base == after and after) else None
+            if d is not None:
+                x, y, w, h, payload, mime = d
+                meta.update(kind="delta", base=frame.base, x=x, y=y, w=w, h=h, mime=mime)
+            elif t is not None:
+                tile_items, mime = t
+                meta.update(
+                    kind="tiles",
+                    base=frame.base,
+                    mime=mime,
+                    tiles=[{"x": x, "y": y, "w": w, "h": h, "len": len(raw)} for x, y, w, h, raw in tile_items],
+                )
+                payload = b"".join(raw for _, _, _, _, raw in tile_items)
             else:
-                meta["kind"] = "key"
-                payload = frame.key()
+                payload, mime = frame.key(codec)
+                meta.update(kind="key", mime=mime)
         data = encode_frame(meta, payload)
         with self.cond:
             self.counters["bytes_sent"] += len(data)
@@ -623,15 +925,20 @@ class LiveStream:
             previous = self.frame
             self.seq += 1
             delta = encoded.get("delta")
+            tile_boxes = encoded.get("tile_boxes")
+            has_incremental = delta is not None or bool(tile_boxes)
             self.frame = Frame(
-                self.seq, previous.seq if previous is not None and delta is not None else 0,
+                self.seq, previous.seq if previous is not None and has_incremental else 0,
                 image=encoded.get("image"), key_bytes=encoded.get("key_bytes"), mime=encoded["mime"],
-                size=encoded.get("size"), delta=delta, captured=started, capture_ms=round(capture_s * 1000, 1),
+                size=encoded.get("size"), delta=delta, delta_box=encoded.get("delta_box"),
+                tile_boxes=tile_boxes, captured=started, capture_ms=round(capture_s * 1000, 1),
                 quality=60 if edge <= 400 else 72,
             )
             self.counters["frames"] += 1
             if delta is not None:
                 self.counters["deltas"] += 1
+            if tile_boxes:
+                self.counters["tiles"] += 1
             self.published.append(time.monotonic())
             self.cond.notify_all()
         return interval, True

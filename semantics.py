@@ -413,11 +413,14 @@ def build_index(nodes):
         nid = node.get("id")
         if nid is not None:
             by_id[nid] = node
-            children_by_id.setdefault(nid, [])
+            if nid not in children_by_id:
+                children_by_id[nid] = []
     for node in nodes:
         pid = node.get("parent_id")
-        if pid is not None and pid in children_by_id:
-            children_by_id[pid].append(node)
+        if pid is not None:
+            bucket = children_by_id.get(pid)
+            if bucket is not None:
+                bucket.append(node)
     return by_id, children_by_id
 
 
@@ -450,17 +453,33 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
             if not _role_matches(node, expected):
                 return False
         elif key == "text_contains":
-            if not any(expected in candidate for candidate in _string_fields(node, ("text", "name", "label"))):
-                return False
+            val = node.get("text")
+            if not (isinstance(val, str) and expected in val):
+                val = node.get("name")
+                if not (isinstance(val, str) and expected in val):
+                    val = node.get("label")
+                    if not (isinstance(val, str) and expected in val):
+                        return False
         elif key == "name_contains":
-            if not any(expected in candidate for candidate in _string_fields(node, ("name",))):
+            val = node.get("name")
+            if not (isinstance(val, str) and expected in val):
                 return False
         elif key == "label":
-            if not any(candidate == expected for candidate in _string_fields(node, ("label", "name", "text"))):
-                return False
+            if (
+                node.get("label") != expected
+                and node.get("name") != expected
+                and node.get("text") != expected
+            ) or not isinstance(expected, str) or not expected:
+                if not any(candidate == expected for candidate in _string_fields(node, ("label", "name", "text"))):
+                    return False
         elif key == "label_contains":
-            if not any(expected in candidate for candidate in _string_fields(node, ("label", "name", "text"))):
-                return False
+            val = node.get("label")
+            if not (isinstance(val, str) and expected in val):
+                val = node.get("name")
+                if not (isinstance(val, str) and expected in val):
+                    val = node.get("text")
+                    if not (isinstance(val, str) and expected in val):
+                        return False
         elif key == "value":
             val = node.get("value")
             if val is None:

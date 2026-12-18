@@ -25,7 +25,7 @@ from automation import Automation, CACHE_SIZE, HARNESS_REVISION, LEDGER_SIZE, RE
 from contract import COMMANDS, CommandError, REQUEST_ID, validate
 from exchange import Exchange
 from lease import HoldLease
-from live import FRAME_TYPE, LiveStream
+from live import FRAME_TYPE, LiveStream, webp_available, ws_accept_key
 from transports import prepare_transport
 
 
@@ -171,6 +171,8 @@ class Desktop:
         self.target = target
         self._x11_session = None
         self._x11_init_attempted = False
+        self._win32_capture = None
+        self._win32_init_attempted = False
         if self.target in ("windows", "ios"):
             import pyautogui
             self.gui = pyautogui
@@ -191,32 +193,51 @@ class Desktop:
                 self._x11_session = None
         return getattr(self, "_x11_session", None)
 
-    def close(self):
-        x11 = getattr(self, "_x11_session", None)
-        if x11 is not None:
-            self._x11_session = None
+    def _win32(self):
+        if self.target != "windows":
+            return None
+        if not getattr(self, "_win32_init_attempted", False):
+            self._win32_init_attempted = True
             try:
-                x11.close()
+                from win32_capture import Win32ScreenCapture
+                self._win32_capture = Win32ScreenCapture.open()
             except Exception:
-                pass
+                self._win32_capture = None
+        return getattr(self, "_win32_capture", None)
+
+    def close(self):
+        for attr in ("_x11_session", "_win32_capture"):
+            handle = getattr(self, attr, None)
+            if handle is not None:
+                setattr(self, attr, None)
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def capture(self):
         import io
         from PIL import Image, ImageGrab
-        image = self.quartz_frame() if self.target in ("macos", "ios") else None
-        if image is None and self.target == "linux":
-            x11 = self._x11()
-            if x11 is not None:
-                image = x11.capture_image()
-        if image is None:
-            image = ImageGrab.grab()
-        logical_size = image.size
+        logical_size = None
         if self.target in ("macos", "ios"):
             q = self.quartz
             bounds = q.CGDisplayBounds(q.CGMainDisplayID())
             logical_size = (int(bounds.size.width), int(bounds.size.height))
-            if image.size != logical_size:
-                image = image.resize(logical_size, Image.Resampling.BILINEAR)
+            image = self.quartz_frame(target_size=logical_size)
+        else:
+            image = None
+        if image is None and self.target == "linux":
+            x11 = self._x11()
+            if x11 is not None:
+                image = x11.capture_image()
+        if image is None and self.target == "windows":
+            w32 = self._win32()
+            if w32 is not None:
+                image = w32.capture_image()
+        if image is None:
+            image = ImageGrab.grab()
+        if logical_size is not None and image.size != logical_size:
+            image = image.resize(logical_size, Image.Resampling.BILINEAR)
         buffer = io.BytesIO()
         image.save(buffer, "PNG", compress_level=1)
         return buffer.getvalue()
@@ -225,9 +246,9 @@ class Desktop:
     # calls, so frames continue while a command runs, at a reduced rate.
     live_policy = {"exclusive": False, "min_interval": 0.066, "duty": 0.5, "busy_interval": 0.5}
 
-    def live_capture(self, _max_edge):
+    def live_capture(self, max_edge):
         if self.target in ("macos", "ios"):
-            image = self.quartz_frame()
+            image = self.quartz_frame(max_edge=int(max_edge or 0))
             if image is not None:
                 return image
         if self.target == "linux":
@@ -236,11 +257,45 @@ class Desktop:
                 image = x11.capture_image()
                 if image is not None:
                     return image
+        if self.target == "windows":
+            w32 = self._win32()
+            if w32 is not None:
+                image = w32.capture_image()
+                if image is not None:
+                    return image
         from PIL import ImageGrab
         return ImageGrab.grab()
 
-    def quartz_frame(self):
-        """Read the main display through Quartz instead of a `screencapture` process, when permitted."""
+    def _quartz_scale_frame(self, q, frame, dst_w, dst_h):
+        """Hardware/CoreGraphics downscale before copying pixels to Python (4x-9x less Retina RAM copied)."""
+        if not all(hasattr(q, fn) for fn in (
+            "CGColorSpaceCreateDeviceRGB", "CGBitmapContextCreate",
+            "CGContextSetInterpolationQuality", "CGContextDrawImage",
+        )):
+            return None
+        try:
+            from PIL import Image
+            cs = q.CGColorSpaceCreateDeviceRGB()
+            # kCGImageAlphaNoneSkipFirst (6) | kCGBitmapByteOrder32Little (0x2000) => BGRX
+            bitmap_info = 0x2000 | 6
+            stride = dst_w * 4
+            buf = bytearray(stride * dst_h)
+            ctx = q.CGBitmapContextCreate(buf, dst_w, dst_h, 8, stride, cs, bitmap_info)
+            if ctx is None:
+                return None
+            q.CGContextSetInterpolationQuality(ctx, getattr(q, "kCGInterpolationLow", 2))
+            q.CGContextDrawImage(ctx, q.CGRectMake(0, 0, dst_w, dst_h), frame)
+            return Image.frombytes("RGB", (dst_w, dst_h), bytes(buf), "raw", "BGRX", stride, 1)
+        except Exception:
+            return None
+
+    def quartz_frame(self, *, target_size=None, max_edge=0):
+        """Read the main display through Quartz instead of a `screencapture` process, when permitted.
+
+        When `target_size` or `max_edge` is smaller than the Retina backing store, downscales
+        in CoreGraphics before copying pixels into Python. Falls back cleanly to full-frame
+        copy or Pillow's screencapture path.
+        """
         q = getattr(self, "quartz", None)
         if q is None or getattr(self, "quartz_unavailable", False):
             return None
@@ -248,13 +303,34 @@ class Desktop:
             from PIL import Image
             if hasattr(q, "CGPreflightScreenCaptureAccess") and not q.CGPreflightScreenCaptureAccess():
                 raise PermissionError("Screen capture access is not granted.")
-            frame = q.CGDisplayCreateImage(q.CGMainDisplayID())
+            frame = None
+            if hasattr(q, "CGDisplayCreateImage"):
+                frame = q.CGDisplayCreateImage(q.CGMainDisplayID())
+            if frame is None and hasattr(q, "CGWindowListCreateImage"):
+                frame = q.CGWindowListCreateImage(
+                    q.CGRectInfinite,
+                    getattr(q, "kCGWindowListOptionOnScreenOnly", 1),
+                    getattr(q, "kCGNullWindowID", 0),
+                    getattr(q, "kCGWindowImageDefault", 0),
+                )
             info = q.CGImageGetBitmapInfo(frame) if frame is not None else 0
             # Accept only 32-bit little-endian pixels with the alpha or padding byte first, which is BGRX in memory.
             if (frame is None or q.CGImageGetBitsPerPixel(frame) != 32 or info & 0x7000 != 0x2000
                     or info & 0x1F not in (2, 4, 6)):
                 raise ValueError("Unsupported display pixel format.")
-            width, height = q.CGImageGetWidth(frame), q.CGImageGetHeight(frame)
+            width, height = int(q.CGImageGetWidth(frame)), int(q.CGImageGetHeight(frame))
+            dst_w, dst_h = width, height
+            if target_size is not None and target_size[0] > 0 and target_size[1] > 0:
+                if target_size[0] < width or target_size[1] < height:
+                    dst_w, dst_h = int(target_size[0]), int(target_size[1])
+            elif max_edge and max(width, height) > max_edge:
+                ratio = max_edge / float(max(width, height))
+                dst_w = max(1, int(round(width * ratio)))
+                dst_h = max(1, int(round(height * ratio)))
+            if (dst_w, dst_h) != (width, height):
+                scaled = self._quartz_scale_frame(q, frame, dst_w, dst_h)
+                if scaled is not None:
+                    return scaled
             stride = q.CGImageGetBytesPerRow(frame)
             data = bytes(q.CGDataProviderCopyData(q.CGImageGetDataProvider(frame)))
             if len(data) < stride * height:
@@ -615,6 +691,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, (ROOT / "client.html").read_bytes(), "text/html; charset=utf-8")
         elif self.path == "/live.js":
             self.reply(200, (ROOT / "dashboard_assets" / "live.js").read_bytes(), "text/javascript; charset=utf-8")
+        elif urlsplit(self.path).path == "/v2/live/ws":
+            self.live_ws()
         elif self.authorized():
             if self.path.startswith("/v2/live/"):
                 self.live_get()
@@ -628,7 +706,9 @@ class Handler(BaseHTTPRequestHandler):
                              "supported": not self.server.live.unsupported,
                              **({"reason": self.server.live.unsupported} if self.server.live.unsupported else {}),
                              "max_viewers": self.server.live.max_viewers,
-                             "input": "human_takeover", "frame_type": FRAME_TYPE},
+                             "input": "human_takeover", "frame_type": FRAME_TYPE,
+                             "ws": True, "tiles": True,
+                             "codecs": ["jpeg", "webp"] if webp_available() else ["jpeg"]},
                     "limits": {"max_batch_steps": 64, "replay_window": CACHE_SIZE,
                                "ledger_window": LEDGER_SIZE, "max_request_bytes": 131072,
                                "max_request_ids": REQUEST_ID_LIMIT},
@@ -796,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/v2/action", "/v2/batch"):
             self.execute_v2()
             return
-        if self.path in ("/v2/live/leave", "/v2/live/input"):
+        if self.path in ("/v2/live/leave", "/v2/live/input", "/v2/live/ws-ticket"):
             self.live_post()
             return
         if self.path != "/v1/input":
@@ -832,15 +912,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(200, {"ok": True})
 
-    def live_query(self, query):
+    def live_query(self, query, *, allow_ticket=False):
         try:
-            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query), max_num_fields=8)
+            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=bool(query), max_num_fields=12)
         except ValueError:
-            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait and delta query parameters.") from None
+            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait, delta, tiles and codec query parameters.") from None
         values = dict(pairs)
-        if (len(values) != len(pairs) or set(values) - {"viewer", "after", "edge", "fps", "wait", "delta"}
-                or "viewer" not in values or values.get("delta", "1") not in ("0", "1")):
-            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait and delta query parameters.")
+        allowed = {"viewer", "after", "edge", "fps", "wait", "delta", "tiles", "codec"}
+        if allow_ticket:
+            allowed.add("ticket")
+        if (len(values) != len(pairs) or set(values) - allowed
+                or "viewer" not in values or values.get("delta", "1") not in ("0", "1")
+                or values.get("tiles", "0") not in ("0", "1")
+                or values.get("codec", "jpeg") not in ("jpeg", "webp")):
+            raise CommandError("invalid_arguments", "Use viewer, after, edge, fps, wait, delta, tiles and codec query parameters.")
         numbers = {}
         for name, default in (("after", 0), ("edge", 960), ("fps", 8), ("wait", 8000)):
             raw = values.get(name)
@@ -851,6 +936,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 raise CommandError("invalid_arguments", f"{name} must be a non-negative integer.")
         numbers["delta"] = values.get("delta", "1") == "1"
+        numbers["tiles"] = values.get("tiles", "0") == "1"
+        numbers["codec"] = values.get("codec", "jpeg")
+        if allow_ticket:
+            numbers["ticket"] = values.get("ticket", "")
         return values["viewer"], numbers
 
     def peer_connected(self):
@@ -880,6 +969,7 @@ class Handler(BaseHTTPRequestHandler):
                 with live.slot():
                     data = live.next_frame(viewer, after=numbers["after"], edge=numbers["edge"], fps=numbers["fps"],
                                            wait_ms=numbers["wait"], delta=numbers["delta"],
+                                           tiles=numbers["tiles"], codec=numbers["codec"],
                                            connected=self.peer_connected)
                     if data is None:
                         self.close_connection = True
@@ -905,7 +995,58 @@ class Handler(BaseHTTPRequestHandler):
         except CommandError as error:
             self.reply(error.status, {"ok": False, "error": error_result(error)})
 
+    def live_ws(self):
+        """Upgrade an authenticated viewer to an ACK-windowed RFC 6455 binary live stream."""
+        live = self.server.live
+        parsed = urlsplit(self.path)
+        header_auth = self.headers.get("Authorization", "")
+        authed = False
+        if header_auth.startswith("Bearer "):
+            candidate = hashlib.sha256(header_auth.removeprefix("Bearer ").encode("utf-8")).hexdigest()
+            authed = hmac.compare_digest(candidate, self.server.digest)
+        try:
+            viewer, numbers = self.live_query(parsed.query, allow_ticket=True)
+            if not authed:
+                ticket = numbers.get("ticket", "")
+                if not live.consume_ws_ticket(ticket):
+                    self.reply(401, {"error": "Unauthorized"}, close=True)
+                    return
+            if self.headers.get("Upgrade", "").lower() != "websocket":
+                raise CommandError("invalid_arguments", "Expected WebSocket Upgrade header.", 426)
+            ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
+            if not ws_key or len(ws_key) > 64:
+                raise CommandError("invalid_arguments", "Missing Sec-WebSocket-Key header.", 400)
+            with live.slot():
+                accept = ws_accept_key(ws_key)
+                response = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n"
+                    "\r\n"
+                ).encode("ascii")
+                self.connection.sendall(response)
+                self.close_connection = True
+                live.serve_websocket(
+                    self.connection,
+                    viewer,
+                    edge=numbers["edge"],
+                    fps=numbers["fps"],
+                    delta=numbers["delta"],
+                    tiles=numbers["tiles"],
+                    codec=numbers["codec"],
+                )
+        except CommandError as error:
+            self.reply(error.status, {"ok": False, "error": error_result(error)}, close=True)
+
     def live_post(self):
+        if self.path == "/v2/live/ws-ticket":
+            self._drain_small_body()
+            try:
+                self.reply(200, self.server.live.issue_ws_ticket())
+            except CommandError as error:
+                self.reply(error.status, {"ok": False, "error": error_result(error)})
+            return
         body_read = False
         try:
             size = self.body_size()
@@ -1225,7 +1366,7 @@ def main(control):
     startup = duration_setting("UI_TEST_STARTUP_TIMEOUT", 1, 1800)
     live = live_settings(os.environ)
     processes = []
-    driver = remote_ios_driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
+    backend = driver = remote_ios_driver = transport = network = isolation_store = isolation_lease = xctest_proc = None
     with tempfile.TemporaryDirectory(prefix="live-ui-") as directory:
         work = Path(directory)
         try:
@@ -1507,6 +1648,11 @@ def main(control):
                         driver.close()
                     except Exception:
                         print("The platform driver could not complete cleanup", flush=True)
+                if backend is not None and backend is not driver and backend is not remote_ios_driver and hasattr(backend, "close"):
+                    try:
+                        backend.close()
+                    except Exception:
+                        print("The session backend could not complete cleanup", flush=True)
                 for process in reversed(processes):
                     try:
                         if process.poll() is None:

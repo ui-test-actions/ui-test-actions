@@ -2838,6 +2838,32 @@ class MacAccessibility:
             return {}
 
 
+def _enable_atspi_bulk_cache(desktop, pyatspi_mod):
+    """Enable AT-SPI2 bulk D-Bus caching (GetItems) on the desktop root when available."""
+    try:
+        atspi = getattr(pyatspi_mod, "Atspi", None)
+        cache_all = getattr(getattr(atspi, "Cache", None), "ALL", None) if atspi is not None else None
+        set_mask = getattr(desktop, "set_cache_mask", None)
+        if callable(set_mask) and cache_all is not None:
+            set_mask(cache_all)
+    except Exception:
+        pass
+
+
+def _atspi_interfaces(item):
+    """Return the cached AT-SPI interface set for *item*, or None when unavailable (e.g. unit mocks)."""
+    getter = getattr(item, "get_interfaces", None)
+    if not callable(getter):
+        return None
+    try:
+        raw = getter()
+    except Exception:
+        return None
+    if isinstance(raw, (list, tuple, set, frozenset)) and all(isinstance(x, str) for x in raw):
+        return frozenset(raw)
+    return None
+
+
 def linux_tree(limit=300, *, ref_store=None):
     from collections import deque
 
@@ -2847,6 +2873,7 @@ def linux_tree(limit=300, *, ref_store=None):
     roots = []
     try:
         desktop = pyatspi.Registry.getDesktop(0)
+        _enable_atspi_bulk_cache(desktop, pyatspi)
         for app in desktop:
             app_name = ""
             toolkit_name = ""
@@ -2883,24 +2910,27 @@ def linux_tree(limit=300, *, ref_store=None):
             state = item.getState()
             role = item.getRoleName()
             protected = item.getRole() == pyatspi.ROLE_PASSWORD_TEXT
+            ifaces = _atspi_interfaces(item)
             node_id = "atspi:" + path
             atspi_actions = []
             # Action names (e.g. "click", "activate") contain no secret text; collect them
             # even on ROLE_PASSWORD_TEXT so semantic focus/click works for JAW password fields (#68).
-            try:
-                act_iface = item.queryAction()
-                n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
-                for ai in range(n_act):
-                    aname = act_iface.getName(ai)
-                    if aname:
-                        atspi_actions.append(str(aname))
-            except Exception:
-                pass
+            if ifaces is None or "Action" in ifaces:
+                try:
+                    act_iface = item.queryAction()
+                    n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
+                    for ai in range(n_act):
+                        aname = act_iface.getName(ai)
+                        if aname:
+                            atspi_actions.append(str(aname))
+                except Exception:
+                    pass
+            visible = state.contains(pyatspi.STATE_SHOWING)
             values = {
                 "id": node_id, "role": role, "name": "" if protected else (item.name or "")[:512],
                 "parent_id": "atspi:" + path.rsplit(".", 1)[0] if "." in path else None,
                 "text": "", "enabled": state.contains(pyatspi.STATE_ENABLED),
-                "visible": state.contains(pyatspi.STATE_SHOWING), "bounds": None,
+                "visible": visible, "bounds": None,
                 "properties": {
                     "focused": state.contains(pyatspi.STATE_FOCUSED),
                     "selected": state.contains(pyatspi.STATE_SELECTED),
@@ -2922,18 +2952,20 @@ def linux_tree(limit=300, *, ref_store=None):
                 native_meta["atspi_actions"] = atspi_actions
             if native_meta:
                 values["native"] = native_meta
-            try:
-                rect = item.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-                if values["visible"] and rect.width > 0 and rect.height > 0:
-                    values["bounds"] = box(rect.x, rect.y, rect.width, rect.height)
-            except Exception:
-                pass
-            if not protected:
+            if visible and (ifaces is None or "Component" in ifaces):
                 try:
-                    component = item.queryText()
-                    values["text"] = component.getText(0, min(component.characterCount, 2048))
+                    rect = item.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                    if rect.width > 0 and rect.height > 0:
+                        values["bounds"] = box(rect.x, rect.y, rect.width, rect.height)
                 except Exception:
                     pass
+            if not protected:
+                if ifaces is None or "Text" in ifaces:
+                    try:
+                        component = item.queryText()
+                        values["text"] = component.getText(0, min(component.characterCount, 2048))
+                    except Exception:
+                        pass
                 room = limit - len(nodes) - len(queue) - 1
                 count = min(max(0, room), item.childCount)
                 truncated = truncated or count < item.childCount

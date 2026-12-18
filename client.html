@@ -99,11 +99,20 @@
       const capabilities = await (await request('/v2/capabilities')).json()
       if (!capabilities.live?.enabled) throw new Error(capabilities.live?.reason || 'Live view is disabled for this session.')
       player?.stop()
+      const preferCodec = capabilities.live?.codecs?.includes('webp') ? 'webp' : 'jpeg'
       player = new LivePlayer({
         canvas: $('frame'),
         edge: Number($('quality').value),
+        openSocket: capabilities.live?.ws ? async ({ edge, fps, viewer }) => {
+          const { ticket } = await (await request('/v2/live/ws-ticket', {})).json()
+          const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+          const query = new URLSearchParams({ viewer, edge, fps, tiles: '1', codec: preferCodec, ticket })
+          return new WebSocket(proto + '//' + location.host + '/v2/live/ws?' + query)
+        } : null,
         fetchFrame: async ({ after, edge, fps, wait, viewer, signal }) => {
           const query = new URLSearchParams({ viewer, after, edge, fps, wait })
+          query.set('tiles', '1')
+          query.set('codec', preferCodec)
           return (await request('/v2/live/frame?' + query, null, { signal })).arrayBuffer()
         },
         leave: viewer => request('/v2/live/leave', { viewer }, { keepalive: true }),

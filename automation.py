@@ -50,6 +50,9 @@ _READ_ONLY_COMMANDS = frozenset({
     "files.list", "files.read",
 })
 
+_BATCH_TREE_SAFE_COMMANDS = _READ_ONLY_COMMANDS - frozenset({"element.wait", "ui.settle", "tree.diff", "visual.wait"})
+_BATCH_TREE_REUSE_CONSUMERS = frozenset({"element.find", "element.assert"})
+
 _ACCEPT_LABELS = ("Allow", "While using the app", "Only this time", "Allow While Using App",
                   "Allow Once", "OK", "Ok", "Confirm", "Continue", "Done", "Accept", "Yes")
 _DENY_LABELS = ("Don't allow", "Don’t allow", "Don't Allow", "Don’t Allow", "Deny", "Cancel",
@@ -304,8 +307,15 @@ class Automation:
         output = []
         batch_deadline = time.monotonic() + batch_timeout_s
         first_error_status = None
+        if batch:
+            self._batch_tree_cache = {}
+            self._batch_current_command = None
         try:
             for idx, (name, params) in enumerate(commands):
+                if batch:
+                    self._batch_current_command = name
+                    if name not in _BATCH_TREE_SAFE_COMMANDS:
+                        self._batch_tree_cache.clear()
                 sid = step_ids[idx] if batch else request_id
                 explicit_sid = operations[idx].get("step_id") if batch else None
                 # Idempotent step replay for resumed batches!
@@ -432,6 +442,8 @@ class Automation:
                     if policy == "stop_on_error":
                         break
                 finally:
+                    if batch and name not in _BATCH_TREE_SAFE_COMMANDS and getattr(self, "_batch_tree_cache", None) is not None:
+                        self._batch_tree_cache.clear()
                     if name != "performance.observations" and len(output) > count:
                         self.timings.append({"command": name,
                                              "milliseconds": round((time.monotonic() - started) * 1000, 3),
@@ -446,6 +458,10 @@ class Automation:
             self.active_command = None
             self.active_started = None
             raise
+        finally:
+            if batch:
+                self._batch_tree_cache = None
+                self._batch_current_command = None
 
         reply = (
             {"request_id": request_id, "ok": status == 200, "policy": policy,
@@ -996,8 +1012,27 @@ class Automation:
             driver_params["wait_idle_ms"] = wait_idle_ms
         if _settle_poll:
             driver_params["_settle_poll"] = True
+        self._last_capture_batch_cached = False
+        batch_cache = getattr(self, "_batch_tree_cache", None)
+        batch_cmd = getattr(self, "_batch_current_command", None)
+        cache_key = (limit, window_id, scope, include_hidden, max_depth)
+        used_batch_cache = False
         t0 = time.monotonic()
-        data = self.driver.execute("tree.snapshot", driver_params)
+        if (
+            batch_cache is not None
+            and not force_refresh
+            and not wait_idle_ms
+            and not _settle_poll
+            and batch_cmd in _BATCH_TREE_REUSE_CONSUMERS
+            and cache_key in batch_cache
+        ):
+            data = batch_cache[cache_key]
+            used_batch_cache = True
+            self._last_capture_batch_cached = True
+        else:
+            data = self.driver.execute("tree.snapshot", driver_params)
+            if batch_cache is not None and not _settle_poll and batch_cmd in _BATCH_TREE_SAFE_COMMANDS:
+                batch_cache[cache_key] = data
         total_ms = round((time.monotonic() - t0) * 1000, 2)
         if isinstance(data, list):
             data = {"nodes": data}
@@ -1007,7 +1042,11 @@ class Automation:
         if window_id is not None and getattr(self.session, "target", None) in ("linux", "windows", "macos"):
             nodes = self._tag_desktop_window(nodes, window_id)
         perf = dict(data.get("performance") or {})
-        perf.setdefault("total_ms", total_ms)
+        if used_batch_cache:
+            perf["cache_hit"] = True
+            perf["total_ms"] = total_ms
+        else:
+            perf.setdefault("total_ms", total_ms)
         self.snapshot_timings.append({
             "total_ms": perf["total_ms"],
             "extract_ms": perf.get("extract_ms"),
@@ -1583,6 +1622,9 @@ class Automation:
                 time.sleep(min(remaining, interval))
 
         observation = observe()
+        if name == "element.assert" and not observation["satisfied"] and getattr(self, "_last_capture_batch_cached", False):
+            # Re-verify once against a live tree before failing an assertion served from batch cache.
+            observation = observe(force_refresh=True)
         mismatches = observation.pop("mismatches", {})
         if name == "element.assert" and not observation["satisfied"]:
             raise CommandError(

@@ -6,6 +6,7 @@ from collections import OrderedDict, deque
 import copy
 import re
 import secrets
+import threading
 import unicodedata
 
 from semantics import build_index, match_node, unified_label
@@ -715,23 +716,28 @@ def _index_for_diff_with_cmp(
     return indexed, sibling_order, cmp_map, cleaned_labels
 
 
-_DIFF_INDEX_CACHE: OrderedDict[int, tuple[dict, OrderedDict[str, dict], dict[str, tuple], dict[str, str]]] = OrderedDict()
+_DIFF_INDEX_CACHE_LOCK = threading.Lock()
+_DIFF_INDEX_CACHE: OrderedDict[int, tuple[dict, str | None, int, OrderedDict[str, dict], dict[str, tuple], dict[str, str]]] = OrderedDict()
 _DIFF_INDEX_CACHE_MAX = 8
 
 
 def _get_or_build_diff_index(
     snapshot: dict,
 ) -> tuple[OrderedDict[str, dict], dict[str, tuple], dict[str, str]]:
-    """Return cached (indexed, cmp_map, cleaned_labels) for *snapshot* without mutating any public dict."""
+    """Return thread-safe cached (indexed, cmp_map, cleaned_labels) for *snapshot* without mutating any public dict."""
     key = id(snapshot)
-    cached = _DIFF_INDEX_CACHE.get(key)
-    if cached is not None and cached[0] is snapshot:
-        _DIFF_INDEX_CACHE.move_to_end(key)
-        return cached[1], cached[2], cached[3]
+    snap_id = snapshot.get("snapshot_id")
+    node_count = len(snapshot.get("nodes") or ())
+    with _DIFF_INDEX_CACHE_LOCK:
+        cached = _DIFF_INDEX_CACHE.get(key)
+        if cached is not None and cached[0] is snapshot and cached[1] == snap_id and cached[2] == node_count:
+            _DIFF_INDEX_CACHE.move_to_end(key)
+            return cached[3], cached[4], cached[5]
     idx, _, cmp_map, cleaned_labels = _index_for_diff_with_cmp(snapshot)
-    _DIFF_INDEX_CACHE[key] = (snapshot, idx, cmp_map, cleaned_labels)
-    while len(_DIFF_INDEX_CACHE) > _DIFF_INDEX_CACHE_MAX:
-        _DIFF_INDEX_CACHE.popitem(last=False)
+    with _DIFF_INDEX_CACHE_LOCK:
+        _DIFF_INDEX_CACHE[key] = (snapshot, snap_id, node_count, idx, cmp_map, cleaned_labels)
+        while len(_DIFF_INDEX_CACHE) > _DIFF_INDEX_CACHE_MAX:
+            _DIFF_INDEX_CACHE.popitem(last=False)
     return idx, cmp_map, cleaned_labels
 
 

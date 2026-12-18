@@ -19,6 +19,16 @@ final class UitaXCTestRunner: XCTestCase {
     private let serverQueue = DispatchQueue(label: "dev.uitest.xctest.server")
     private var authToken: String = ""
     private var defaultBundleId: String = ""
+    private var appCache: [String: XCUIApplication] = [:]
+
+    private func cachedApp(_ bundleId: String) -> XCUIApplication {
+        if let existing = appCache[bundleId] {
+            return existing
+        }
+        let app = XCUIApplication(bundleIdentifier: bundleId)
+        appCache[bundleId] = app
+        return app
+    }
 
     private var shouldStop: Bool {
         get {
@@ -73,6 +83,9 @@ final class UitaXCTestRunner: XCTestCase {
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
+        if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcpOptions.noDelay = true
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
             XCTFail("Invalid port \(portNum)")
             return
@@ -112,6 +125,33 @@ final class UitaXCTestRunner: XCTestCase {
     private static let maxKeepAliveRequests = 256
     private static let firstRequestTimeoutSeconds: TimeInterval = 15.0
     private static let keepAliveIdleSeconds: TimeInterval = 60.0
+    private static let headerTerminator = Data("\r\n\r\n".utf8)
+    private static let priorityRemoteHosts: [String] = [
+        "com.apple.DocumentManagerUICore.Service",
+        "com.apple.DocumentsApp",
+        "com.apple.DocumentManagerUICore",
+        "com.apple.FileProviderUI",
+        "com.apple.mobileslideshow",
+        "com.apple.mobileslideshow.photospicker",
+        "com.apple.Photos.PhotosPicker",
+        "com.apple.PhotosUIService",
+        "com.apple.SharingViewService",
+        "com.apple.UIKit.ShareUI",
+        "com.apple.ShareSheet",
+        "com.apple.camera",
+        "com.apple.CameraViewService",
+        "com.apple.springboard",
+    ]
+    private static let defaultOrderedRemoteHosts: [String] = {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for c in priorityRemoteHosts + remoteSystemBundles {
+            if !c.isEmpty && seen.insert(c).inserted {
+                ordered.append(c)
+            }
+        }
+        return ordered
+    }()
 
     private var runnerHash: String {
         if let h = Bundle.main.infoDictionary?["UitaRunnerHash"] as? String, !h.isEmpty {
@@ -231,7 +271,7 @@ final class UitaXCTestRunner: XCTestCase {
     }
 
     private static func tryParseHTTPRequest(from data: Data) -> ParsedHTTPRequest? {
-        guard let headerRange = data.range(of: Data("\r\n\r\n".utf8)) else {
+        guard let headerRange = data.range(of: Self.headerTerminator) else {
             return nil
         }
         let headerData = data.subdata(in: 0..<headerRange.lowerBound)
@@ -340,7 +380,9 @@ final class UitaXCTestRunner: XCTestCase {
             ? "Connection: keep-alive\r\nKeep-Alive: timeout=\(Int(Self.keepAliveIdleSeconds)), max=\(Self.maxKeepAliveRequests)"
             : "Connection: close"
         let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n\(connHeader)\r\n\r\n"
-        var packet = Data(head.utf8)
+        let headData = Data(head.utf8)
+        var packet = Data(capacity: headData.count + body.count)
+        packet.append(headData)
         packet.append(body)
         conn.send(content: packet, completion: .contentProcessed { [weak self] sendErr in
             guard let self = self else {
@@ -396,7 +438,9 @@ final class UitaXCTestRunner: XCTestCase {
             return
         }
         let (path, query) = parseQuery(target)
-        let jsonBody = (try? JSONSerialization.jsonObject(with: body, options: [])) as? [String: Any] ?? [:]
+        let jsonBody: [String: Any] = body.isEmpty
+            ? [:]
+            : ((try? JSONSerialization.jsonObject(with: body, options: [])) as? [String: Any] ?? [:])
 
         if path == "/health" {
             let up = Int(Date().timeIntervalSince(startTime) * 1000)
@@ -437,8 +481,12 @@ final class UitaXCTestRunner: XCTestCase {
                 let maxDepth = Int(query["max_depth"] ?? "48") ?? 48
                 let budgetMs = Int(query["budget_ms"] ?? "2500") ?? 2500
                 let extraRaw = query["extra_bundles"] ?? ""
-                let extraBundles = extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                let payload = self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles, budgetMs: budgetMs)
+                let extraBundles = extraRaw.isEmpty
+                    ? []
+                    : extraRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                let payload = autoreleasepool {
+                    self.captureSnapshot(bundleId: bundleId, includeRemote: includeRemote, maxDepth: maxDepth, extraBundles: extraBundles, budgetMs: budgetMs)
+                }
                 self.sendJSON(conn, status: 200, object: payload, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("GET", "/screenshot"):
@@ -447,43 +495,50 @@ final class UitaXCTestRunner: XCTestCase {
                 let scale = max(0.25, min(1.0, rawScale))
                 let rawQuality = Double(query["quality"] ?? "80") ?? 80.0
                 let quality = CGFloat(max(20.0, min(98.0, rawQuality)) / 100.0)
-                let shot = XCUIScreen.main.screenshot()
-                let img = shot.image
-                let pixelWidth = img.cgImage.map { CGFloat($0.width) } ?? (img.size.width * img.scale)
-                let pixelHeight = img.cgImage.map { CGFloat($0.height) } ?? (img.size.height * img.scale)
+                let encoded: (String, Data)? = autoreleasepool {
+                    let shot = XCUIScreen.main.screenshot()
+                    if fmt != "jpeg" && fmt != "jpg" && scale >= 0.99 {
+                        return ("image/png", shot.pngRepresentation)
+                    }
+                    let img = shot.image
+                    let pixelWidth = img.cgImage.map { CGFloat($0.width) } ?? (img.size.width * img.scale)
+                    let pixelHeight = img.cgImage.map { CGFloat($0.height) } ?? (img.size.height * img.scale)
 
-                func renderScaledPixelImage(_ factor: Double) -> UIImage {
-                    let targetSize = CGSize(
-                        width: max(1, round(pixelWidth * CGFloat(factor))),
-                        height: max(1, round(pixelHeight * CGFloat(factor)))
-                    )
-                    let rendererFormat = UIGraphicsImageRendererFormat()
-                    rendererFormat.scale = 1.0
-                    rendererFormat.opaque = true
-                    let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
-                    return renderer.image { _ in
-                        img.draw(in: CGRect(origin: .zero, size: targetSize))
+                    func renderScaledPixelImage(_ factor: Double) -> UIImage {
+                        let targetSize = CGSize(
+                            width: max(1, round(pixelWidth * CGFloat(factor))),
+                            height: max(1, round(pixelHeight * CGFloat(factor)))
+                        )
+                        let rendererFormat = UIGraphicsImageRendererFormat()
+                        rendererFormat.scale = 1.0
+                        rendererFormat.opaque = true
+                        rendererFormat.preferredRange = .standard
+                        let renderer = UIGraphicsImageRenderer(size: targetSize, format: rendererFormat)
+                        return renderer.image { _ in
+                            img.draw(in: CGRect(origin: .zero, size: targetSize))
+                        }
+                    }
+
+                    if fmt == "jpeg" || fmt == "jpg" {
+                        let targetImg = scale < 0.99 ? renderScaledPixelImage(scale) : img
+                        guard let jpg = targetImg.jpegData(compressionQuality: quality) else {
+                            return nil
+                        }
+                        return ("image/jpeg", jpg)
+                    } else {
+                        let resized = renderScaledPixelImage(scale)
+                        guard let png = resized.pngData() else {
+                            return nil
+                        }
+                        return ("image/png", png)
                     }
                 }
-
-                if fmt == "jpeg" || fmt == "jpg" {
-                    let targetImg = scale < 0.99 ? renderScaledPixelImage(scale) : img
-                    guard let jpg = targetImg.jpegData(compressionQuality: quality) else {
-                        self.sendJSON(conn, status: 500, object: ["ok": false, "error": "jpeg_encode_failed"], keepAlive: false)
-                        return
-                    }
-                    self.sendRaw(conn, status: 200, contentType: "image/jpeg", body: jpg, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
-                } else if scale < 0.99 {
-                    let resized = renderScaledPixelImage(scale)
-                    guard let png = resized.pngData() else {
-                        self.sendJSON(conn, status: 500, object: ["ok": false, "error": "png_encode_failed"], keepAlive: false)
-                        return
-                    }
-                    self.sendRaw(conn, status: 200, contentType: "image/png", body: png, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
-                } else {
-                    let png = shot.pngRepresentation
-                    self.sendRaw(conn, status: 200, contentType: "image/png", body: png, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
+                guard let (contentType, bodyData) = encoded else {
+                    let errName = (fmt == "jpeg" || fmt == "jpg") ? "jpeg_encode_failed" : "png_encode_failed"
+                    self.sendJSON(conn, status: 500, object: ["ok": false, "error": errName], keepAlive: false)
+                    return
                 }
+                self.sendRaw(conn, status: 200, contentType: contentType, body: bodyData, keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
 
             case ("POST", "/tap"):
                 guard let x = jsonBody["x"] as? Double ?? (jsonBody["x"] as? Int).map(Double.init),
@@ -589,7 +644,7 @@ final class UitaXCTestRunner: XCTestCase {
                 }
                 let t0 = Date()
                 let bundleId = (jsonBody["bundle_id"] as? String) ?? self.defaultBundleId
-                let app = bundleId.isEmpty ? XCUIApplication() : XCUIApplication(bundleIdentifier: bundleId)
+                let app = bundleId.isEmpty ? XCUIApplication() : self.cachedApp(bundleId)
                 app.typeText(text)
                 let elapsedMs = round(Date().timeIntervalSince(t0) * 1000.0 * 100.0) / 100.0
                 self.sendJSON(conn, status: 200, object: ["ok": true, "elapsed_ms": elapsedMs], keepAlive: keepAlive, remainder: remainder, handledCount: handledCount)
@@ -657,7 +712,7 @@ final class UitaXCTestRunner: XCTestCase {
         ]
 
         for bid in candidates {
-            let app = XCUIApplication(bundleIdentifier: bid)
+            let app = cachedApp(bid)
             let state = app.state
             if bid != "com.apple.springboard" && state != .runningForeground && state != .runningBackground {
                 continue
@@ -702,7 +757,7 @@ final class UitaXCTestRunner: XCTestCase {
         // Always anchor non-modal screen coordinates on SpringBoard: externally launched apps
         // (simctl launch, including Compose Multiplatform / Skia MTKView apps) can drop taps
         // when XCUICoordinate is rooted on XCUIApplication(bundleIdentifier: appBundleId).
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let springboard = cachedApp("com.apple.springboard")
         let coord = springboard.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y))
         return (coord, "xcui_springboard_coordinate_tap", "com.apple.springboard")
     }
@@ -716,19 +771,12 @@ final class UitaXCTestRunner: XCTestCase {
         var diagnostics: [String: Any] = [:]
         var seenBundles = Set<String>()
 
-        func countNodes(_ dict: [String: Any]) -> Int {
-            var n = 1
-            if let kids = dict["children"] as? [[String: Any]] {
-                for k in kids { n += countNodes(k) }
-            }
-            return n
-        }
-
         func containsModalElement(_ snap: XCUIElementSnapshot, depth: Int = 0) -> Bool {
             if depth > 8 { return false }
             let f = snap.frame
             let hasFrame = f.size.width.isFinite && f.size.height.isFinite && f.size.width > 1.0 && f.size.height > 1.0
-            if hasFrame && (snap.elementType == .alert || snap.elementType == .sheet || snap.elementType == .dialog || snap.elementType == .popover) {
+            let elemType = snap.elementType
+            if hasFrame && (elemType == .alert || elemType == .sheet || elemType == .dialog || elemType == .popover) {
                 return true
             }
             for child in snap.children {
@@ -772,7 +820,7 @@ final class UitaXCTestRunner: XCTestCase {
                 return
             }
             seenBundles.insert(bid)
-            let app = XCUIApplication(bundleIdentifier: bid)
+            let app = cachedApp(bid)
             // IMPORTANT: NEVER call app.activate() here — calling activate() cancels presented sheets/pickers!
             // Skip `.notRunning` (1) and `.runningBackgroundSuspended` (2): snapshotting suspended services
             // stalls XCTest for ~10s and starves live foreground remote sheets (e.g. DocumentManagerUICore.Service).
@@ -786,10 +834,10 @@ final class UitaXCTestRunner: XCTestCase {
                     diagnostics[bid] = ["state": state.rawValue, "skipped": "no_visible_content"]
                     return
                 }
-                var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote)
+                var total = 0
+                var serialized = serializeSnapshot(snap, ownerBundle: bid, depth: 0, maxDepth: maxDepth, isRemote: isRemote, nodeCount: &total)
                 serialized["owner_app"] = bid
                 serialized["is_remote_host"] = isRemote
-                let total = countNodes(serialized)
                 diagnostics[bid] = ["state": state.rawValue, "nodes": total]
                 let children = (serialized["children"] as? [[String: Any]]) ?? []
                 if !children.isEmpty || !isRemote {
@@ -807,30 +855,21 @@ final class UitaXCTestRunner: XCTestCase {
         if includeRemote {
             // Probe live launchctl-discovered remote UI services (extraBundles) FIRST,
             // then known high-priority foreground sheet/picker/share/camera hosts and SpringBoard modals.
-            let priorityHosts = [
-                "com.apple.DocumentManagerUICore.Service",
-                "com.apple.DocumentsApp",
-                "com.apple.DocumentManagerUICore",
-                "com.apple.FileProviderUI",
-                "com.apple.mobileslideshow",
-                "com.apple.mobileslideshow.photospicker",
-                "com.apple.Photos.PhotosPicker",
-                "com.apple.PhotosUIService",
-                "com.apple.SharingViewService",
-                "com.apple.UIKit.ShareUI",
-                "com.apple.ShareSheet",
-                "com.apple.camera",
-                "com.apple.CameraViewService",
-                "com.apple.springboard",
-            ]
-            let rawCandidates = extraBundles + priorityHosts + Self.remoteSystemBundles
-            var ordered: [String] = []
-            var seenCand = Set<String>()
-            for c in rawCandidates {
-                if !c.isEmpty && !seenCand.contains(c) {
-                    seenCand.insert(c)
-                    ordered.append(c)
+            let ordered: [String]
+            if extraBundles.isEmpty {
+                ordered = Self.defaultOrderedRemoteHosts
+            } else {
+                let priorityHosts = Self.priorityRemoteHosts
+                let rawCandidates = extraBundles + priorityHosts + Self.remoteSystemBundles
+                var merged: [String] = []
+                merged.reserveCapacity(rawCandidates.count)
+                var seenCand = Set<String>()
+                for c in rawCandidates {
+                    if !c.isEmpty && seenCand.insert(c).inserted {
+                        merged.append(c)
+                    }
                 }
+                ordered = merged
             }
             for host in ordered.prefix(20) {
                 if Date().timeIntervalSince(t0) > budgetSeconds {
@@ -838,18 +877,20 @@ final class UitaXCTestRunner: XCTestCase {
                     continue
                 }
                 if host == "com.apple.springboard" {
-                    let app = XCUIApplication(bundleIdentifier: host)
+                    let app = cachedApp(host)
                     if let snap = try? app.snapshot() {
+                        let sbState = app.state.rawValue
                         let hasModal = containsModalElement(snap)
                         if hasModal {
-                            var serialized = serializeSnapshot(snap, ownerBundle: host, depth: 0, maxDepth: maxDepth, isRemote: true)
+                            var total = 0
+                            var serialized = serializeSnapshot(snap, ownerBundle: host, depth: 0, maxDepth: maxDepth, isRemote: true, nodeCount: &total)
                             serialized["owner_app"] = host
                             serialized["is_remote_host"] = true
                             roots.append(serialized)
                             probedBundles.append(host)
-                            diagnostics[host] = ["state": app.state.rawValue, "nodes": countNodes(serialized), "modal": true]
+                            diagnostics[host] = ["state": sbState, "nodes": total, "modal": true]
                         } else {
-                            diagnostics[host] = ["state": app.state.rawValue, "modal": false]
+                            diagnostics[host] = ["state": sbState, "modal": false]
                         }
                     }
                 } else {
@@ -944,29 +985,34 @@ final class UitaXCTestRunner: XCTestCase {
         ownerBundle: String,
         depth: Int,
         maxDepth: Int,
-        isRemote: Bool
+        isRemote: Bool,
+        nodeCount: inout Int
     ) -> [String: Any] {
+        nodeCount += 1
         let f = snap.frame
-        let roleName = Self.elementTypeName(snap.elementType)
-        let isSecure = snap.elementType == .secureTextField
-        var out: [String: Any] = [
-            "role": roleName,
-            "type": roleName,
-            "owner_app": ownerBundle,
-            "enabled": snap.isEnabled,
-            "selected": snap.isSelected,
-            "is_remote": isRemote,
-            "frame": [
-                "x": f.origin.x.isFinite ? f.origin.x : 0.0,
-                "y": f.origin.y.isFinite ? f.origin.y : 0.0,
-                "width": f.size.width.isFinite ? f.size.width : 0.0,
-                "height": f.size.height.isFinite ? f.size.height : 0.0,
-            ],
+        let elemType = snap.elementType
+        let roleName = Self.elementTypeName(elemType)
+        let isSecure = elemType == .secureTextField
+        var out = Dictionary<String, Any>(minimumCapacity: 13)
+        out["role"] = roleName
+        out["type"] = roleName
+        out["owner_app"] = ownerBundle
+        out["enabled"] = snap.isEnabled
+        out["selected"] = snap.isSelected
+        out["is_remote"] = isRemote
+        out["frame"] = [
+            "x": f.origin.x.isFinite ? f.origin.x : 0.0,
+            "y": f.origin.y.isFinite ? f.origin.y : 0.0,
+            "width": f.size.width.isFinite ? f.size.width : 0.0,
+            "height": f.size.height.isFinite ? f.size.height : 0.0,
         ]
         if !isSecure {
-            if !snap.label.isEmpty { out["AXLabel"] = snap.label }
-            if !snap.title.isEmpty { out["title"] = snap.title }
-            if !snap.identifier.isEmpty { out["AXUniqueId"] = snap.identifier }
+            let label = snap.label
+            if !label.isEmpty { out["AXLabel"] = label }
+            let title = snap.title
+            if !title.isEmpty { out["title"] = title }
+            let identifier = snap.identifier
+            if !identifier.isEmpty { out["AXUniqueId"] = identifier }
             if let placeholder = snap.placeholderValue, !placeholder.isEmpty {
                 out["placeholder"] = placeholder
             }
@@ -981,9 +1027,14 @@ final class UitaXCTestRunner: XCTestCase {
         if depth < maxDepth && !isSecure {
             let kids = snap.children
             if !kids.isEmpty {
-                out["children"] = kids.map {
-                    serializeSnapshot($0, ownerBundle: ownerBundle, depth: depth + 1, maxDepth: maxDepth, isRemote: isRemote)
+                var serializedKids: [[String: Any]] = []
+                serializedKids.reserveCapacity(kids.count)
+                for kid in kids {
+                    serializedKids.append(
+                        serializeSnapshot(kid, ownerBundle: ownerBundle, depth: depth + 1, maxDepth: maxDepth, isRemote: isRemote, nodeCount: &nodeCount)
+                    )
                 }
+                out["children"] = serializedKids
             }
         }
         return out

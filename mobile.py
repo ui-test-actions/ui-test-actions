@@ -12,6 +12,9 @@ def output(*args, timeout=20, stderr=None):
     return subprocess.check_output(args, timeout=timeout, stderr=stderr)
 
 
+_DEFAULT_OUTPUT = output
+
+
 def raw_screencap_image(data):
     """Decode `screencap` raw output: a 12 or 16 byte header, then RGBA_8888 or RGBX_8888 pixels."""
     if len(data) < 16:
@@ -55,11 +58,45 @@ class Android:
         serial = select_device(device, online, "online ADB device")
         self.adb = ("adb", "-s", serial)
         self.transport = next(entry["transport"] for entry in parsed if entry["id"] == serial)
+        self.daemon = None
+
+    def _wire_exec_out(self, command, *, timeout=15.0):
+        """Use direct ADB server TCP socket when `output` is not mocked, returning None to fall back."""
+        if output is not _DEFAULT_OUTPUT or len(self.adb) < 3 or self.adb[0] != "adb":
+            return None
+        try:
+            import adb_wire
+            return adb_wire.exec_out(self.adb[-1], command, timeout=timeout)
+        except Exception:
+            return None
+
+    def _wire_shell(self, command, *, timeout=20.0):
+        if output is not _DEFAULT_OUTPUT or len(self.adb) < 3 or self.adb[0] != "adb":
+            return None
+        try:
+            import adb_wire
+            rc, stdout, _ = adb_wire.shell_v2(self.adb[-1], command, timeout=timeout)
+            if rc == 0:
+                return stdout
+            return None
+        except Exception:
+            return None
 
     def capture(self):
+        daemon = getattr(self, "daemon", None)
+        if daemon is not None:
+            try:
+                shot = daemon.screenshot(fmt="png", max_edge=0)
+                if shot and shot.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return shot
+            except Exception:
+                pass
         if self.adb[-1].startswith("emulator-") and not getattr(self, "raw_unavailable", False):
             try:
-                image = raw_screencap_image(output(*self.adb, "exec-out", "screencap", timeout=15))
+                raw_bytes = self._wire_exec_out("screencap", timeout=15.0)
+                if raw_bytes is None:
+                    raw_bytes = output(*self.adb, "exec-out", "screencap", timeout=15)
+                image = raw_screencap_image(raw_bytes)
             except ImportError:
                 image = None
             else:
@@ -71,23 +108,42 @@ class Android:
                         image.save(buf, "PNG")
                     return buf.getvalue()
                 self.raw_unavailable = True
+        wire_png = self._wire_exec_out("screencap -p", timeout=20.0)
+        if wire_png and wire_png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return wire_png
         return output(*self.adb, "exec-out", "screencap", "-p")
 
     # Screen captures run beside adb input and accessibility calls, at a reduced rate while a command runs.
     live_policy = {"exclusive": False, "min_interval": 0.1, "duty": 0.35, "busy_interval": 0.75}
 
-    def live_capture(self, _max_edge):
-        """Frame for live view. A local emulator sends its raw framebuffer and skips the PNG encoder in the guest."""
+    def live_capture(self, max_edge):
+        """Frame for live view: hardware daemon JPEG when attached, else direct raw framebuffer / PNG."""
+        daemon = getattr(self, "daemon", None)
+        if daemon is not None:
+            try:
+                shot = daemon.screenshot(fmt="jpeg", quality=75, max_edge=int(max_edge or 0))
+                if shot and shot.startswith(b"\xff\xd8"):
+                    return shot
+            except Exception:
+                pass
         if self.adb[-1].startswith("emulator-") and not getattr(self, "raw_unavailable", False):
-            image = raw_screencap_image(output(*self.adb, "exec-out", "screencap", timeout=10))
+            raw_bytes = self._wire_exec_out("screencap", timeout=10.0)
+            if raw_bytes is None:
+                raw_bytes = output(*self.adb, "exec-out", "screencap", timeout=10)
+            image = raw_screencap_image(raw_bytes)
             if image is not None:
                 return image
             self.raw_unavailable = True
+        wire_png = self._wire_exec_out("screencap -p", timeout=10.0)
+        if wire_png and wire_png.startswith(b"\x89PNG\r\n\x1a\n"):
+            return wire_png
         return output(*self.adb, "exec-out", "screencap", "-p", timeout=10)
 
     def pointer(self, kind, points, duration):
         coords = " ".join(str(value) for point in points for value in point)
         command = f"tap {coords}" if kind == "click" else f"swipe {coords} {round(duration * 1000)}"
+        if self._wire_shell(f"input {command}") is not None:
+            return
         output(*self.adb, "shell", f"input {command}")
 
     def type_text(self, text):
