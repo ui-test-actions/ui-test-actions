@@ -360,7 +360,7 @@ class X86Sim:
             if item.get("app") == front[0] and item.get("focused")
             and item.get("role") in TEXT_ROLES
             and item.get("id") not in self.secure_field_ids
-            and not any(item.get(flag) for flag in ("ocr", "covered", "offscreen"))
+            and not self._field_blocked(snapshot, item)
         ]
         if not fields:
             return None
@@ -799,16 +799,27 @@ class X86Sim:
         }
 
     @staticmethod
-    def _detect_keyboard(snapshot):
+    def _is_keyboard_element(el):
+        role = str(el.get("role") or "").lower()
+        layer = str(el.get("layer") or "").lower()
+        window = str(el.get("window") or "").lower()
+        app = str(el.get("app") or "").lower()
+        return (
+            role in ("keyboard", "key")
+            or layer == "keyboard"
+            or "keyboard" in window
+            or app == "com.apple.inputui"
+        )
+
+    @classmethod
+    def _detect_keyboard(cls, snapshot):
         """Inspect visible software keyboard / key elements in an x86Sim snapshot (#142)."""
         kb_boxes = []
         elements = snapshot.get("elements") or []
         for el in elements:
             if el.get("ocr") or el.get("covered") or el.get("offscreen"):
                 continue
-            role = str(el.get("role") or "").lower()
-            layer = str(el.get("layer") or "").lower()
-            if role in ("keyboard", "key") or layer == "keyboard":
+            if cls._is_keyboard_element(el):
                 frame = el.get("frame")
                 if isinstance(frame, list) and len(frame) == 4 and frame[2] > 0 and frame[3] > 0:
                     kb_boxes.append((round(frame[0]), round(frame[1]),
@@ -939,6 +950,55 @@ class X86Sim:
         cap_w, cap_h = self.capture_size or self.viewport
         return str(int(x * cap_w / width)), str(int(y * cap_h / height))
 
+    @classmethod
+    def _covered_only_by_keyboard(cls, snapshot, element):
+        """Return True when a focused field is marked `covered` solely because the active iOS
+        soft keyboard overlaps its frame, with no blocking alert/sheet/modal overlay (#149)."""
+        if not element.get("covered") or not element.get("focused"):
+            return False
+        kb = cls._detect_keyboard(snapshot)
+        if not kb["visible"] or not kb["bounds"]:
+            return False
+        frame = element.get("frame")
+        kb_b = kb["bounds"]
+        if isinstance(frame, list) and len(frame) == 4 and frame[2] > 0 and frame[3] > 0:
+            fx1, fy1 = frame[0], frame[1]
+            fx2, fy2 = fx1 + frame[2], fy1 + frame[3]
+            kx1 = kb_b["x"]
+            # Allow headroom above the top key row for iOS QuickType / input accessory chrome.
+            ky1 = max(0, kb_b["y"] - 60)
+            kx2 = kb_b["x"] + kb_b["width"]
+            ky2 = kb_b["y"] + kb_b["height"]
+            if fx2 <= kx1 or fx1 >= kx2 or fy2 <= ky1 or fy1 >= ky2:
+                return False
+        front = snapshot.get("front") or []
+        front_app = front[0] if front else ""
+        elem_layer = str(element.get("layer") or "").lower()
+        for el in snapshot.get("elements") or ():
+            if el is element or el.get("ocr") or el.get("covered") or el.get("offscreen"):
+                continue
+            role = str(el.get("role") or "").lower()
+            layer = str(el.get("layer") or "").lower()
+            if cls._is_keyboard_element(el) or layer == "status":
+                continue
+            if role in ("alert", "dialog", "popover") or layer in ("alert", "overlay", "picker", "remote"):
+                return False
+            if (role == "sheet" or layer == "sheet") and elem_layer != "sheet":
+                return False
+            el_app = str(el.get("app") or "")
+            if el_app and el_app != front_app and classify_remote_picker(el_app, layer, bool(el.get("remote"))) is not None:
+                return False
+        return True
+
+    @classmethod
+    def _field_blocked(cls, snapshot, element):
+        """True when a field cannot receive text input (OCR, offscreen, or non-keyboard occlusion)."""
+        if element.get("ocr") or element.get("offscreen"):
+            return True
+        if element.get("covered") and not cls._covered_only_by_keyboard(snapshot, element):
+            return True
+        return False
+
     def _focused_plain_text(self):
         snapshot = self._snapshot()
         if self._native_secure_field(snapshot) is not None:
@@ -947,8 +1007,7 @@ class X86Sim:
         if front and front[0] in self.app_ids:
             for element in snapshot["elements"]:
                 if (element.get("app") == front[0] and element["role"] in TEXT_ROLES
-                        and element.get("focused") and not element.get("ocr")
-                        and not element.get("covered") and not element.get("offscreen")
+                        and element.get("focused") and not self._field_blocked(snapshot, element)
                         and element.get("id") not in self.secure_field_ids):
                     return element
         raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
@@ -962,7 +1021,7 @@ class X86Sim:
                                "x86Sim types printable text that does not start with '-'.")
 
     def _secure_fields(self, snapshot):
-        """Visible secure text fields of the allowlisted front app, from the snapshot alone."""
+        """Visible (or focused keyboard-covered) secure text fields of the allowlisted front app."""
         front = snapshot.get("front", [])
         if (snapshot.get("phone") != self.device or not front or front[0] not in self.app_ids
                 or snapshot.get("locked")):
@@ -970,7 +1029,7 @@ class X86Sim:
         return [
             field for field in snapshot["elements"]
             if field.get("app") == front[0] and field.get("enabled", True)
-            and not any(field.get(flag) for flag in ("ocr", "covered", "offscreen"))
+            and not self._field_blocked(snapshot, field)
             and (field.get("role") == "securefield"
                  or (field.get("role") in TEXT_ROLES and field.get("id") in self.secure_field_ids))
             and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
@@ -1080,7 +1139,7 @@ class X86Sim:
             return [
                 field for field in snapshot["elements"]
                 if field.get("app") == front[0] and field.get("enabled", True)
-                and not any(field.get(flag) for flag in ("ocr", "covered", "offscreen"))
+                and not self._field_blocked(snapshot, field)
                 and field.get("id") not in self.secure_field_ids and field.get("role") in TEXT_ROLES
                 and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
             ]
