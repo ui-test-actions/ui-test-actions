@@ -2,6 +2,19 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.7.1] - 2026-12-19
+
+Reliability fixes for remote physical iOS app installation and lifecycle control over Tailscale/WAN links (#145, #146).
+
+### Fixed
+- **Remote physical iOS `app.install` WAN timeout scaling (#145):**
+  - Replaced the hardcoded `180 s` timeout on `RemotePhysicalIosDriver.execute("app.install")` (and hybrid runner installs) with `_install_timeout_s()`, scaling to **`600 s`** minimum (up to `1200 s` for very large IPAs) when `wan_tuning=True` so 40+ MiB IPAs uploaded over Tailscale/DERP do not abort during `installation_proxy` verification/extraction.
+  - Added optional `timeout_s` (`30`–`1800`) to `app.install` in `contract.py` and honored `timeout_s` in `agent.Client.command_timeout()`.
+- **Remote physical iOS `auto_launch`, pre-install termination & `.debug` process matching (#146):**
+  - Added `auto_launch: bool | None = None` to `RemotePhysicalIosDriver` (and `ios-auto-launch` input on `action.yml`): `start()` now only auto-launches when `target_bundle_id` was explicitly requested (or `auto_launch=True`), preventing an old installed build from being brought to the foreground before `app.install`.
+  - `execute("app.install")` now terminates any running instance of the target bundle before calling `InstallationProxyService.install_from_local`, avoiding `installd` `0%` stalls when replacing a live foreground app.
+  - Replaced naive `bundle_id.rsplit(".", 1)[-1]` process matching in `_async_terminate_app` with `_match_proclist_pids()`, matching in priority order by `bundleIdentifier`, installed `Path` from `InstallationProxyService.lookup()`, `CFBundleExecutable` (extracted in `validate_ipa_archive()`), and non-generic bundle-ID segments (skipping suffixes like `.debug`, `.ios`, `.beta` so `me.parlor.ios.debug` matches `Parlor` and never `debugserver`).
+
 ## [v5.7.0] - 2026-12-18
 
 Round 2 systems-level optimization campaign across Android wire transport & daemon, Linux AT-SPI2, Windows & macOS native screen capture, binary WebSocket live view with multi-tile dirty rects & WebP, iOS Simulator/XCTest runner, direct `http.client` pooling, `/v2/batch` snapshot reuse, settling/selector engines, and automated CI performance & IPC invariant gates.

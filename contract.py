@@ -304,7 +304,7 @@ COMMANDS = {
     "app.kill": obj(("id",), id=APP_ID, preserve_state=BOOLEAN),
     "app.reset": obj(("id",), id=APP_ID),
     "app.uninstall": obj(("id",), id=APP_ID),
-    "app.install": obj(("id",), id=APP_ID),
+    "app.install": obj(("id",), id=APP_ID, timeout_s=number(30, 1800)),
     "app.deeplink": obj(("url",), id=APP_ID, url=string(4096)),
 
     # Device metadata, discovery, physical connectivity, orientation & isolation

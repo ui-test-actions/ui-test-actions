@@ -592,6 +592,9 @@ class Client:
         """
         declared = params.get("timeout_ms") if isinstance(params, dict) else None
         wait_s = declared / 1000.0 if type(declared) is int and declared > 0 else 0.0
+        declared_s = params.get("timeout_s") if isinstance(params, dict) else None
+        if type(declared_s) in (int, float) and declared_s > 0:
+            wait_s = max(wait_s, float(declared_s))
         if name in LIFECYCLE_COMMANDS:
             return max(self.timeout, max(wait_s, LIFECYCLE_DEFAULT_WAIT_S) + LIFECYCLE_OVERHEAD_S)
         floor = max(self.timeout, SLOW_COMMAND_WAIT_S.get(name, 0))

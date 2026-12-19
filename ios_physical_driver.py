@@ -51,6 +51,141 @@ from remote_device import is_private_or_vpn_host, redact_remote_secrets
 
 SUPPORTED_IOS_BACKENDS = ("auto", "native", "hybrid", "xctest")
 
+# Generic bundle-ID suffix tokens that identify build flavors/platforms rather than the
+# executable name (e.g. `me.parlor.ios.debug` -> executable is `Parlor`, NOT `debug`, #146).
+_GENERIC_BUNDLE_SUFFIXES = frozenset({
+    "debug", "release", "dev", "develop", "development", "staging", "stage",
+    "beta", "alpha", "qa", "test", "testing", "prod", "production", "preview",
+    "ios", "iphone", "ipad", "app", "mobile", "client", "sample", "demo",
+    "free", "pro", "enterprise", "internal", "adhoc", "nightly", "canary",
+})
+
+
+def _match_proclist_pids(
+    procs: Any,
+    bundle_id: str,
+    *,
+    executable_name: str | None = None,
+    app_path: str | None = None,
+) -> list[int]:
+    """Resolve running iOS PIDs for `bundle_id` from a DVT `proclist()` response (#146).
+
+    Matches in strict confidence order so bundle suffixes like `.debug` never miss the real
+    executable (`Parlor`) or kill unrelated system processes:
+      1. Exact `bundleIdentifier` / `bundle_id` field match when present.
+      2. Exact `realAppName` path prefix match against installed `app_path` (`.../App.app/`).
+      3. Exact case-insensitive match against `executable_name` (`CFBundleExecutable`) on
+         `name` or `realAppName` basename (preferring `isApplication` entries).
+      4. Rightmost non-generic dot-segment of `bundle_id` (skipping `.debug`, `.ios`, etc.),
+         matched strictly against `isApplication` entries (or exact basename when `isApplication`
+         is omitted).
+    """
+    entries = [p for p in (procs or []) if isinstance(p, dict) and p.get("pid")]
+    if not entries:
+        return []
+
+    def _pid_of(entry: dict[str, Any]) -> int | None:
+        try:
+            pid = int(entry["pid"])
+            return pid if pid > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _basename(path_str: str) -> str:
+        clean = path_str.rstrip("/")
+        return clean.rsplit("/", 1)[-1] if "/" in clean else clean
+
+    def _dedup(pids: list[int]) -> list[int]:
+        seen: set[int] = set()
+        out: list[int] = []
+        for pid in pids:
+            if pid not in seen:
+                seen.add(pid)
+                out.append(pid)
+        return out
+
+    bid_low = (bundle_id or "").strip().lower()
+
+    # 1. Exact bundle identifier field match
+    if bid_low:
+        exact_bid = [
+            pid
+            for p in entries
+            if (pid := _pid_of(p)) is not None
+            and (
+                str(p.get("bundleIdentifier") or "").strip().lower() == bid_low
+                or str(p.get("bundle_id") or "").strip().lower() == bid_low
+            )
+        ]
+        if exact_bid:
+            return _dedup(exact_bid)
+
+    # 2. Exact installed container Path match (`realAppName` starts with `<app_path>/`)
+    clean_path = (app_path or "").strip().rstrip("/")
+    if clean_path:
+        path_prefix = clean_path.lower() + "/"
+        by_path = [
+            pid
+            for p in entries
+            if (pid := _pid_of(p)) is not None
+            and str(p.get("realAppName") or "").strip().lower().startswith(path_prefix)
+        ]
+        if by_path:
+            return _dedup(by_path)
+
+    # 3. Exact executable name match (`CFBundleExecutable`)
+    exec_low = (executable_name or "").strip().lower()
+    if exec_low:
+        app_matches: list[int] = []
+        any_matches: list[int] = []
+        for p in entries:
+            pid = _pid_of(p)
+            if pid is None:
+                continue
+            pname = str(p.get("name") or "").strip().lower()
+            rbase = _basename(str(p.get("realAppName") or "").strip()).lower()
+            if pname == exec_low or rbase == exec_low:
+                any_matches.append(pid)
+                if p.get("isApplication"):
+                    app_matches.append(pid)
+        if app_matches:
+            return _dedup(app_matches)
+        if any_matches:
+            return _dedup(any_matches)
+
+    # 4. Meaningful bundle-ID segment fallback (skip generic `.debug`, `.ios`, `.beta`, ...)
+    segments = [seg.strip().lower() for seg in bid_low.split(".") if seg.strip()]
+    # Drop leading TLD/org prefix if >= 3 segments exist so `me.parlor.ios.debug` prioritizes `parlor`.
+    candidates = [seg for seg in reversed(segments) if seg not in _GENERIC_BUNDLE_SUFFIXES and len(seg) >= 2]
+    if len(segments) >= 2 and len(candidates) > 1 and candidates[-1] == segments[0]:
+        candidates = candidates[:-1]
+
+    for tok in candidates:
+        exact_app: list[int] = []
+        exact_any: list[int] = []
+        sub_app: list[int] = []
+        for p in entries:
+            pid = _pid_of(p)
+            if pid is None:
+                continue
+            pname = str(p.get("name") or "").strip().lower()
+            rname = str(p.get("realAppName") or "").strip().lower()
+            rbase = _basename(rname)
+            is_app = bool(p.get("isApplication")) or ".app/" in rname
+            if pname == tok or rbase == tok:
+                exact_any.append(pid)
+                if is_app:
+                    exact_app.append(pid)
+            elif is_app and (tok in pname or tok in rbase):
+                sub_app.append(pid)
+        if exact_app:
+            return _dedup(exact_app)
+        if exact_any:
+            return _dedup(exact_any)
+        if sub_app:
+            return _dedup(sub_app)
+    return []
+
 
 def _format_http_host(host: str) -> str:
     h = (host or "").strip().strip("[]")
@@ -124,6 +259,7 @@ class RemotePhysicalIosDriver:
         transport_label: str = "auto",
         reuse_runner: bool = True,
         wan_tuning: bool = True,
+        auto_launch: bool | None = None,
         session_duration_minutes: int = 15,
         allow_non_private_host: bool = False,
     ):
@@ -148,14 +284,18 @@ class RemotePhysicalIosDriver:
 
         self.mode = mode
         self.expected_udid = validate_udid(expected_udid) if (expected_udid or "").strip() else ""
+        self.target_bundle_id: str = (target_bundle_id or "").strip()
         self.app_ids: set[str] = set(app_ids or set())
         self.app_installs: dict[str, str] = dict(app_installs or {})
-        if target_bundle_id:
-            self.app_ids.add(target_bundle_id)
+        if self.target_bundle_id:
+            self.app_ids.add(self.target_bundle_id)
         for bid in self.app_installs:
             self.app_ids.add(bid)
 
-        self.active_bundle_id: str = target_bundle_id or (next(iter(sorted(self.app_ids)), ""))
+        self.active_bundle_id: str = self.target_bundle_id or (next(iter(sorted(self.app_ids)), ""))
+        # Default (`auto_launch=None`): only auto-launch in `start()` when `target_bundle_id` was
+        # explicitly requested, avoiding bringing an old build to the foreground before `app.install` (#146).
+        self.auto_launch: bool = bool(self.target_bundle_id) if auto_launch is None else bool(auto_launch)
         self.active_pid: int | None = None
         self.runner_ipa = (runner_ipa or "").strip()
         self.runner_host_ipa = (runner_host_ipa or "").strip()
@@ -250,7 +390,7 @@ class RemotePhysicalIosDriver:
 
             try:
                 self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
-                if self.active_bundle_id:
+                if self.auto_launch and self.active_bundle_id:
                     with suppress(Exception):
                         self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
                 if self.mode == "hybrid":
@@ -354,6 +494,27 @@ class RemotePhysicalIosDriver:
             with suppress(Exception):
                 await asyncio.wait_for(cm.__aexit__(None, None, None), timeout=5.0)
 
+    def _install_timeout_s(
+        self,
+        size_bytes: int = 0,
+        *,
+        requested_timeout_s: float | int | None = None,
+    ) -> float:
+        """Compute a safe IPA install timeout scaling with WAN links and IPA size (#145)."""
+        if requested_timeout_s is not None:
+            return max(30.0, min(1800.0, float(requested_timeout_s)))
+        size_mb = max(0.0, float(size_bytes) / (1024.0 * 1024.0))
+        if self.wan_tuning:
+            return min(1200.0, max(600.0, 240.0 + size_mb * 8.0))
+        return min(600.0, max(180.0, 120.0 + size_mb * 2.0))
+
+    def _runner_install_timeout_s(self) -> float:
+        total_bytes = int((self._runner_meta or {}).get("size_bytes") or 0)
+        if self.runner_host_ipa:
+            with suppress(OSError):
+                total_bytes += Path(self.runner_host_ipa).stat().st_size
+        return self._install_timeout_s(total_bytes)
+
     def _boot_hybrid_xctest(self, *, allow_install: bool = True) -> None:
         assert self._loop_thread is not None
         assert self._runner_meta is not None
@@ -370,7 +531,7 @@ class RemotePhysicalIosDriver:
         if decision["can_reuse"]:
             self.runner_install_outcome = "reused"
         elif allow_install:
-            self._loop_thread.run(self._async_install_runner(), timeout=180.0)
+            self._loop_thread.run(self._async_install_runner(), timeout=self._runner_install_timeout_s())
             self.runner_install_outcome = "installed"
         else:
             self.runner_install_outcome = "reused"
@@ -382,7 +543,7 @@ class RemotePhysicalIosDriver:
             if allow_install and self.runner_install_outcome == "reused":
                 # Single bounded recovery: reinstall fresh runner and re-verify!
                 self._teardown_xctest_only()
-                self._loop_thread.run(self._async_install_runner(), timeout=180.0)
+                self._loop_thread.run(self._async_install_runner(), timeout=self._runner_install_timeout_s())
                 self.runner_install_outcome = "reinstalled_after_validation_failure"
                 self._start_and_verify_xctest_once()
             else:
@@ -528,8 +689,10 @@ class RemotePhysicalIosDriver:
                         "ApplicationType": "User",
                         "ReturnAttributes": [
                             "CFBundleIdentifier",
+                            "CFBundleExecutable",
                             "CFBundleVersion",
                             "CFBundleShortVersionString",
+                            "Path",
                             "UitaRunnerHash",
                         ],
                     }
@@ -561,26 +724,51 @@ class RemotePhysicalIosDriver:
         self.active_pid = int(pid)
         return int(pid)
 
-    async def _async_terminate_app(self, bundle_id: str) -> bool:
+    async def _async_terminate_app(
+        self,
+        bundle_id: str,
+        *,
+        executable_name: str | None = None,
+    ) -> bool:
         from pymobiledevice3.services.dvt.instruments import device_info as dvt_di, dvt_provider, process_control
 
-        target_pid = self.active_pid if bundle_id == self.active_bundle_id else None
+        target_pids: list[int] = []
+        if bundle_id == self.active_bundle_id and self.active_pid:
+            target_pids.append(int(self.active_pid))
+
+        app_path: str | None = None
+        resolved_exec: str | None = executable_name
+        if not target_pids:
+            installed = await self._async_lookup_app(bundle_id)
+            if isinstance(installed, dict):
+                raw_path = installed.get("Path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    app_path = raw_path.strip()
+                raw_exec = installed.get("CFBundleExecutable")
+                if not resolved_exec and isinstance(raw_exec, str) and raw_exec.strip():
+                    resolved_exec = raw_exec.strip()
+
         async with dvt_provider.DvtProvider(self._rsd) as dvt:
-            if not target_pid:
+            if not target_pids:
                 with suppress(Exception):
                     async with dvt_di.DeviceInfo(dvt) as di:
                         procs = await asyncio.wait_for(di.proclist(), timeout=10.0)
-                    short = bundle_id.rsplit(".", 1)[-1].lower()
-                    for p in procs or []:
-                        if isinstance(p, dict) and p.get("pid") and short in str(p.get("name") or "").lower():
-                            target_pid = int(p["pid"])
-                            break
-            if target_pid:
+                    target_pids = _match_proclist_pids(
+                        procs,
+                        bundle_id,
+                        executable_name=resolved_exec,
+                        app_path=app_path,
+                    )
+            if target_pids:
+                killed_any = False
                 async with process_control.ProcessControl(dvt) as pc:
-                    await asyncio.wait_for(pc.kill(int(target_pid)), timeout=10.0)
+                    for pid in target_pids:
+                        with suppress(Exception):
+                            await asyncio.wait_for(pc.kill(int(pid)), timeout=10.0)
+                            killed_any = True
                 if bundle_id == self.active_bundle_id:
                     self.active_pid = None
-                return True
+                return killed_any
         return False
 
     def _teardown_xctest_only(self) -> None:
@@ -625,11 +813,12 @@ class RemotePhysicalIosDriver:
             if self._closed or self._loop_thread is None:
                 raise RuntimeError("Cannot recover a closed RemotePhysicalIosDriver.")
             if full_tunnel:
+                had_running_app = self.active_pid is not None
                 self._teardown_xctest_only()
                 self._loop_thread.run(self._async_teardown_tunnel(), timeout=20.0)
                 self.active_pid = None
                 self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=45.0)
-                if self.active_bundle_id:
+                if self.active_bundle_id and (self.auto_launch or had_running_app):
                     with suppress(Exception):
                         self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
                 if self.mode == "hybrid":
@@ -944,8 +1133,34 @@ class RemotePhysicalIosDriver:
                     "bundle_id_mismatch",
                     f"IPA bundle ID {meta.get('bundle_id')!r} does not match requested app {bid!r}.",
                 )
-            self._loop_thread.run(self._async_install_ipa(ipa), timeout=180.0)
-            return {"ok": True, "id": bid, "size_bytes": meta["size_bytes"], "sha256": meta["sha256"]}
+            # Terminate any running instance of the target bundle before replacing it so iOS
+            # `installd` does not stall at 0% while the old app holds the foreground/container (#146).
+            terminated_existing = False
+            with suppress(Exception):
+                terminated_existing = bool(
+                    self._loop_thread.run(
+                        self._async_terminate_app(bid, executable_name=meta.get("executable_name")),
+                        timeout=15.0,
+                    )
+                )
+            if terminated_existing:
+                time.sleep(0.5)
+            req_timeout = params.get("timeout_s")
+            if req_timeout is None and isinstance(params.get("timeout_ms"), (int, float)):
+                req_timeout = float(params["timeout_ms"]) / 1000.0
+            install_timeout = self._install_timeout_s(
+                int(meta.get("size_bytes") or 0),
+                requested_timeout_s=req_timeout,
+            )
+            self._loop_thread.run(self._async_install_ipa(ipa), timeout=install_timeout)
+            return {
+                "ok": True,
+                "id": bid,
+                "size_bytes": meta["size_bytes"],
+                "sha256": meta["sha256"],
+                "terminated_existing": terminated_existing,
+                "timeout_s": install_timeout,
+            }
 
         if command in ("app.launch", "app.foreground", "app.restart"):
             bid = self._require_allowed_app(params.get("id") or self.active_bundle_id)

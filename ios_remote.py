@@ -133,6 +133,7 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
             bundle_id = None
             bundle_version = None
             short_version = None
+            executable_name = None
             runner_hash = None
             protocol_version = None
             if info_plists:
@@ -142,8 +143,14 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
                         bundle_id = parsed.get("CFBundleIdentifier")
                         bundle_version = parsed.get("CFBundleVersion")
                         short_version = parsed.get("CFBundleShortVersionString")
+                        executable_name = parsed.get("CFBundleExecutable")
                         runner_hash = parsed.get("UitaRunnerHash")
                         protocol_version = parsed.get("UitaProtocolVersion")
+            if not executable_name and app_entries:
+                # Fallback to Payload/<AppName>.app bundle stem when CFBundleExecutable is absent.
+                m = re.match(r"Payload/([^/]+)\.app/", app_entries[0])
+                if m:
+                    executable_name = m.group(1)
             profile_entries = [
                 n for n in names if re.fullmatch(r"Payload/[^/]+\.app/embedded\.mobileprovision", n)
             ]
@@ -172,6 +179,7 @@ def validate_ipa_archive(ipa_path: str | Path) -> dict[str, Any]:
         "bundle_id": bundle_id,
         "bundle_version": str(bundle_version) if bundle_version is not None else None,
         "short_version": str(short_version) if short_version is not None else None,
+        "executable_name": str(executable_name) if executable_name else None,
         "runner_hash": str(runner_hash) if runner_hash else None,
         "protocol_version": int(protocol_version) if isinstance(protocol_version, int) else None,
         "has_embedded_mobileprovision": has_embedded_profile,
