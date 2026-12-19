@@ -1415,6 +1415,15 @@ def main(control):
                 raw_app_installs = json.loads(os.environ.get("UI_TEST_APP_INSTALLS") or "{}")
                 if not isinstance(raw_app_installs, dict):
                     raise ValueError("app-installs must be a JSON object.")
+                raw_auto_launch = (os.environ.get("UI_TEST_IOS_AUTO_LAUNCH") or "auto").strip().lower()
+                if raw_auto_launch in ("", "auto"):
+                    ios_auto_launch = None
+                elif raw_auto_launch in ("1", "true", "yes", "on"):
+                    ios_auto_launch = True
+                elif raw_auto_launch in ("0", "false", "no", "off"):
+                    ios_auto_launch = False
+                else:
+                    raise ValueError(f"Invalid ios-auto-launch value: {raw_auto_launch!r}")
                 remote_ios_driver = RemotePhysicalIosDriver(
                     remote_host=remote_ios_host,
                     pairing_bundle=pairing_bundle,
@@ -1431,6 +1440,7 @@ def main(control):
                     transport_label=(os.environ.get("UI_TEST_IOS_DEVICE_TRANSPORT") or "auto").strip(),
                     reuse_runner=os.environ.get("UI_TEST_IOS_REUSE_RUNNER", "1") != "0",
                     wan_tuning=os.environ.get("UI_TEST_IOS_WAN_TUNING", "1") != "0",
+                    auto_launch=ios_auto_launch,
                     session_duration_minutes=duration,
                 )
                 checked_ios_device = remote_ios_driver.udid

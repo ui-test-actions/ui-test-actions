@@ -82,6 +82,9 @@ inputs:
   ios-target-app:
     description: Optional allowlisted iOS target bundle ID to launch on a remote physical iOS device
     default: ''
+  ios-auto-launch:
+    description: Auto-launch ios-target-app on remote physical iOS startup (auto = only when ios-target-app is set, 1, or 0)
+    default: auto
   ios-runner-ipa:
     description: Optional workflow-local path to a signed UitaRunnerUITests-Runner.ipa for remote physical iOS hybrid mode
     default: ''
@@ -195,6 +198,7 @@ runs:
         UI_TEST_IOS_X86SIM: ${{ inputs.ios-x86sim-path }}
         UI_TEST_IOS_PAIRING_BUNDLE_ENV: ${{ inputs.ios-pairing-bundle-env }}
         UI_TEST_IOS_TARGET_APP: ${{ inputs.ios-target-app }}
+        UI_TEST_IOS_AUTO_LAUNCH: ${{ inputs.ios-auto-launch }}
         UI_TEST_IOS_RUNNER_IPA: ${{ inputs.ios-runner-ipa }}
         UI_TEST_IOS_RUNNER_HOST_IPA: ${{ inputs.ios-runner-host-ipa }}
         UI_TEST_IOS_REMOTE_PAIRING_PORT: ${{ inputs.ios-remote-pairing-port }}
