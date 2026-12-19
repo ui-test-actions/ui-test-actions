@@ -1217,14 +1217,19 @@ def launch_app(timeout):
     if ready:
         print("Waiting for the application readiness check")
         while (remaining := deadline - time.monotonic()) > 0:
-            result = subprocess.run(
-                [bash, "-c", ready], timeout=remaining, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            try:
+                result = subprocess.run(
+                    [bash, "-c", ready], timeout=remaining, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired:
+                break
             if result.returncode == 0:
                 observation["workflow_readiness_ms"] = round((time.monotonic() - started) * 1000, 3)
                 return observation
-            time.sleep(1)
-        raise RuntimeError("Application readiness check timed out")
+            sleep_for = min(1.0, deadline - time.monotonic())
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+        raise RuntimeError(f"Application readiness check timed out after {timeout}s")
     return observation
 
 

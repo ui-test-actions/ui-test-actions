@@ -2,6 +2,17 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.7.2] - 2026-12-19
+
+Reliability fixes for `launch_app()` readiness timeout handling (#148) and Linux `x86sim` text entry when the iOS soft keyboard covers a focused field (#149).
+
+### Fixed
+- **`launch_app()` readiness timeout handling (`session.py`, #148):**
+  - Wrapped `subprocess.run(..., timeout=remaining)` in `launch_app()`'s `UI_TEST_READY` polling loop in `try / except subprocess.TimeoutExpired: break` and clamped post-failure sleep to `min(1.0, deadline - time.monotonic())`, raising a clean `RuntimeError(f"Application readiness check timed out after {timeout}s")` instead of leaking an uncaught `subprocess.TimeoutExpired` with a misleading sub-second `remaining` budget (such as slow PowerShell cold-starts on Windows runners).
+- **Linux `x86sim` soft-keyboard-covered focused fields (`ios_x86sim.py`, #149):**
+  - Added `_covered_only_by_keyboard()` and `_field_blocked()` so focused text/secure fields marked `covered: true` solely due to the active iOS soft keyboard (including QuickType/accessory headroom and iOS 17+ `com.apple.InputUI` / `UIRemoteKeyboardWindow` keyboards) remain writable via `text.insert`, `text.replace`, `text.clear`, `keyboard.press`, and `secure_entry` instead of failing with `HTTP 422 element_not_actionable`.
+  - Preserved strict blocking for non-keyboard overlays (alerts, dialogs, popovers, external sheets, remote XPC pickers), unfocused/offscreen/OCR elements, and `_native_secure_field()` security detection so keyboard-covered password fields still reject plain `text.insert`.
+
 ## [v5.7.1] - 2026-12-19
 
 Reliability fixes for remote physical iOS app installation and lifecycle control over Tailscale/WAN links (#145, #146).
