@@ -2,6 +2,21 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.7.3] - 2026-12-21
+
+Reliability fixes for remote and USB physical iOS IPA installation over slow WAN/Tailscale links (#151) and pre-install app launch/termination handling on physical iPhones.
+
+### Fixed
+- **Remote physical iOS AFC-first IPA staging (`ios_physical_driver.py`, #151):**
+  - Refactored `RemotePhysicalIosDriver._async_install_ipa()` to upload the signed `.ipa` to `/PublicStaging/pymobiledevice3` via `AfcService` **first** and close AFC before opening a fresh `InstallationProxyService` and calling `send_package("Install", {}, None, remote_path)`. This prevents iOS/RSD from dropping an idle `installation_proxy` stream during multi-minute WAN/Tailscale AFC uploads (`ConnectionTerminatedError` / `IncompleteReadError`).
+  - Added a bounded 1× retry on transient stream drops (`ConnectionTerminatedError`, `IncompleteReadError`, `ConnectionError`) against the **already-staged** remote package (never repeating a multi-minute AFC upload, while failing fast on hard `AppInstallError` signing/verification errors).
+  - Moved remote `/PublicStaging` cleanup into a best-effort `finally:` block on a fresh `AfcService` connection so a dropped cleanup stream can never fail a completed install or mask a real installation error.
+- **Physical iPhone pre-install app launch & termination (`ios_physical_driver.py`, `mobile_driver.py`, `action.yml`):**
+  - Updated `RemotePhysicalIosDriver`'s default `auto_launch=None` (`ios-auto-launch: auto`) to stay **`False`** whenever `target_bundle_id` is also configured in `app_installs`, so `start()` never launches the old build onto the iPhone screen right before `app.install` runs (explicit `auto_launch=True` / `ios-auto-launch: '1'` still forces launch).
+  - Hardened `_async_terminate_app()` to always query DVT `ProcessControl.process_identifier_for_bundle_identifier()` and `DeviceInfo.proclist()` (even when a stale `active_pid` is set), kill all discovered PIDs (falling back to `SIGKILL`), and poll until process exit is confirmed.
+  - Re-runs pre-install termination immediately after AFC upload finishes and right before `InstallationProxyService` invokes `installd`, preventing installs from stalling if the app was open or reopened during a slow WAN upload.
+  - Updated local USB physical iOS `MobileDriver._install()` to terminate any running instance via `ios_physical_terminate()` before invoking `xcrun devicectl device install app`.
+
 ## [v5.7.2] - 2026-12-19
 
 Reliability fixes for `launch_app()` readiness timeout handling (#148) and Linux `x86sim` text entry when the iOS soft keyboard covers a focused field (#149).

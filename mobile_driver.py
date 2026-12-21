@@ -1993,6 +1993,14 @@ class MobileDriver:
         if self.target == "android":
             self.adb("install", "-r", artifact, timeout=45)
         elif self.is_physical_ios:
+            # Terminate any running instance on the physical iPhone before installing so iOS
+            # `installd` does not stall waiting for the user to close the foreground app.
+            try:
+                term = ios_physical_terminate(self.device, identifier)
+                if isinstance(term, dict) and term.get("previous_pid") is not None:
+                    time.sleep(0.5)
+            except Exception:
+                pass
             ios_physical_install(self.device, artifact)
         else:
             self.simctl("install", artifact, timeout=45)
