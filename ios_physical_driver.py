@@ -27,6 +27,7 @@ import secrets
 import threading
 import time
 from typing import Any
+import uuid
 
 from contract import CommandError
 from ios_native_driver import (
@@ -59,6 +60,23 @@ _GENERIC_BUNDLE_SUFFIXES = frozenset({
     "ios", "iphone", "ipad", "app", "mobile", "client", "sample", "demo",
     "free", "pro", "enterprise", "internal", "adhoc", "nightly", "canary",
 })
+
+
+def _is_transient_install_stream_error(exc: BaseException) -> bool:
+    """Return True for dropped RSD/AFC/installation_proxy stream errors safe to retry (#151)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        names = {cls.__name__ for cls in type(cur).__mro__}
+        if "AppInstallError" in names:
+            return False
+        if isinstance(cur, (asyncio.IncompleteReadError, ConnectionError, EOFError)):
+            return True
+        if names & {"ConnectionTerminatedError", "IncompleteReadError", "MuxException"}:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _match_proclist_pids(
@@ -114,6 +132,7 @@ def _match_proclist_pids(
             if (pid := _pid_of(p)) is not None
             and (
                 str(p.get("bundleIdentifier") or "").strip().lower() == bid_low
+                or str(p.get("CFBundleIdentifier") or "").strip().lower() == bid_low
                 or str(p.get("bundle_id") or "").strip().lower() == bid_low
             )
         ]
@@ -294,9 +313,17 @@ class RemotePhysicalIosDriver:
 
         self.active_bundle_id: str = self.target_bundle_id or (next(iter(sorted(self.app_ids)), ""))
         # Default (`auto_launch=None`): only auto-launch in `start()` when `target_bundle_id` was
-        # explicitly requested, avoiding bringing an old build to the foreground before `app.install` (#146).
-        self.auto_launch: bool = bool(self.target_bundle_id) if auto_launch is None else bool(auto_launch)
+        # explicitly requested AND is not pending replacement in `app_installs`. Otherwise `start()`
+        # would launch the old build into the foreground before `app.install`, stalling iOS
+        # `installd` until the user manually closes the app (#146).
+        self.auto_launch: bool = (
+            bool(self.target_bundle_id) and (self.target_bundle_id not in self.app_installs)
+            if auto_launch is None
+            else bool(auto_launch)
+        )
         self.active_pid: int | None = None
+        self._install_target_hint: tuple[str, str | None] | None = None
+        self._last_install_reterminated: bool = False
         self.runner_ipa = (runner_ipa or "").strip()
         self.runner_host_ipa = (runner_host_ipa or "").strip()
         self.remote_pairing_port = int(remote_pairing_port or DEFAULT_REMOTE_PAIRING_PORT)
@@ -704,10 +731,100 @@ class RemotePhysicalIosDriver:
         return None
 
     async def _async_install_ipa(self, ipa_path: Path) -> None:
+        """Stage the IPA over AFC first, then open a fresh InstallationProxyService (#151).
+
+        `InstallationProxyService.install_from_local()` opens `installation_proxy` before the
+        AFC upload starts; over slower WAN/Tailscale links (>2 min upload), iOS drops the idle
+        `installation_proxy` RSD stream before `send_package()` receives progress, and its
+        `finally: afc.rm_single()` can also raise on an expired AFC stream. Staging over AFC
+        first, closing AFC, and only then opening a fresh `InstallationProxyService` avoids idle
+        stream drops and allows a bounded 1x retry against the already-staged package without
+        repeating a multi-minute WAN upload.
+        """
         from pymobiledevice3.services import installation_proxy
 
-        async with installation_proxy.InstallationProxyService(lockdown=self._rsd) as installer:
-            await installer.install_from_local(ipa_path)
+        self._last_install_reterminated = False
+        try:
+            from pymobiledevice3.services import afc as afc_mod
+        except Exception:
+            afc_mod = None
+
+        installer_cls = installation_proxy.InstallationProxyService
+        can_stage_first = afc_mod is not None and hasattr(afc_mod, "AfcService") and (
+            hasattr(installer_cls, "send_package") or hasattr(installer_cls, "_watch_completion")
+        )
+        if not can_stage_first:
+            async with installer_cls(lockdown=self._rsd) as installer:
+                await installer.install_from_local(ipa_path)
+            return
+
+        if ipa_path.is_dir():
+            create_ipa = getattr(installation_proxy, "create_ipa_contents_from_directory", None)
+            if not callable(create_ipa):
+                async with installer_cls(lockdown=self._rsd) as installer:
+                    await installer.install_from_local(ipa_path)
+                return
+            ipa_bytes = create_ipa(str(ipa_path))
+        else:
+            ipa_bytes = ipa_path.read_bytes()
+
+        remote_dir = str(getattr(installation_proxy, "TEMP_REMOTE_BASEDIR", "/PublicStaging/pymobiledevice3"))
+        remote_path = f"{remote_dir}/uita-{uuid.uuid4().hex}.ipa"
+        uploaded = False
+
+        try:
+            # Phase 1: Upload to /PublicStaging via AFC only (no idle installation_proxy stream).
+            for attempt in range(2):
+                try:
+                    async with afc_mod.AfcService(self._rsd) as afc:
+                        await afc.makedirs(remote_dir)
+                        await afc.set_file_contents(remote_path, ipa_bytes)
+                    uploaded = True
+                    break
+                except Exception as exc:
+                    if attempt == 0 and _is_transient_install_stream_error(exc):
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
+
+            # Phase 2: If installing a target app, re-verify it is not open right before `installd`
+            # starts (guards against the app still being open or reopened during a slow WAN upload).
+            if self._install_target_hint is not None:
+                hint_bid, hint_exec = self._install_target_hint
+                with suppress(Exception):
+                    if await self._async_terminate_app(hint_bid, executable_name=hint_exec):
+                        self._last_install_reterminated = True
+                        await asyncio.sleep(0.5)
+
+            # Phase 3: Open a fresh InstallationProxyService after upload completes, retrying once
+            # on transient stream drop against the already-staged package (no re-upload).
+            for attempt in range(2):
+                try:
+                    async with installer_cls(lockdown=self._rsd) as installer:
+                        if hasattr(installer, "send_package"):
+                            await installer.send_package("Install", {}, None, remote_path)
+                        else:
+                            await installer.service.send_plist(
+                                {
+                                    "Command": "Install",
+                                    "ClientOptions": {},
+                                    "PackagePath": remote_path,
+                                }
+                            )
+                            await installer._watch_completion(None)
+                    break
+                except Exception as exc:
+                    if attempt == 0 and _is_transient_install_stream_error(exc):
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
+        finally:
+            # Phase 4: Best-effort cleanup of the staged file on a fresh AFC connection so a
+            # dropped cleanup stream can never fail a completed install or mask a real error.
+            if uploaded:
+                with suppress(Exception):
+                    async with afc_mod.AfcService(self._rsd) as afc:
+                        await asyncio.wait_for(afc.rm_single(remote_path, force=True), timeout=15.0)
 
     async def _async_install_runner(self) -> None:
         if self.runner_host_ipa:
@@ -729,47 +846,85 @@ class RemotePhysicalIosDriver:
         bundle_id: str,
         *,
         executable_name: str | None = None,
+        verify_exit: bool = True,
     ) -> bool:
         from pymobiledevice3.services.dvt.instruments import device_info as dvt_di, dvt_provider, process_control
 
-        target_pids: list[int] = []
-        if bundle_id == self.active_bundle_id and self.active_pid:
-            target_pids.append(int(self.active_pid))
-
         app_path: str | None = None
         resolved_exec: str | None = executable_name
-        if not target_pids:
-            installed = await self._async_lookup_app(bundle_id)
-            if isinstance(installed, dict):
-                raw_path = installed.get("Path")
-                if isinstance(raw_path, str) and raw_path.strip():
-                    app_path = raw_path.strip()
-                raw_exec = installed.get("CFBundleExecutable")
-                if not resolved_exec and isinstance(raw_exec, str) and raw_exec.strip():
-                    resolved_exec = raw_exec.strip()
+        installed = await self._async_lookup_app(bundle_id)
+        if isinstance(installed, dict):
+            raw_path = installed.get("Path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                app_path = raw_path.strip()
+            raw_exec = installed.get("CFBundleExecutable")
+            if not resolved_exec and isinstance(raw_exec, str) and raw_exec.strip():
+                resolved_exec = raw_exec.strip()
 
-        async with dvt_provider.DvtProvider(self._rsd) as dvt:
-            if not target_pids:
+        async def _discover_live_pids(dvt: Any, pc: Any) -> list[int]:
+            found: list[int] = []
+            # 1. Authoritative DVT ProcessControl lookup by exact bundle identifier.
+            pid_lookup = getattr(pc, "process_identifier_for_bundle_identifier", None)
+            if callable(pid_lookup):
                 with suppress(Exception):
-                    async with dvt_di.DeviceInfo(dvt) as di:
-                        procs = await asyncio.wait_for(di.proclist(), timeout=10.0)
-                    target_pids = _match_proclist_pids(
-                        procs,
-                        bundle_id,
-                        executable_name=resolved_exec,
-                        app_path=app_path,
-                    )
-            if target_pids:
-                killed_any = False
-                async with process_control.ProcessControl(dvt) as pc:
-                    for pid in target_pids:
-                        with suppress(Exception):
-                            await asyncio.wait_for(pc.kill(int(pid)), timeout=10.0)
-                            killed_any = True
-                if bundle_id == self.active_bundle_id:
-                    self.active_pid = None
-                return killed_any
-        return False
+                    direct_pid = await asyncio.wait_for(pid_lookup(bundle_id), timeout=10.0)
+                    if isinstance(direct_pid, int) and direct_pid > 0:
+                        found.append(direct_pid)
+            # 2. DVT DeviceInfo proclist scan (catches sibling processes or older DVT stacks).
+            with suppress(Exception):
+                async with dvt_di.DeviceInfo(dvt) as di:
+                    procs = await asyncio.wait_for(di.proclist(), timeout=10.0)
+                for pid in _match_proclist_pids(
+                    procs,
+                    bundle_id,
+                    executable_name=resolved_exec,
+                    app_path=app_path,
+                ):
+                    if pid not in found:
+                        found.append(pid)
+            return found
+
+        async def _kill_pid(pc: Any, pid: int) -> bool:
+            try:
+                await asyncio.wait_for(pc.kill(int(pid)), timeout=10.0)
+                return True
+            except Exception:
+                sig_fn = getattr(pc, "signal", None)
+                if callable(sig_fn):
+                    with suppress(Exception):
+                        await asyncio.wait_for(sig_fn(int(pid), 9), timeout=10.0)
+                        return True
+                return False
+
+        killed_any = False
+        async with dvt_provider.DvtProvider(self._rsd) as dvt:
+            async with process_control.ProcessControl(dvt) as pc:
+                live_pids = await _discover_live_pids(dvt, pc)
+                target_pids = list(live_pids)
+                if (
+                    bundle_id == self.active_bundle_id
+                    and self.active_pid
+                    and int(self.active_pid) not in target_pids
+                ):
+                    target_pids.append(int(self.active_pid))
+
+                for pid in target_pids:
+                    if await _kill_pid(pc, pid):
+                        killed_any = True
+
+                if killed_any and live_pids and verify_exit:
+                    for check_idx in range(6):
+                        await asyncio.sleep(0.35)
+                        remaining = await _discover_live_pids(dvt, pc)
+                        if not remaining:
+                            break
+                        if check_idx in (1, 3):
+                            for pid in remaining:
+                                await _kill_pid(pc, pid)
+
+        if bundle_id == self.active_bundle_id:
+            self.active_pid = None
+        return killed_any
 
     def _teardown_xctest_only(self) -> None:
         cli, self._xctest_client = self._xctest_client, None
@@ -1152,7 +1307,13 @@ class RemotePhysicalIosDriver:
                 int(meta.get("size_bytes") or 0),
                 requested_timeout_s=req_timeout,
             )
-            self._loop_thread.run(self._async_install_ipa(ipa), timeout=install_timeout)
+            self._install_target_hint = (bid, meta.get("executable_name"))
+            self._last_install_reterminated = False
+            try:
+                self._loop_thread.run(self._async_install_ipa(ipa), timeout=install_timeout)
+            finally:
+                self._install_target_hint = None
+            terminated_existing = terminated_existing or self._last_install_reterminated
             return {
                 "ok": True,
                 "id": bid,

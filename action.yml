@@ -83,7 +83,7 @@ inputs:
     description: Optional allowlisted iOS target bundle ID to launch on a remote physical iOS device
     default: ''
   ios-auto-launch:
-    description: Auto-launch ios-target-app on remote physical iOS startup (auto = only when ios-target-app is set, 1, or 0)
+    description: Auto-launch ios-target-app on remote physical iOS startup (auto = only when ios-target-app is set and not in app-installs, 1, or 0)
     default: auto
   ios-runner-ipa:
     description: Optional workflow-local path to a signed UitaRunnerUITests-Runner.ipa for remote physical iOS hybrid mode
