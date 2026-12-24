@@ -555,6 +555,13 @@ class DesktopDriver:
         encoded = text.encode("utf-8")
         if len(encoded) > MAX_CLIPBOARD_BYTES:
             raise ValueError("Clipboard text exceeds the session size limit")
+        x11 = self._x11() if hasattr(self, "_x11_init_attempted") else None
+        prev_owner = None
+        if x11 is not None and callable(getattr(x11, "selection_owner", None)):
+            try:
+                prev_owner = x11.selection_owner("CLIPBOARD")
+            except Exception:
+                prev_owner = None
         proc = subprocess.Popen(
             ["xclip", "-selection", "clipboard", "-i", "-t", "UTF8_STRING", "-loops", "1"],
             stdin=subprocess.PIPE,
@@ -566,8 +573,19 @@ class DesktopDriver:
             assert proc.stdin is not None
             proc.stdin.write(encoded)
             proc.stdin.close()
-            # Give xclip a short moment to acquire selection ownership before Ctrl+V.
-            time.sleep(0.02)
+            # Wait for xclip to acquire X11 CLIPBOARD ownership before sending Ctrl+V (#154).
+            if prev_owner is not None:
+                own_deadline = time.monotonic() + 0.4
+                while proc.poll() is None and time.monotonic() < own_deadline:
+                    try:
+                        cur_owner = x11.selection_owner("CLIPBOARD")
+                    except Exception:
+                        break
+                    if cur_owner and cur_owner != prev_owner:
+                        break
+                    time.sleep(0.005)
+            elif proc.poll() is None:
+                time.sleep(0.05)
             self.press(["ctrl", "v"])
             try:
                 rc = proc.wait(timeout=timeout)
@@ -1024,16 +1042,21 @@ class DesktopDriver:
             # Right after an app maps its window, the accessibility registry can still list no application,
             # and the worker answers an empty tree. An empty desktop is never the real state of a session,
             # so read it again briefly before answering (Linux report D6).
-            for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
-                data = self._query_line_worker(
-                    "_linux_worker",
-                    ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
-                    limit,
-                    timeout=12.0,
-                )
-                if data is None or not isinstance(data, dict) or data.get("nodes") or attempt == LINUX_EMPTY_TREE_RETRIES:
-                    break
-                time.sleep(LINUX_EMPTY_TREE_WAIT_S)
+            use_worker = os.environ.get("UI_TEST_LINUX_ATSPI_WORKER", "1").strip().lower() not in (
+                "0", "false", "no", "off",
+            )
+            data = None
+            if use_worker:
+                for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
+                    data = self._query_line_worker(
+                        "_linux_worker",
+                        ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                        limit,
+                        timeout=12.0,
+                    )
+                    if data is None or not isinstance(data, dict) or data.get("nodes") or attempt == LINUX_EMPTY_TREE_RETRIES:
+                        break
+                    time.sleep(LINUX_EMPTY_TREE_WAIT_S)
             if data is not None:
                 t1 = time.monotonic()
                 engine = "linux_atspi_worker"
@@ -2838,20 +2861,68 @@ class MacAccessibility:
             return {}
 
 
-def _enable_atspi_bulk_cache(desktop, pyatspi_mod):
-    """Enable AT-SPI2 bulk D-Bus caching (GetItems) on the desktop root when available."""
+def _atspi_cache_mode(*, persistent=False):
+    """Resolve effective AT-SPI2 cache policy ('none' or 'all').
+
+    Persistent `--atspi-serve` workers run without a GLib MainLoop, so libatspi never
+    receives D-Bus Cache/ChildrenChanged/StateChanged invalidations (#155, #156).
+    Default to 'none' in persistent mode while keeping bulk caching available for
+    one-shot `--atspi` invocations or explicit `UI_TEST_LINUX_ATSPI_CACHE=all`.
+    """
+    raw = os.environ.get("UI_TEST_LINUX_ATSPI_CACHE", "auto").strip().lower()
+    if raw in ("0", "none", "off", "false", "disabled"):
+        return "none"
+    if raw in ("1", "all", "on", "true", "enabled"):
+        return "all"
+    return "none" if persistent else "all"
+
+
+def _clear_atspi_cache(*objs):
+    """Clear libatspi client-side caches on accessible roots/apps when supported."""
+    for obj in objs:
+        if obj is None:
+            continue
+        clear_fn = getattr(obj, "clear_cache", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+
+
+def _set_atspi_cache_mask(obj, mask):
+    if obj is None or mask is None:
+        return
+    set_mask = getattr(obj, "set_cache_mask", None)
+    if callable(set_mask):
+        try:
+            set_mask(mask)
+        except Exception:
+            pass
+
+
+def _enable_atspi_bulk_cache(desktop, pyatspi_mod, *, persistent=False):
+    """Configure AT-SPI2 client caching safely for one-shot vs persistent workers (#155, #156)."""
     try:
         atspi = getattr(pyatspi_mod, "Atspi", None)
-        cache_all = getattr(getattr(atspi, "Cache", None), "ALL", None) if atspi is not None else None
-        set_mask = getattr(desktop, "set_cache_mask", None)
-        if callable(set_mask) and cache_all is not None:
-            set_mask(cache_all)
+        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
+        mode = _atspi_cache_mode(persistent=persistent)
+        if mode == "none":
+            _clear_atspi_cache(desktop)
+            cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
+            _set_atspi_cache_mask(desktop, cache_none)
+            return "none"
+        if persistent:
+            _clear_atspi_cache(desktop)
+        cache_all = getattr(cache_cls, "ALL", None) if cache_cls is not None else None
+        _set_atspi_cache_mask(desktop, cache_all)
+        return "all"
     except Exception:
-        pass
+        return "none"
 
 
 def _atspi_interfaces(item):
-    """Return the cached AT-SPI interface set for *item*, or None when unavailable (e.g. unit mocks)."""
+    """Return the AT-SPI interface set for *item*, or None when unavailable (e.g. unit mocks)."""
     getter = getattr(item, "get_interfaces", None)
     if not callable(getter):
         return None
@@ -2864,7 +2935,7 @@ def _atspi_interfaces(item):
     return None
 
 
-def linux_tree(limit=300, *, ref_store=None):
+def linux_tree(limit=300, *, ref_store=None, persistent=False):
     from collections import deque
 
     import pyatspi
@@ -2873,8 +2944,16 @@ def linux_tree(limit=300, *, ref_store=None):
     roots = []
     try:
         desktop = pyatspi.Registry.getDesktop(0)
-        _enable_atspi_bulk_cache(desktop, pyatspi)
+        cache_mode = _enable_atspi_bulk_cache(desktop, pyatspi, persistent=persistent)
+        atspi = getattr(pyatspi, "Atspi", None)
+        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
+        cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
         for app in desktop:
+            if cache_mode == "none":
+                _clear_atspi_cache(app)
+                _set_atspi_cache_mask(app, cache_none)
+            elif persistent:
+                _clear_atspi_cache(app)
             app_name = ""
             toolkit_name = ""
             try:
@@ -3025,7 +3104,7 @@ def _linux_atspi_perform_action(item, action_name="click"):
         return {"ok": False, "error": "do_action_failed"}
 
 
-def _linux_resolve_node_by_path(node_id):
+def _linux_resolve_node_by_path(node_id, *, persistent=False):
     import pyatspi
 
     raw = str(node_id or "").removeprefix("atspi:")
@@ -3035,7 +3114,16 @@ def _linux_resolve_node_by_path(node_id):
     roots = []
     try:
         desktop = pyatspi.Registry.getDesktop(0)
+        cache_mode = _enable_atspi_bulk_cache(desktop, pyatspi, persistent=persistent)
+        atspi = getattr(pyatspi, "Atspi", None)
+        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
+        cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
         for app in desktop:
+            if cache_mode == "none":
+                _clear_atspi_cache(app)
+                _set_atspi_cache_mask(app, cache_none)
+            elif persistent:
+                _clear_atspi_cache(app)
             for window in app:
                 if window.getState().contains(pyatspi.STATE_SHOWING):
                     roots.append(window)
@@ -3077,7 +3165,7 @@ def linux_tree_serve():
             action_name = parts[2] if len(parts) >= 3 else "click"
             item = last_refs.get(node_id)
             if item is None:
-                item = _linux_resolve_node_by_path(node_id)
+                item = _linux_resolve_node_by_path(node_id, persistent=True)
             try:
                 payload = _linux_atspi_perform_action(item, action_name)
                 payload["node_id"] = node_id
@@ -3091,7 +3179,7 @@ def linux_tree_serve():
             limit = int(parts[1])
         try:
             last_refs.clear()
-            payload = linux_tree(limit=limit, ref_store=last_refs)
+            payload = linux_tree(limit=limit, ref_store=last_refs, persistent=True)
         except Exception:
             payload = {"nodes": [], "truncated": False}
         sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")

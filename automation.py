@@ -2160,6 +2160,10 @@ class Automation:
             node, _current, _sem = self._activate_for_focus(params, resolved=(node, current))
             time.sleep(0.1)
             insert_params = {"text": text, "replace": replace}
+            if node.get("resource_id") and getattr(self.driver, "accepts_text_target", False):
+                insert_params["_target_resource_id"] = node["resource_id"]
+            if getattr(self.driver, "accepts_text_target_bounds", False) and isinstance(node.get("bounds"), dict):
+                insert_params["_target_bounds"] = dict(node["bounds"])
             if is_password:
                 insert_params["_sensitive"] = True
             paste_consumed = False
@@ -2232,6 +2236,8 @@ class Automation:
         clean = {k: v for k, v in params.items() if k not in ("selector", "id", "snapshot_id", "ref", "index", "verify_focus")}
         if node.get("resource_id") and getattr(self.driver, "accepts_text_target", False):
             clean["_target_resource_id"] = node["resource_id"]
+        if getattr(self.driver, "accepts_text_target_bounds", False) and isinstance(node.get("bounds"), dict):
+            clean["_target_bounds"] = dict(node["bounds"])
         is_password = bool(node.get("properties", {}).get("password"))
         pasted_text = str(clean.get("text", "")) if name in ("text.insert", "text.replace") else ""
         if is_password and (pasted_text or name == "text.clear"):

@@ -346,21 +346,140 @@ public final class DaemonInstrumentation extends Instrumentation {
         eventSeq.incrementAndGet();
     }
 
+    private static void recycleQuietly(AccessibilityNodeInfo node) {
+        if (node != null && Build.VERSION.SDK_INT < 33) {
+            try {
+                node.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static Rect parseBoundsRect(String spec) {
+        if (spec == null || spec.isEmpty()) {
+            return null;
+        }
+        String[] nums = spec.split(",");
+        if (nums.length != 4) {
+            return null;
+        }
+        try {
+            int x = Integer.parseInt(nums[0]);
+            int y = Integer.parseInt(nums[1]);
+            int w = Integer.parseInt(nums[2]);
+            int h = Integer.parseInt(nums[3]);
+            if (w <= 0 || h <= 0) {
+                return null;
+            }
+            return new Rect(x, y, x + w, y + h);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static String readEditableText(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return "";
+        }
+        boolean showingHint = Build.VERSION.SDK_INT >= 26 && node.isShowingHintText();
+        if (showingHint) {
+            return "";
+        }
+        CharSequence cur = node.getText();
+        return cur != null ? cur.toString() : "";
+    }
+
+    private static boolean isMaskChar(char c) {
+        return c == '\u2022' || c == '\u25cf' || c == '*' || c == '\u2219' || c == '\u25e6' || c == '\u25aa';
+    }
+
+    private static boolean isMaskedBullets(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        int len = s.length();
+        boolean allMask = true;
+        for (int i = 0; i < len; i++) {
+            if (!isMaskChar(s.charAt(i))) {
+                allMask = false;
+                break;
+            }
+        }
+        if (allMask) {
+            return true;
+        }
+        if (len >= 2) {
+            for (int i = 0; i < len - 1; i++) {
+                if (!isMaskChar(s.charAt(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean matchesSetTextTarget(AccessibilityNodeInfo node, String targetRid, Rect targetBounds) {
+        if (node == null) {
+            return false;
+        }
+        if (targetRid != null && !targetRid.isEmpty()) {
+            String candRid = safeStr(node.getViewIdResourceName(), 512);
+            if (!candRid.isEmpty()) {
+                return candRid.equals(targetRid);
+            }
+            if (targetBounds == null) {
+                return false;
+            }
+        }
+        if (targetBounds != null) {
+            Rect cur = new Rect();
+            node.getBoundsInScreen(cur);
+            if (cur.width() <= 0 || cur.height() <= 0) {
+                return false;
+            }
+            if (cur.contains(targetBounds.centerX(), targetBounds.centerY())) {
+                return true;
+            }
+            if (targetBounds.contains(cur.centerX(), cur.centerY())) {
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+
     private String handleSetText(String[] parts) {
         String b64 = "";
+        String ridB64 = "";
+        Rect targetBounds = null;
         boolean replace = true;
+        boolean verify = false;
+        int waitMs = -1;
         for (int i = 2; i < parts.length; i++) {
             String arg = parts[i];
             if (arg.startsWith("b64=")) {
                 b64 = arg.substring(4);
             } else if (arg.startsWith("replace=")) {
                 replace = !"0".equals(arg.substring(8));
+            } else if (arg.startsWith("rid=")) {
+                ridB64 = arg.substring(4);
+            } else if (arg.startsWith("bounds=")) {
+                targetBounds = parseBoundsRect(arg.substring(7));
+            } else if (arg.startsWith("wait_ms=")) {
+                waitMs = Math.max(0, Math.min(2000, parseInt(arg.substring(8), 0)));
+            } else if (arg.startsWith("verify=")) {
+                verify = "1".equals(arg.substring(7));
             }
         }
         String text;
+        String targetRid = "";
         try {
             byte[] raw = b64.isEmpty() ? new byte[0] : Base64.decode(b64, Base64.DEFAULT);
             text = new String(raw, StandardCharsets.UTF_8);
+            if (!ridB64.isEmpty()) {
+                targetRid = new String(Base64.decode(ridB64, Base64.DEFAULT), StandardCharsets.UTF_8);
+            }
         } catch (IllegalArgumentException e) {
             return "{\"ok\":false,\"error\":\"invalid_base64\"}";
         }
@@ -368,24 +487,54 @@ public final class DaemonInstrumentation extends Instrumentation {
         if (ua == null) {
             return "{\"ok\":false,\"error\":\"no_automation\"}";
         }
+        boolean hasTarget = !targetRid.isEmpty() || targetBounds != null;
+        long effectiveWaitMs = waitMs >= 0 ? (long) waitMs : (hasTarget ? 600L : 0L);
         AccessibilityNodeInfo focused = null;
         try {
-            focused = ua.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+            long deadline = SystemClock.uptimeMillis() + effectiveWaitMs;
+            String lastError = "no_focused_input";
+            while (true) {
+                clearAccessibilityCache(ua);
+                AccessibilityNodeInfo cand = null;
+                try {
+                    cand = ua.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                } catch (Throwable ignored) {
+                }
+                if (cand != null) {
+                    try {
+                        cand.refresh();
+                    } catch (Throwable ignored) {
+                    }
+                    if (!cand.isEditable()) {
+                        lastError = "not_editable";
+                        recycleQuietly(cand);
+                    } else if (hasTarget && !matchesSetTextTarget(cand, targetRid, targetBounds)) {
+                        lastError = "focus_target_mismatch";
+                        recycleQuietly(cand);
+                    } else {
+                        focused = cand;
+                        break;
+                    }
+                } else {
+                    lastError = "no_focused_input";
+                }
+                long now = SystemClock.uptimeMillis();
+                if (now >= deadline) {
+                    break;
+                }
+                SystemClock.sleep(Math.min(40L, deadline - now));
+            }
             if (focused == null) {
-                return "{\"ok\":false,\"error\":\"no_focused_input\"}";
+                return "{\"ok\":false,\"error\":\"" + lastError + "\"}";
             }
-            if (!focused.isEditable()) {
-                return "{\"ok\":false,\"error\":\"not_editable\"}";
-            }
+            boolean isPassword = focused.isPassword();
+            String beforeText = (!isPassword && (!replace || verify)) ? readEditableText(focused) : "";
             String desired = text;
             if (!replace) {
-                if (focused.isPassword()) {
+                if (isPassword) {
                     return "{\"ok\":false,\"error\":\"append_password_unsupported\"}";
                 }
-                CharSequence cur = focused.getText();
-                boolean showingHint = Build.VERSION.SDK_INT >= 26 && focused.isShowingHintText();
-                String existing = (cur != null && !showingHint) ? cur.toString() : "";
-                desired = existing + text;
+                desired = beforeText + text;
             }
             Bundle args = new Bundle();
             args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, desired);
@@ -394,16 +543,59 @@ public final class DaemonInstrumentation extends Instrumentation {
                 return "{\"ok\":false,\"error\":\"set_text_rejected\"}";
             }
             markMutated();
+            if (verify && !isPassword) {
+                String afterText = beforeText;
+                long verifyDeadline = SystemClock.uptimeMillis() + 200L;
+                while (true) {
+                    clearAccessibilityCache(ua);
+                    boolean refreshed = false;
+                    try {
+                        refreshed = focused.refresh();
+                    } catch (Throwable ignored) {
+                    }
+                    AccessibilityNodeInfo probe = focused;
+                    AccessibilityNodeInfo refocused = null;
+                    if (!refreshed) {
+                        try {
+                            AccessibilityNodeInfo latest = ua.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
+                            if (latest != null && (!hasTarget || matchesSetTextTarget(latest, targetRid, targetBounds))) {
+                                refocused = latest;
+                                probe = latest;
+                            } else {
+                                recycleQuietly(latest);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    afterText = readEditableText(probe);
+                    recycleQuietly(refocused);
+                    if (isMaskedBullets(afterText) && !isMaskedBullets(desired)) {
+                        return "{\"ok\":true,\"applied\":true,\"verified\":false,\"masked\":true,\"length\":"
+                                + desired.length() + "}";
+                    }
+                    boolean matched = replace
+                            ? afterText.equals(desired)
+                            : (afterText.contains(text) && !afterText.equals(beforeText));
+                    if (matched) {
+                        return "{\"ok\":true,\"applied\":true,\"verified\":true,\"length\":"
+                                + desired.length() + "}";
+                    }
+                    long now = SystemClock.uptimeMillis();
+                    if (now >= verifyDeadline) {
+                        break;
+                    }
+                    SystemClock.sleep(Math.min(50L, verifyDeadline - now));
+                }
+                if (afterText.equals(beforeText) && !desired.equals(beforeText)) {
+                    return "{\"ok\":false,\"applied\":false,\"error\":\"set_text_not_reflected\"}";
+                }
+                return "{\"ok\":true,\"applied\":true,\"verified\":false,\"length\":" + desired.length() + "}";
+            }
             return "{\"ok\":true,\"applied\":true,\"length\":" + desired.length() + "}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"set_text_exception\"}";
         } finally {
-            if (focused != null) {
-                try {
-                    focused.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
+            recycleQuietly(focused);
         }
     }
 
