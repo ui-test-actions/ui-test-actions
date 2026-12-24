@@ -15,6 +15,7 @@ import ctypes
 import ctypes.util
 import os
 import threading
+import time
 
 
 # X11 / XShm / SysV IPC constants
@@ -26,6 +27,14 @@ _ANY_PROPERTY_TYPE = 0
 _XA_WINDOW = 33
 _CURRENT_TIME = 0
 _LSB_FIRST = 0
+_DEFAULT_KEY_DELAY_MS = 12.0
+# Active modifier masks safe to clear before sending a key chord (never CapsLock/NumLock).
+_MODIFIER_MASK_KEYSYMS = (
+    (0x01, ("Shift_L", "Shift_R")),
+    (0x04, ("Control_L", "Control_R")),
+    (0x08, ("Alt_L", "Alt_R")),
+    (0x40, ("Super_L", "Super_R")),
+)
 
 
 class _XWindowAttributes(ctypes.Structure):
@@ -115,6 +124,9 @@ class X11Session:
         self._shm_byte_size = 0
         self._keysym_cache: dict[str, int | None] = {}
         self._net_active_window = x11.XInternAtom(display, b"_NET_ACTIVE_WINDOW", 0)
+        self._atom_cache: dict[str, int] = {
+            "CLIPBOARD": int(x11.XInternAtom(display, b"CLIPBOARD", 0) or 0),
+        }
 
     @classmethod
     def open(cls, display_name: str | None = None) -> "X11Session | None":
@@ -179,6 +191,9 @@ class X11Session:
         x11.XFree.argtypes = [ctypes.c_void_p]
         x11.XInternAtom.restype = ctypes.c_ulong
         x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        if hasattr(x11, "XGetSelectionOwner"):
+            x11.XGetSelectionOwner.restype = ctypes.c_ulong
+            x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         x11.XQueryPointer.restype = ctypes.c_int
         x11.XQueryPointer.argtypes = [
             ctypes.c_void_p, ctypes.c_ulong,
@@ -319,44 +334,120 @@ class X11Session:
             finally:
                 self._x11.XFree(prop)
 
-    def press_keys(self, keysym_names: list[str]) -> bool:
-        """Press and release an unshifted X11 key chord via XTest.
+    def selection_owner(self, selection: str = "CLIPBOARD") -> int | None:
+        """Return the X11 Window ID owning *selection* (0 if unowned), or None if unavailable."""
+        if not hasattr(self._x11, "XGetSelectionOwner"):
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            atom_cache = self.__dict__.setdefault("_atom_cache", {})
+            atom = atom_cache.get(selection)
+            if atom is None:
+                atom = int(self._x11.XInternAtom(self._display, selection.encode("ascii"), 0) or 0)
+                atom_cache[selection] = atom
+            if not atom:
+                return None
+            return int(self._x11.XGetSelectionOwner(self._display, atom) or 0)
 
-        Returns False if any keysym is unmapped or requires a non-zero shift level
-        (so the caller can fall back cleanly to `xdotool key --clearmodifiers`).
+    def _resolve_keycode_locked(self, name: str) -> int | None:
+        if name in self._keysym_cache:
+            return self._keysym_cache[name]
+        ks = self._x11.XStringToKeysym(name.encode("ascii"))
+        kc = int(self._x11.XKeysymToKeycode(self._display, ks)) if ks else 0
+        # Verify level-0 keysym matches so shifted punctuation (e.g. 'plus', 'colon')
+        # never types its unshifted sibling; let xdotool handle shifted keysyms.
+        if kc:
+            level0 = int(self._x11.XkbKeycodeToKeysym(self._display, kc, 0, 0))
+            if level0 != int(ks):
+                kc = 0
+        self._keysym_cache[name] = kc or None
+        return self._keysym_cache[name]
+
+    def _clear_stuck_modifiers_locked(self) -> bool:
+        """Release any stuck Shift/Control/Alt/Super modifiers (matching xdotool --clearmodifiers)."""
+        root = getattr(self, "_root", None)
+        if not root:
+            return False
+        root_ret = ctypes.c_ulong()
+        child_ret = ctypes.c_ulong()
+        rx = ctypes.c_int()
+        ry = ctypes.c_int()
+        wx = ctypes.c_int()
+        wy = ctypes.c_int()
+        mask = ctypes.c_uint()
+        ok = self._x11.XQueryPointer(
+            self._display, root,
+            ctypes.byref(root_ret), ctypes.byref(child_ret),
+            ctypes.byref(rx), ctypes.byref(ry),
+            ctypes.byref(wx), ctypes.byref(wy),
+            ctypes.byref(mask),
+        )
+        if not ok:
+            return False
+        active_bits = int(mask.value) & 0x4D  # Shift(0x01) | Control(0x04) | Mod1(0x08) | Mod4(0x40)
+        if not active_bits:
+            return False
+        released = False
+        for bit, mod_names in _MODIFIER_MASK_KEYSYMS:
+            if not (active_bits & bit):
+                continue
+            for mod_name in mod_names:
+                kc = self._resolve_keycode_locked(mod_name)
+                if kc:
+                    self._xtst.XTestFakeKeyEvent(self._display, kc, 0, _CURRENT_TIME)
+                    released = True
+        if released:
+            self._x11.XSync(self._display, 0)
+        return released
+
+    def press_keys(self, keysym_names: list[str], *, delay_s: float | None = None) -> bool:
+        """Press and release an unshifted X11 key chord via XTest with XSync and inter-event settle.
+
+        Returns False if disabled via `UI_TEST_X11_NATIVE_KEYS=0` or if any keysym is unmapped
+        or requires a non-zero shift level (so the caller falls back cleanly to `xdotool`).
         """
+        if os.environ.get("UI_TEST_X11_NATIVE_KEYS", "1") == "0":
+            return False
         if not keysym_names or not hasattr(self._x11, "XkbKeycodeToKeysym"):
             return False
+        if delay_s is None:
+            raw_ms = os.environ.get("UI_TEST_X11_KEY_DELAY_MS", "").strip()
+            if raw_ms:
+                try:
+                    delay_ms = float(raw_ms)
+                except ValueError:
+                    delay_ms = _DEFAULT_KEY_DELAY_MS
+            else:
+                delay_ms = _DEFAULT_KEY_DELAY_MS
+            step_delay = max(0.0, min(0.25, delay_ms / 1000.0))
+        else:
+            step_delay = max(0.0, min(0.25, float(delay_s)))
         with self._lock:
             if self._closed:
                 return False
             keycodes: list[int] = []
             for name in keysym_names:
-                if name in self._keysym_cache:
-                    kc = self._keysym_cache[name]
-                else:
-                    ks = self._x11.XStringToKeysym(name.encode("ascii"))
-                    kc = int(self._x11.XKeysymToKeycode(self._display, ks)) if ks else 0
-                    # Verify level-0 keysym matches so shifted punctuation (e.g. 'plus', 'colon')
-                    # never types its unshifted sibling; let xdotool handle shifted keysyms.
-                    if kc:
-                        level0 = int(self._x11.XkbKeycodeToKeysym(self._display, kc, 0, 0))
-                        if level0 != int(ks):
-                            kc = 0
-                    self._keysym_cache[name] = kc or None
-                    kc = self._keysym_cache[name]
+                kc = self._resolve_keycode_locked(name)
                 if not kc:
                     return False
                 keycodes.append(kc)
+            if self._clear_stuck_modifiers_locked() and step_delay > 0:
+                time.sleep(step_delay)
             pressed: list[int] = []
             try:
                 for kc in keycodes:
                     self._xtst.XTestFakeKeyEvent(self._display, kc, 1, _CURRENT_TIME)
+                    self._x11.XSync(self._display, 0)
                     pressed.append(kc)
+                    if step_delay > 0:
+                        time.sleep(step_delay)
             finally:
-                for kc in reversed(pressed):
+                for idx, kc in enumerate(reversed(pressed)):
                     self._xtst.XTestFakeKeyEvent(self._display, kc, 0, _CURRENT_TIME)
-                self._x11.XFlush(self._display)
+                    self._x11.XSync(self._display, 0)
+                    if step_delay > 0 and idx + 1 < len(pressed):
+                        time.sleep(step_delay)
             return True
 
     def _release_shm_locked(self) -> None:

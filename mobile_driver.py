@@ -94,6 +94,49 @@ _ANDROID_ROLES = {
     "Switch": "switch", "TextView": "text", "ToggleButton": "button", "ScrollView": "scrollarea",
     "ListView": "list", "RecyclerView": "list",
 }
+_MASK_CHARS = frozenset("•●*∙◦▪")
+
+
+def _normalize_target_bounds(bounds):
+    """Validate and normalize a target bounds dict or 4-tuple into (x, y, width, height) ints."""
+    if isinstance(bounds, dict):
+        try:
+            x = int(bounds["x"])
+            y = int(bounds["y"])
+            w = int(bounds["width"])
+            h = int(bounds["height"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return (x, y, w, h) if w > 0 and h > 0 else None
+    if isinstance(bounds, (tuple, list)) and len(bounds) == 4:
+        try:
+            x, y, w, h = (int(v) for v in bounds)
+        except (TypeError, ValueError):
+            return None
+        return (x, y, w, h) if w > 0 and h > 0 else None
+    return None
+
+
+def _bounds_match_target(node_bounds, target_bounds):
+    """Return True if *node_bounds* and *target_bounds* refer to the same field (center containment)."""
+    nb = _normalize_target_bounds(node_bounds)
+    tb = _normalize_target_bounds(target_bounds)
+    if nb is None or tb is None:
+        return False
+    nx, ny, nw, nh = nb
+    tx, ty, tw, th = tb
+    tcx, tcy = tx + tw / 2.0, ty + th / 2.0
+    ncx, ncy = nx + nw / 2.0, ny + nh / 2.0
+    return (nx <= tcx <= nx + nw and ny <= tcy <= ny + nh) or (tx <= ncx <= tx + tw and ty <= ncy <= ty + th)
+
+
+def _is_masked_text(value: str) -> bool:
+    """Return True when *value* looks like password mask bullets (including Android's last-char flash)."""
+    if not value:
+        return False
+    if all(ch in _MASK_CHARS for ch in value):
+        return True
+    return len(value) >= 2 and all(ch in _MASK_CHARS for ch in value[:-1])
 
 
 def _run(*args, stdin=None, timeout=20):
@@ -873,9 +916,31 @@ class AndroidAccessibilityDaemon:
             parts.append(f"meta={int(meta)}")
         return self._send(" ".join(parts), timeout=4.0)
 
-    def set_text(self, text: str, *, replace: bool = True) -> dict:
+    def set_text(
+        self,
+        text: str,
+        *,
+        replace: bool = True,
+        target_rid: str | None = None,
+        target_bounds=None,
+        wait_ms: int = 0,
+        verify: bool = False,
+    ) -> dict:
         encoded = base64.b64encode(_utf8(text)).decode("ascii")
-        return self._send(f"set_text b64={encoded} replace={1 if replace else 0}", timeout=5.0)
+        parts = [f"set_text b64={encoded} replace={1 if replace else 0}"]
+        if target_rid:
+            rid_b64 = base64.b64encode(str(target_rid).encode("utf-8")).decode("ascii")
+            parts.append(f"rid={rid_b64}")
+        norm_bounds = _normalize_target_bounds(target_bounds)
+        if norm_bounds is not None:
+            bx, by, bw, bh = norm_bounds
+            parts.append(f"bounds={bx},{by},{bw},{bh}")
+        if wait_ms and int(wait_ms) > 0:
+            parts.append(f"wait_ms={int(wait_ms)}")
+        if verify:
+            parts.append("verify=1")
+        timeout = 5.0 + (max(0, int(wait_ms)) / 1000.0)
+        return self._send(" ".join(parts), timeout=timeout)
 
     def screenshot(self, *, fmt: str = "png", quality: int = 75, max_edge: int = 0) -> bytes | None:
         resp = self._send(
@@ -1353,7 +1418,13 @@ class MobileDriver:
 
     @property
     def accepts_text_target(self):
-        return self.target == "android" and self.ime is not None
+        return self.target == "android" and (
+            self.ime is not None or getattr(self, "a11y_daemon", None) is not None
+        )
+
+    @property
+    def accepts_text_target_bounds(self):
+        return self.accepts_text_target
 
     def _android_field_values(self):
         """Text of the editable, unmasked nodes on screen keyed by resource id, or None when unreadable."""
@@ -1369,6 +1440,38 @@ class MobileDriver:
                 values[node["resource_id"]] = str(node.get("text") or "")
         return values
 
+    def _android_field_value_by_bounds(self, target_bounds):
+        """Read back the editable, unmasked node matching *target_bounds* as (found, value)."""
+        tb = _normalize_target_bounds(target_bounds)
+        if tb is None:
+            return False, None
+        try:
+            self.invalidate_a11y_cache()
+            tree = self._snapshot({"force_refresh": True})
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return False, None
+        tx, ty, tw, th = tb
+        tcx, tcy = tx + tw / 2.0, ty + th / 2.0
+        best = None
+        for node in tree.get("nodes", []):
+            props = node.get("properties") or {}
+            if not props.get("editable"):
+                continue
+            nb = _normalize_target_bounds(node.get("bounds"))
+            if nb is None or not _bounds_match_target(nb, tb):
+                continue
+            nx, ny, nw, nh = nb
+            dist_sq = (nx + nw / 2.0 - tcx) ** 2 + (ny + nh / 2.0 - tcy) ** 2
+            score = (dist_sq, nw * nh)
+            if best is None or score < best[0]:
+                best = (score, node)
+        if best is None:
+            return False, None
+        matched = best[1]
+        if (matched.get("properties") or {}).get("password"):
+            return False, None
+        return True, str(matched.get("text") or "")
+
     def _verify_android_text(self, target, before, text, replace):
         """Reads the targeted field back after the IME commit (#63). The commit answers success even when the text
         reached no field, so the field decides. The text is never committed again, which could double it."""
@@ -1378,6 +1481,8 @@ class MobileDriver:
             after = self._android_field_values()
             if after is not None and target in after:
                 value, prior = after[target], (before or {}).get(target)
+                if _is_masked_text(value) and not _is_masked_text(text):
+                    return "unverified"
                 matches = value == text if replace else text in value and value != prior
                 if matches:
                     return "verified"
@@ -1387,6 +1492,8 @@ class MobileDriver:
         if after is None or target not in after:
             return "unverified"
         value, prior = after[target], (before or {}).get(target)
+        if _is_masked_text(value) and not _is_masked_text(text):
+            return "unverified"
         reason = "unchanged" if prior is not None and value == prior else "different"
         message = (
             "The field did not change after the input method committed the text; it reached no field."
@@ -1400,40 +1507,162 @@ class MobileDriver:
             retryable=False,
         )
 
-    def _try_daemon_set_text(self, text, *, replace=True):
-        """Fast in-process Android ACTION_SET_TEXT via the warm Accessibility daemon (~15 ms vs ~300 ms am broadcast)."""
+    def _verify_android_bounds_text(self, target_bounds, before_value, text, replace, *, method="ime"):
+        """Read back an Android editable field identified by bounds when resource_id is absent (#153)."""
+        deadline = time.monotonic() + ANDROID_TYPED_READBACK_S
+        found = False
+        value = ""
+        while True:
+            found, cur = self._android_field_value_by_bounds(target_bounds)
+            if found:
+                value = cur
+                if _is_masked_text(value) and not _is_masked_text(text):
+                    return "unverified"
+                matches = value == text if replace else (text in value and value != before_value)
+                if matches:
+                    return "verified"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if not found:
+            return "unverified"
+        if _is_masked_text(value) and not _is_masked_text(text):
+            return "unverified"
+        reason = "unchanged" if before_value is not None and value == before_value else "different"
+        message = (
+            "The field did not change after committing the text; it reached no field."
+            if reason == "unchanged" else
+            "The field does not hold the committed text. Pass verify_text: false for a field that reformats its input."
+        )
+        tb = _normalize_target_bounds(target_bounds)
+        field_desc = f"bounds:{tb[0]},{tb[1]},{tb[2]},{tb[3]}" if tb is not None else "bounds"
+        raise CommandError(
+            "text_mismatch", message, 409,
+            details={"requested": text[:256], "field_value": value[:256], "field": field_desc,
+                     "method": method, "reason": reason},
+            retryable=False,
+        )
+
+    def _daemon_set_text_attempt(
+        self,
+        text,
+        *,
+        replace=True,
+        target_rid=None,
+        target_bounds=None,
+        wait_ms=0,
+        verify=False,
+    ):
+        """Attempt fast in-process Android ACTION_SET_TEXT via the warm Accessibility daemon.
+
+        Returns `(applied, verified, masked)`. Any target mismatch, missing focus, or silent
+        drop (`set_text_not_reflected`) returns `(False, False, False)` so callers fall back
+        cleanly to `AndroidIme` (#153).
+        """
         daemon = getattr(self, "a11y_daemon", None)
         if self.target != "android" or daemon is None:
-            return False
+            return False, False, False
         if os.environ.get("UI_TEST_ANDROID_DAEMON_TEXT", "1") == "0":
-            return False
+            return False, False, False
+        kwargs = {"replace": replace}
+        if target_rid:
+            kwargs["target_rid"] = target_rid
+        norm_bounds = _normalize_target_bounds(target_bounds)
+        if norm_bounds is not None:
+            kwargs["target_bounds"] = norm_bounds
+        if wait_ms and int(wait_ms) > 0:
+            kwargs["wait_ms"] = int(wait_ms)
+        if verify:
+            kwargs["verify"] = True
         try:
-            res = daemon.set_text(text, replace=replace)
-            return bool(isinstance(res, dict) and res.get("ok") and res.get("applied"))
+            res = daemon.set_text(text, **kwargs)
+            if isinstance(res, dict) and res.get("ok") and res.get("applied"):
+                return True, bool(res.get("verified")), bool(res.get("masked"))
+            return False, False, False
         except (OSError, RuntimeError, ValueError):
-            return False
+            return False, False, False
+
+    def _try_daemon_set_text(
+        self,
+        text,
+        *,
+        replace=True,
+        target_rid=None,
+        target_bounds=None,
+        wait_ms=0,
+        verify=False,
+    ):
+        """Fast in-process Android ACTION_SET_TEXT via the warm Accessibility daemon (~15 ms vs ~300 ms am broadcast)."""
+        applied, _, _ = self._daemon_set_text_attempt(
+            text,
+            replace=replace,
+            target_rid=target_rid,
+            target_bounds=target_bounds,
+            wait_ms=wait_ms,
+            verify=verify,
+        )
+        return applied
 
     def _text(self, params, *, force_replace=False):
         entry = params["text"]
         replace = True if force_replace else bool(params.get("replace"))
         if self.target == "android":
-            target = params.get("_target_resource_id")
-            verify = target is not None and not params.get("_sensitive") and params.get("verify_text", True) is not False
-            before = self._android_field_values() if verify else None
-            applied_via_daemon = self._try_daemon_set_text(entry, replace=replace)
-            if not applied_via_daemon:
-                if self.ime:
-                    self.ime.execute("text.replace" if replace else "text.insert", entry)
-                else:
+            target_rid = params.get("_target_resource_id")
+            target_bounds = _normalize_target_bounds(params.get("_target_bounds"))
+            sensitive = bool(params.get("_sensitive"))
+            has_target = bool(target_rid) or target_bounds is not None
+            verify = has_target and not sensitive and params.get("verify_text", True) is not False
+            wait_ms = 600 if has_target else 0
+            daemon_text_env = os.environ.get("UI_TEST_ANDROID_DAEMON_TEXT", "1").strip().lower()
+            # Password/sensitive fields cannot be read back for silent ACTION_SET_TEXT drops;
+            # prefer AndroidIme's InputConnection when installed unless explicitly forced.
+            if sensitive and self.ime is not None and daemon_text_env != "force":
+                applied_via_daemon, daemon_verified, daemon_masked = False, False, False
+            else:
+                applied_via_daemon, daemon_verified, daemon_masked = self._daemon_set_text_attempt(
+                    entry,
+                    replace=replace,
+                    target_rid=target_rid,
+                    target_bounds=target_bounds,
+                    wait_ms=wait_ms,
+                    verify=verify,
+                )
+            before_rids = None
+            before_bounds_val = None
+            method = "a11y_daemon"
+            if applied_via_daemon:
+                if not verify:
+                    return {}
+                if daemon_verified:
+                    self.invalidate_a11y_cache()
+                    return {"text_verification": "verified"}
+                if daemon_masked:
+                    self.invalidate_a11y_cache()
+                    return {"text_verification": "unverified"}
+            else:
+                if not self.ime:
                     raise CommandError(
                         "unsupported_command",
                         "Android text entry requires the accessibility daemon or temporary test IME.",
                         422,
                     )
+                if verify:
+                    if target_rid:
+                        before_rids = self._android_field_values()
+                    elif target_bounds is not None:
+                        _, before_bounds_val = self._android_field_value_by_bounds(target_bounds)
+                self.ime.execute("text.replace" if replace else "text.insert", entry)
+                method = "ime"
             if not verify:
                 return {}
             try:
-                return {"text_verification": self._verify_android_text(target, before, entry, replace)}
+                if target_rid:
+                    return {"text_verification": self._verify_android_text(target_rid, before_rids, entry, replace)}
+                return {
+                    "text_verification": self._verify_android_bounds_text(
+                        target_bounds, before_bounds_val, entry, replace, method=method,
+                    )
+                }
             finally:
                 # The read-back filled the accessibility cache, perhaps while the app was still recomposing (a send
                 # button replacing a voice button). The next command starts from a fresh tree, as it did before.
@@ -1445,9 +1674,21 @@ class MobileDriver:
         self.legacy.gui.hotkey("command", "v")
         return {}
 
-    def _text_clear(self):
+    def _text_clear(self, params=None):
+        params = params or {}
         if self.target == "android":
-            if self._try_daemon_set_text("", replace=True):
+            target_rid = params.get("_target_resource_id")
+            target_bounds = _normalize_target_bounds(params.get("_target_bounds"))
+            has_target = bool(target_rid) or target_bounds is not None
+            verify = has_target and not params.get("_sensitive") and params.get("verify_text", True) is not False
+            if self._try_daemon_set_text(
+                "",
+                replace=True,
+                target_rid=target_rid,
+                target_bounds=target_bounds,
+                wait_ms=600 if has_target else 0,
+                verify=verify,
+            ):
                 return {"cleared": True, "method": "a11y_daemon"}
             if self.ime:
                 self.ime.execute("text.clear")
@@ -2271,7 +2512,7 @@ class MobileDriver:
         if command == "text.replace":
             return self._text(params, force_replace=True)
         if command == "text.clear":
-            return self._text_clear()
+            return self._text_clear(params)
         if command == "pointer.double_tap":
             return self._click({
                 "x": params["x"], "y": params["y"], "count": 2,
