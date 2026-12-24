@@ -61,10 +61,9 @@ public class SwingRegressionFixture {
             frame.setSize(640, 440);
             frame.setLocation(60, 60);
 
-            CardLayout cards = new CardLayout();
-            JPanel root = new JPanel(cards);
+            JPanel root = new JPanel(new BorderLayout());
 
-            // Screen 1: Welcome (reproduces #155 stale 61-node Welcome screen)
+            // Screen 1: Welcome (reproduces #155 stale Welcome screen; Onboarding is NOT created until clicked!)
             JPanel welcome = new JPanel(new FlowLayout(FlowLayout.CENTER, 20, 40));
             JLabel welcomeLbl = new JLabel("Welcome to Regression Fixture");
             JButton getStarted = new JButton("Get started");
@@ -72,68 +71,67 @@ public class SwingRegressionFixture {
             welcome.add(welcomeLbl);
             welcome.add(getStarted);
 
-            // Screen 2: Onboarding with username, password, disabled Continue, and modal trigger
-            JPanel onboarding = new JPanel();
-            onboarding.setLayout(new BoxLayout(onboarding, BoxLayout.Y_AXIS));
-            JTextField userField = new JTextField(20);
-            userField.getAccessibleContext().setAccessibleName("Username");
-            JPasswordField passField = new JPasswordField(20);
-            passField.getAccessibleContext().setAccessibleName("Master password");
-            JPasswordField directPasteField = new JPasswordField(20);
-            directPasteField.getAccessibleContext().setAccessibleName("Confirm password");
-            JButton continueBtn = new JButton("Continue");
-            continueBtn.getAccessibleContext().setAccessibleName("Continue");
-            continueBtn.setEnabled(false);
-            JButton openDialogBtn = new JButton("Change model");
-            openDialogBtn.getAccessibleContext().setAccessibleName("Change model");
-            JPanel dynamicPanel = new JPanel(new FlowLayout());
+            getStarted.addActionListener(e -> {
+                JPanel onboarding = new JPanel();
+                onboarding.setLayout(new BoxLayout(onboarding, BoxLayout.Y_AXIS));
+                JTextField userField = new JTextField(20);
+                userField.getAccessibleContext().setAccessibleName("Username");
+                JPasswordField passField = new JPasswordField(20);
+                passField.getAccessibleContext().setAccessibleName("Master password");
+                JPasswordField directPasteField = new JPasswordField(20);
+                directPasteField.getAccessibleContext().setAccessibleName("Confirm password");
+                JButton continueBtn = new JButton("Continue");
+                continueBtn.getAccessibleContext().setAccessibleName("Continue");
+                continueBtn.setEnabled(false);
+                JButton openDialogBtn = new JButton("Change model");
+                openDialogBtn.getAccessibleContext().setAccessibleName("Change model");
+                JPanel dynamicPanel = new JPanel(new FlowLayout());
 
-            Runnable updateState = () -> {
-                lastUsername = userField.getText();
-                lastPassword = new String(passField.getPassword());
-                lastDirectPaste = new String(directPasteField.getPassword());
-                continueBtn.setEnabled(!lastUsername.isEmpty() && !lastPassword.isEmpty());
-                writeState(stateFile);
-            };
-            DocumentListener dl = new DocumentListener() {
-                public void insertUpdate(DocumentEvent e) { updateState.run(); }
-                public void removeUpdate(DocumentEvent e) { updateState.run(); }
-                public void changedUpdate(DocumentEvent e) { updateState.run(); }
-            };
-            userField.getDocument().addDocumentListener(dl);
-            passField.getDocument().addDocumentListener(dl);
-            directPasteField.getDocument().addDocumentListener(dl);
+                Runnable updateState = () -> {
+                    lastUsername = userField.getText();
+                    lastPassword = new String(passField.getPassword());
+                    lastDirectPaste = new String(directPasteField.getPassword());
+                    continueBtn.setEnabled(!lastUsername.isEmpty() && !lastPassword.isEmpty());
+                    writeState(stateFile);
+                };
+                DocumentListener dl = new DocumentListener() {
+                    public void insertUpdate(DocumentEvent ev) { updateState.run(); }
+                    public void removeUpdate(DocumentEvent ev) { updateState.run(); }
+                    public void changedUpdate(DocumentEvent ev) { updateState.run(); }
+                };
+                userField.getDocument().addDocumentListener(dl);
+                passField.getDocument().addDocumentListener(dl);
+                directPasteField.getDocument().addDocumentListener(dl);
 
-            openDialogBtn.addActionListener(e -> {
-                dynamicPanel.removeAll();
-                JButton setupBtn = new JButton("Set up provider");
-                setupBtn.getAccessibleContext().setAccessibleName("Set up provider");
-                setupBtn.addActionListener(ev -> {
+                openDialogBtn.addActionListener(ev0 -> {
                     dynamicPanel.removeAll();
+                    JButton setupBtn = new JButton("Set up provider");
+                    setupBtn.getAccessibleContext().setAccessibleName("Set up provider");
+                    setupBtn.addActionListener(ev -> {
+                        dynamicPanel.removeAll();
+                        dynamicPanel.revalidate();
+                        dynamicPanel.repaint();
+                    });
+                    dynamicPanel.add(setupBtn);
                     dynamicPanel.revalidate();
                     dynamicPanel.repaint();
                 });
-                dynamicPanel.add(setupBtn);
-                dynamicPanel.revalidate();
-                dynamicPanel.repaint();
-            });
 
-            onboarding.add(new JLabel("Onboarding Form"));
-            onboarding.add(userField);
-            onboarding.add(passField);
-            onboarding.add(directPasteField);
-            onboarding.add(continueBtn);
-            onboarding.add(openDialogBtn);
-            onboarding.add(dynamicPanel);
+                onboarding.add(new JLabel("Onboarding Form"));
+                onboarding.add(userField);
+                onboarding.add(passField);
+                onboarding.add(directPasteField);
+                onboarding.add(continueBtn);
+                onboarding.add(openDialogBtn);
+                onboarding.add(dynamicPanel);
 
-            getStarted.addActionListener(e -> {
-                cards.show(root, "onboarding");
+                root.removeAll();
+                root.add(onboarding, BorderLayout.CENTER);
                 root.revalidate();
                 root.repaint();
             });
 
-            root.add(welcome, "welcome");
-            root.add(onboarding, "onboarding");
+            root.add(welcome, BorderLayout.CENTER);
             frame.setContentPane(root);
             frame.setVisible(true);
             frame.toFront();
@@ -306,6 +304,7 @@ def verify_swing_jaw(tmp: Path):
             desc="Swing 'Get started' button",
         )
         assert snap1["performance"]["engine"] == "linux_atspi_worker", snap1["performance"]
+        assert not any((n.get("name") or "") == "Continue" for n in snap1["nodes"]), "Onboarding should not exist yet"
         print(f"Swing snap1 ok: engine={snap1['performance']['engine']} nodes={len(snap1['nodes'])}", flush=True)
 
         # Click 'Get started' and verify next persistent snapshot is NOT frozen on Welcome (#155/#156)
@@ -341,30 +340,15 @@ def verify_swing_jaw(tmp: Path):
         assert status == 200 and reply["ok"], reply
 
         # Fill Master password via sensitive text.replace (_linux_x11_paste_once + X11Session.press_keys Ctrl+V #154).
-        # Depending on libatk-wrapper-java version, JPasswordField may expose ROLE_PASSWORD_TEXT
-        # (redacting name="" with properties.password=True) or ROLE_TEXT (preserving accessible name).
-        pw_nodes = [n for n in snap2.get("nodes") or () if (n.get("properties") or {}).get("password")]
+        # Linux AT-SPI keeps native role names ("password text") with properties.password=True and redacted name="".
         secret_pw = "Vault#Pass!2026"
-        if pw_nodes:
-            pw_sel_1 = {"selector": {"role": "textbox", "properties": {"password": True}}, "index": 0}
-            pw_sel_2 = {"selector": {"role": "textbox", "properties": {"password": True}}, "index": 1}
-            status, reply = auto.execute(
-                {"request_id": "sw-3", "command": "text.replace", "params": {**pw_sel_1, "text": secret_pw}}
-            )
-            assert status == 200 and reply["ok"], reply
-            assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
-        else:
-            pw_sel_1 = {"selector": {"name": "Master password"}}
-            pw_sel_2 = {"selector": {"name": "Confirm password"}}
-            status, reply = auto.execute(
-                {"request_id": "sw-3-focus", "command": "element.focus", "params": pw_sel_1}
-            )
-            assert status == 200 and reply["ok"], reply
-            time.sleep(0.15)
-            paste_res = driver.insert(secret_pw, True, sensitive=True)
-            assert paste_res.get("_paste_consumed") is True, f"Expected xclip -loops 1 consumed=True, got {paste_res}"
-            driver.clipboard_write("")
-            assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
+        pw_sel_1 = {"selector": {"role": "password text", "properties": {"password": True}}, "index": 0}
+        pw_sel_2 = {"selector": {"role": "password text", "properties": {"password": True}}, "index": 1}
+        status, reply = auto.execute(
+            {"request_id": "sw-3", "command": "text.replace", "params": {**pw_sel_1, "text": secret_pw}}
+        )
+        assert status == 200 and reply["ok"], reply
+        assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
 
         # Verify Continue flipped enabled=False -> enabled=True in the SAME persistent worker (#155)
         snap3, cont_after = _wait_node(
@@ -473,7 +457,7 @@ def verify_gtk3(tmp: Path):
             {
                 "request_id": "gtk-1",
                 "command": "text.replace",
-                "params": {"selector": {"role": "textbox", "properties": {"password": True}}, "text": gtk_pw},
+                "params": {"selector": {"role": "password text", "properties": {"password": True}}, "text": gtk_pw},
             }
         )
         assert status == 200 and reply["ok"], reply
