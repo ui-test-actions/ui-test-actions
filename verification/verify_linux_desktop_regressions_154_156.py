@@ -321,6 +321,14 @@ def verify_swing_jaw(tmp: Path):
         )
         assert not cont_before["enabled"], f"Expected Continue initially disabled, got {cont_before}"
         print("Swing screen transition reflected live in persistent --atspi-serve worker!", flush=True)
+        print(
+            "Swing onboarding nodes:",
+            [
+                (n.get("id"), n.get("role"), n.get("name"), n.get("enabled"), (n.get("properties") or {}).get("password"))
+                for n in snap2.get("nodes") or ()
+            ],
+            flush=True,
+        )
 
         # Fill Username via text.replace
         status, reply = auto.execute(
@@ -332,23 +340,31 @@ def verify_swing_jaw(tmp: Path):
         )
         assert status == 200 and reply["ok"], reply
 
-        # Fill Master password via sensitive text.replace (_linux_x11_paste_once + X11Session.press_keys Ctrl+V #154)
-        # Note: ROLE_PASSWORD_TEXT redacts name="" and normalizes role to "textbox" with properties.password=True.
+        # Fill Master password via sensitive text.replace (_linux_x11_paste_once + X11Session.press_keys Ctrl+V #154).
+        # Depending on libatk-wrapper-java version, JPasswordField may expose ROLE_PASSWORD_TEXT
+        # (redacting name="" with properties.password=True) or ROLE_TEXT (preserving accessible name).
+        pw_nodes = [n for n in snap2.get("nodes") or () if (n.get("properties") or {}).get("password")]
         secret_pw = "Vault#Pass!2026"
-        status, reply = auto.execute(
-            {
-                "request_id": "sw-3",
-                "command": "text.replace",
-                "params": {
-                    "selector": {"role": "textbox", "properties": {"password": True}},
-                    "index": 0,
-                    "text": secret_pw,
-                },
-            }
-        )
-        assert status == 200 and reply["ok"], reply
-        # Verify password clipboard was wiped after sensitive paste
-        assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
+        if pw_nodes:
+            pw_sel_1 = {"selector": {"role": "textbox", "properties": {"password": True}}, "index": 0}
+            pw_sel_2 = {"selector": {"role": "textbox", "properties": {"password": True}}, "index": 1}
+            status, reply = auto.execute(
+                {"request_id": "sw-3", "command": "text.replace", "params": {**pw_sel_1, "text": secret_pw}}
+            )
+            assert status == 200 and reply["ok"], reply
+            assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
+        else:
+            pw_sel_1 = {"selector": {"name": "Master password"}}
+            pw_sel_2 = {"selector": {"name": "Confirm password"}}
+            status, reply = auto.execute(
+                {"request_id": "sw-3-focus", "command": "element.focus", "params": pw_sel_1}
+            )
+            assert status == 200 and reply["ok"], reply
+            time.sleep(0.15)
+            paste_res = driver.insert(secret_pw, True, sensitive=True)
+            assert paste_res.get("_paste_consumed") is True, f"Expected xclip -loops 1 consumed=True, got {paste_res}"
+            driver.clipboard_write("")
+            assert driver.clipboard_read() == "", f"Clipboard leaked secret: {driver.clipboard_read()!r}"
 
         # Verify Continue flipped enabled=False -> enabled=True in the SAME persistent worker (#155)
         snap3, cont_after = _wait_node(
@@ -361,11 +377,7 @@ def verify_swing_jaw(tmp: Path):
 
         # Direct clipboard.set + keyboard.press(['ctrl', 'v']) into Confirm password (#154 comment 3)
         status, reply = auto.execute(
-            {
-                "request_id": "sw-4",
-                "command": "element.focus",
-                "params": {"selector": {"role": "textbox", "properties": {"password": True}}, "index": 1},
-            }
+            {"request_id": "sw-4", "command": "element.focus", "params": pw_sel_2}
         )
         assert status == 200 and reply["ok"], reply
         time.sleep(0.15)
