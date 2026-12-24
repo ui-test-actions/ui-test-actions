@@ -2,6 +2,26 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.7.4] - 2026-12-24
+
+Reliability fixes for Android `DaemonInstrumentation` text entry (#153), Linux X11 keyboard chord/clipboard synchronization (#154), Linux persistent AT-SPI2 `--atspi-serve` tree freshness (#155, #156), and Linux `x86sim` iOS keyboard dismissal and focus polling (#158, #159).
+
+### Fixed
+- **Android `DaemonInstrumentation.handleSetText()` target verification, focus polling & Compose bounds read-back (`mobile_a11y/DaemonInstrumentation.java`, `mobile_driver.py`, `automation.py`, #153):**
+  - Propagated target `_target_bounds` (via opt-in `accepts_text_target_bounds` on `MobileDriver`) alongside `_target_resource_id` across `_scoped_text()` (including `text.clear`) and `set_element_value()`.
+  - Extended `handleSetText()` with backwards-compatible `rid=`, `bounds=`, `wait_ms=`, and `verify=` parameters: clears the accessibility cache (`clearAccessibilityCache(ua)`) and calls `refresh()` before reading `FOCUS_INPUT`, polls briefly (`wait_ms=600` ms) for async focus transfer across Jetpack Compose virtual nodes, validates the focused node against the target before mutating, and verifies post-`ACTION_SET_TEXT` read-back (returning `focus_target_mismatch` / `set_text_not_reflected` so `MobileDriver` automatically falls back to `AndroidIme`).
+  - Added bounds-based read-back verification in `MobileDriver` when `resource_id` is absent (with masked bullet handling for unmarked secure fields), and preferred `AndroidIme`'s `InputConnection` for sensitive Android password fields when installed.
+- **Linux X11 `X11Session.press_keys()` synchronization & `_linux_x11_paste_once()` ownership race (`x11_native.py`, `desktop_driver.py`, #154):**
+  - Added `XSync(display, 0)` and configurable inter-event pacing (`UI_TEST_X11_KEY_DELAY_MS`, default `12` ms) between `XTestFakeKeyEvent` presses/releases in `X11Session.press_keys()`, cleared stuck `Shift`/`Control`/`Alt`/`Super` modifiers via `XQueryPointer` (preserving CapsLock/NumLock), and added `UI_TEST_X11_NATIVE_KEYS=0` opt-out.
+  - Added `X11Session.selection_owner("CLIPBOARD")` (`XGetSelectionOwner`) so `_linux_x11_paste_once()` waits for `xclip -loops 1` to acquire `CLIPBOARD` ownership before sending `Ctrl+V`.
+- **Linux AT-SPI2 persistent `--atspi-serve` stale tree/state freeze (`desktop_driver.py`, #155, #156):**
+  - Stopped enabling `Atspi.Cache.ALL` inside the persistent `--atspi-serve` worker (which has no GLib `MainLoop` for D-Bus cache invalidations): persistent mode now defaults to `"default"` (leaving libatspi's default cache mask untouched, avoiding both `Atspi.Cache.ALL` stale-tree freezes and `Atspi.Cache.NONE` D-Bus timeout storms under `libatk-wrapper-java`, and skipping `_atspi_interfaces()` unless `cache_mode == "all"`), while preserving `Atspi.Cache.ALL` bulk caching for one-shot `--atspi` calls.
+  - Added `UI_TEST_LINUX_ATSPI_CACHE` (`auto` / `default` / `none` / `all`) and `UI_TEST_LINUX_ATSPI_WORKER=0` controls.
+- **Linux `x86sim` `keyboard.dismiss` non-keyboard tap & lowercase `"return"` (`ios_x86sim.py`, #158):**
+  - Restricted `_dismiss_keyboard()` strictly to keyboard elements (`_is_keyboard_element`) or explicit input-accessory toolbar buttons directly atop `kb_bounds` (`Done` / `Hide keyboard` / `Dismiss keyboard`), preventing taps on app modal `"Dismiss"` or top-bar `"Search"` buttons, and matched key labels case-insensitively (handling iOS 26's lowercase `"return"`).
+- **Linux `x86sim` `text.insert` focus race (`ios_x86sim.py`, #159):**
+  - Added bounded polling (`TEXT_FOCUS_WAIT_S=1.5` at 100 ms intervals) in `_focused_plain_text()` when no text field is focused yet after `_scoped_text()`'s tap, while failing immediately (`422`) when a focused field is secure or occluded.
+
 ## [v5.7.3] - 2026-12-21
 
 Reliability fixes for remote and USB physical iOS IPA installation over slow WAN/Tailscale links (#151) and pre-install app launch/termination handling on physical iPhones.
