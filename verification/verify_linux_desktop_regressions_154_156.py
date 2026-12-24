@@ -472,11 +472,27 @@ def verify_gtk3(tmp: Path):
         assert state["gtk_password"] == gtk_pw, state
 
         # Open dynamic GTK button, verify added, click to close, verify removed
+        before_gtk_modal = driver.tree({"limit": 600})
         status, reply = auto.execute(
             {"request_id": "gtk-2", "command": "element.click", "params": {"selector": {"name": "Open GTK Panel"}}}
         )
         assert status == 200 and reply["ok"], reply
-        _wait_node(driver, lambda n: (n.get("name") or "") == "GTK Dynamic Action", desc="GTK Dynamic Action added")
+        after_gtk_modal, dyn_node = _wait_node(
+            driver,
+            lambda n: (n.get("name") or "") == "GTK Dynamic Action" and n.get("visible") and n.get("bounds"),
+            desc="GTK Dynamic Action visible with bounds",
+        )
+        print(f"GTK dynamic node visible: {dyn_node}", flush=True)
+        c1 = snapshot_engine.build_compact_snapshot({"snapshot_id": "g1", **before_gtk_modal}, generation=1, viewport=(1280, 800))
+        prev = {
+            "generation": 1, "snapshot_id": "g1", "raw": {"snapshot_id": "g1", **before_gtk_modal},
+            "compact": c1, "viewport": (1280, 800),
+            "identity_to_ref": c1.get("_identity_to_ref", {}),
+            "next_ref_counter": c1.get("_next_ref_counter", 1),
+        }
+        diff = snapshot_engine.diff_snapshots(prev, {"snapshot_id": "g2", **after_gtk_modal}, curr_generation=2, curr_viewport=(1280, 800))
+        assert not diff["unchanged"] and diff["counts"]["added"] >= 1, diff
+        print(f"GTK modal tree.diff verified live: added={diff['counts']['added']} (#156)!", flush=True)
 
         status, reply = auto.execute(
             {"request_id": "gtk-3", "command": "element.click", "params": {"selector": {"name": "GTK Dynamic Action"}}}
@@ -491,6 +507,28 @@ def verify_gtk3(tmp: Path):
         else:
             raise AssertionError("GTK Dynamic Action never disappeared from persistent AT-SPI worker")
         print("LIVE_GTK3_REGRESSIONS_PASSED", flush=True)
+    except Exception:
+        try:
+            cur = driver.tree({"limit": 600})
+            print(
+                "GTK worker nodes on error:",
+                [(n.get("id"), n.get("role"), n.get("name"), n.get("visible"), n.get("enabled"), n.get("bounds")) for n in cur.get("nodes") or ()],
+                flush=True,
+            )
+            oneshot = subprocess.run(
+                ["/usr/bin/python3", str(ROOT / "desktop_driver.py"), "--atspi"],
+                capture_output=True, text=True, timeout=14,
+            )
+            if oneshot.returncode == 0:
+                os_nodes = json.loads(oneshot.stdout).get("nodes") or []
+                print(
+                    "GTK oneshot --atspi nodes on error:",
+                    [(n.get("id"), n.get("role"), n.get("name"), n.get("visible"), n.get("enabled"), n.get("bounds")) for n in os_nodes],
+                    flush=True,
+                )
+        except Exception as diag_err:
+            print(f"GTK diag failed: {diag_err!r}", flush=True)
+        raise
     finally:
         driver.close()
         proc.terminate()
