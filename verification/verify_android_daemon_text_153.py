@@ -75,7 +75,8 @@ public class MultiFieldActivity extends Activity {
         scroll.setBackgroundColor(Color.WHITE);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(24, 36, 24, 24);
+        // Keep all fields well below Android 15 edge-to-edge status bar (~48px) and above nav bar on 320x640 AVD.
+        form.setPadding(24, 96, 24, 24);
         form.setBackgroundColor(Color.WHITE);
 
         // Field 1: Standard field with an explicit resource-id (android:id/text1)

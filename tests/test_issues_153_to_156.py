@@ -455,13 +455,20 @@ class Issue155And156LinuxAtspiCacheTests(unittest.TestCase):
             def clear_cache(self):
                 self.clears += 1
 
-        # Persistent worker defaults to NONE (no recursive clear_cache storm on every walk).
+        # Persistent worker defaults to 'default' (does NOT enable Atspi.Cache.ALL).
         desk_persistent = _FakeDesktop()
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("UI_TEST_LINUX_ATSPI_CACHE", None)
             mode = desktop_driver._enable_atspi_bulk_cache(desk_persistent, _FakePyAtspi, persistent=True)
-        self.assertEqual(mode, "none")
-        self.assertEqual(desk_persistent.masks, [0])
+        self.assertEqual(mode, "default")
+        self.assertEqual(desk_persistent.masks, [])
+
+        # Explicit opt-out sets Atspi.Cache.NONE.
+        desk_none = _FakeDesktop()
+        with patch.dict(os.environ, {"UI_TEST_LINUX_ATSPI_CACHE": "none"}, clear=False):
+            mode_none = desktop_driver._enable_atspi_bulk_cache(desk_none, _FakePyAtspi, persistent=True)
+        self.assertEqual(mode_none, "none")
+        self.assertEqual(desk_none.masks, [0])
 
         # One-shot `--atspi` keeps bulk cache ALL by default.
         desk_oneshot = _FakeDesktop()
@@ -553,7 +560,7 @@ class Issue155And156LinuxAtspiCacheTests(unittest.TestCase):
             def __init__(self, window):
                 self.name = "ComposeDesktopApp"
                 self.toolkitName = "J2SE-access-bridge"
-                self.cache_mask = _FakeAtspi.Cache.ALL
+                self.cache_mask = None  # libatspi default when Atspi.Cache.ALL is not forced
                 self._window = window
                 self._window._cache_owner = self
                 self.clears = 0
@@ -571,11 +578,12 @@ class Issue155And156LinuxAtspiCacheTests(unittest.TestCase):
         class _FakeDesktop:
             def __init__(self, app):
                 self.app = app
-                self.cache_mask = _FakeAtspi.Cache.ALL
+                self.cache_mask = None
                 self.clears = 0
 
             def set_cache_mask(self, mask):
                 self.cache_mask = mask
+                self.app.set_cache_mask(mask)
 
             def clear_cache(self):
                 self.clears += 1

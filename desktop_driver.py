@@ -2862,19 +2862,23 @@ class MacAccessibility:
 
 
 def _atspi_cache_mode(*, persistent=False):
-    """Resolve effective AT-SPI2 cache policy ('none' or 'all').
+    """Resolve effective AT-SPI2 cache policy ('default', 'none', or 'all').
 
-    Persistent `--atspi-serve` workers run without a GLib MainLoop, so libatspi never
-    receives D-Bus Cache/ChildrenChanged/StateChanged invalidations (#155, #156).
-    Default to 'none' in persistent mode while keeping bulk caching available for
-    one-shot `--atspi` invocations or explicit `UI_TEST_LINUX_ATSPI_CACHE=all`.
+    Persistent `--atspi-serve` workers run without a GLib MainLoop, so enabling
+    `Atspi.Cache.ALL` freezes stale children and states across snapshots (#155, #156),
+    while forcing `Atspi.Cache.NONE` on Java ATK Wrapper triggers synchronous D-Bus
+    flooding/timeouts. Default to 'default' (leaving libatspi's mask untouched, matching
+    proven v5.5.0 behavior) in persistent mode, keep 'all' for one-shot `--atspi`, and
+    allow explicit override via `UI_TEST_LINUX_ATSPI_CACHE` (`default`/`none`/`all`).
     """
     raw = os.environ.get("UI_TEST_LINUX_ATSPI_CACHE", "auto").strip().lower()
     if raw in ("0", "none", "off", "false", "disabled"):
         return "none"
     if raw in ("1", "all", "on", "true", "enabled"):
         return "all"
-    return "none" if persistent else "all"
+    if raw == "default":
+        return "default"
+    return "default" if persistent else "all"
 
 
 def _clear_atspi_cache(*objs):
@@ -2904,14 +2908,16 @@ def _set_atspi_cache_mask(obj, mask):
 def _enable_atspi_bulk_cache(desktop, pyatspi_mod, *, persistent=False):
     """Configure AT-SPI2 client caching safely for one-shot vs persistent workers (#155, #156).
 
-    In persistent `--atspi-serve` mode (no GLib MainLoop), leaving `Atspi.Cache.ALL`
-    enabled freezes stale children and states across snapshots. Set `Atspi.Cache.NONE`
-    instead without triggering recursive `desktop.clear_cache()` storms on every walk.
+    In persistent `--atspi-serve` mode (no GLib MainLoop), never enable `Atspi.Cache.ALL`
+    by default — leaving libatspi's default mask untouched avoids both stale cached trees
+    (#155/#156) and D-Bus timeout storms under `Atspi.Cache.NONE` on Java ATK Wrapper.
     """
     try:
         atspi = getattr(pyatspi_mod, "Atspi", None)
         cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
         mode = _atspi_cache_mode(persistent=persistent)
+        if mode == "default":
+            return "default"
         if mode == "none":
             cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
             _set_atspi_cache_mask(desktop, cache_none)
@@ -2922,7 +2928,7 @@ def _enable_atspi_bulk_cache(desktop, pyatspi_mod, *, persistent=False):
         _set_atspi_cache_mask(desktop, cache_all)
         return "all"
     except Exception:
-        return "none"
+        return "default"
 
 
 def _atspi_interfaces(item):
@@ -2955,7 +2961,7 @@ def linux_tree(limit=300, *, ref_store=None, persistent=False):
         for app in desktop:
             if cache_mode == "none":
                 _set_atspi_cache_mask(app, cache_none)
-            elif persistent:
+            elif cache_mode == "all" and persistent:
                 _clear_atspi_cache(app)
             app_name = ""
             toolkit_name = ""
@@ -2992,7 +2998,7 @@ def linux_tree(limit=300, *, ref_store=None, persistent=False):
             state = item.getState()
             role = item.getRoleName()
             protected = item.getRole() == pyatspi.ROLE_PASSWORD_TEXT
-            ifaces = _atspi_interfaces(item)
+            ifaces = _atspi_interfaces(item) if cache_mode == "all" else None
             node_id = "atspi:" + path
             atspi_actions = []
             # Action names (e.g. "click", "activate") contain no secret text; collect them
@@ -3124,7 +3130,7 @@ def _linux_resolve_node_by_path(node_id, *, persistent=False):
         for app in desktop:
             if cache_mode == "none":
                 _set_atspi_cache_mask(app, cache_none)
-            elif persistent:
+            elif cache_mode == "all" and persistent:
                 _clear_atspi_cache(app)
             for window in app:
                 if window.getState().contains(pyatspi.STATE_SHOWING):
