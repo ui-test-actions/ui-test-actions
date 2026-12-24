@@ -1,4 +1,4 @@
-name: Verify Linux desktop & Android daemon regressions (#153-#156)
+name: "Verify Linux desktop & Android daemon regressions (#153-#156)"
 on:
   pull_request:
     paths:
@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   linux-desktop-live:
-    name: Live Linux Desktop (Swing JAW + GTK3 · #154/#155/#156)
+    name: "Live Linux Desktop (Swing JAW + GTK3 · #154/#155/#156)"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -50,7 +50,7 @@ jobs:
             python verification/verify_linux_desktop_regressions_154_156.py
           '
   android-emulator-live:
-    name: Live Android API 35 Emulator (DaemonInstrumentation set_text · #153)
+    name: "Live Android API 35 Emulator (DaemonInstrumentation set_text · #153)"
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:

@@ -50,6 +50,7 @@ package dev.uitest.multifield;
 
 import android.app.Activity;
 import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.View;
@@ -57,15 +58,24 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 public class MultiFieldActivity extends Activity {
+    private static void disableAutofill(View v) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            v.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.WHITE);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(40, 100, 40, 40);
+        form.setPadding(24, 36, 24, 24);
         form.setBackgroundColor(Color.WHITE);
 
         // Field 1: Standard field with an explicit resource-id (android:id/text1)
@@ -75,7 +85,8 @@ public class MultiFieldActivity extends Activity {
         titleField.setHint("ui_title");
         titleField.setContentDescription("ui_title");
         titleField.setTextColor(Color.BLACK);
-        form.addView(titleField, new LinearLayout.LayoutParams(-1, 140));
+        disableAutofill(titleField);
+        form.addView(titleField, new LinearLayout.LayoutParams(-1, -2));
 
         // Field 2: Compose-like field WITHOUT resource-id (View.NO_ID)
         EditText userField = new EditText(this);
@@ -84,7 +95,8 @@ public class MultiFieldActivity extends Activity {
         userField.setHint("ui_username");
         userField.setContentDescription("ui_username");
         userField.setTextColor(Color.BLACK);
-        form.addView(userField, new LinearLayout.LayoutParams(-1, 140));
+        disableAutofill(userField);
+        form.addView(userField, new LinearLayout.LayoutParams(-1, -2));
 
         // Field 3: Password field WITHOUT resource-id
         EditText passField = new EditText(this);
@@ -94,7 +106,8 @@ public class MultiFieldActivity extends Activity {
         passField.setContentDescription("ui_password_optional");
         passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         passField.setTextColor(Color.BLACK);
-        form.addView(passField, new LinearLayout.LayoutParams(-1, 140));
+        disableAutofill(passField);
+        form.addView(passField, new LinearLayout.LayoutParams(-1, -2));
 
         // Field 4: Custom field that accepts ACTION_SET_TEXT (returns true) but drops the text
         // (exercises set_text_not_reflected -> automatic fallback to AndroidIme!)
@@ -112,17 +125,18 @@ public class MultiFieldActivity extends Activity {
         dropField.setHint("ui_notes_drop_set_text");
         dropField.setContentDescription("ui_notes_drop_set_text");
         dropField.setTextColor(Color.BLACK);
-        form.addView(dropField, new LinearLayout.LayoutParams(-1, 140));
+        disableAutofill(dropField);
+        form.addView(dropField, new LinearLayout.LayoutParams(-1, -2));
 
         Button save = new Button(this);
         save.setText("action_save");
         save.setContentDescription("action_save");
-        form.addView(save, new LinearLayout.LayoutParams(-1, 140));
+        form.addView(save, new LinearLayout.LayoutParams(-1, -2));
 
         save.setOnClickListener(v -> {
             LinearLayout detail = new LinearLayout(this);
             detail.setOrientation(LinearLayout.VERTICAL);
-            detail.setPadding(40, 100, 40, 40);
+            detail.setPadding(24, 60, 24, 24);
             detail.setBackgroundColor(Color.WHITE);
 
             TextView summary = new TextView(this);
@@ -138,7 +152,8 @@ public class MultiFieldActivity extends Activity {
             setContentView(detail);
         });
 
-        setContentView(form);
+        scroll.addView(form, new LinearLayout.LayoutParams(-1, -2));
+        setContentView(scroll);
     }
 }
 """
@@ -207,11 +222,18 @@ def main():
     os.environ["UI_TEST_APP_IDS"] = APP_PKG
     backend = mobile.Android(device)
     driver = mobile_driver.MobileDriver(backend, "android")
-    auto = Automation(_AndroidSession(backend), driver)
+    sess = _AndroidSession(backend)
+    auto = Automation(sess, driver)
     try:
         assert driver.a11y_daemon is not None, "AndroidAccessibilityDaemon must be active"
         assert driver.ime is not None, "AndroidIme must be active"
-        print("Live AndroidAccessibilityDaemon + AndroidIme started cleanly!", flush=True)
+        init_snap = driver._snapshot({"force_refresh": True})
+        editable_bounds = [
+            (n.get("name"), n.get("resource_id"), n.get("bounds"), n.get("properties", {}).get("password"))
+            for n in init_snap.get("nodes") or ()
+            if (n.get("properties") or {}).get("editable")
+        ]
+        print(f"Live AndroidAccessibilityDaemon + AndroidIme started! screen={sess.size} fields={editable_bounds}", flush=True)
 
         # Rapid sequential multi-field fill (mirrors PassVault credential-create #153)
         r_title = auto.execute(

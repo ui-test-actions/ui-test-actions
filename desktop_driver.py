@@ -2902,13 +2902,17 @@ def _set_atspi_cache_mask(obj, mask):
 
 
 def _enable_atspi_bulk_cache(desktop, pyatspi_mod, *, persistent=False):
-    """Configure AT-SPI2 client caching safely for one-shot vs persistent workers (#155, #156)."""
+    """Configure AT-SPI2 client caching safely for one-shot vs persistent workers (#155, #156).
+
+    In persistent `--atspi-serve` mode (no GLib MainLoop), leaving `Atspi.Cache.ALL`
+    enabled freezes stale children and states across snapshots. Set `Atspi.Cache.NONE`
+    instead without triggering recursive `desktop.clear_cache()` storms on every walk.
+    """
     try:
         atspi = getattr(pyatspi_mod, "Atspi", None)
         cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
         mode = _atspi_cache_mode(persistent=persistent)
         if mode == "none":
-            _clear_atspi_cache(desktop)
             cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
             _set_atspi_cache_mask(desktop, cache_none)
             return "none"
@@ -2950,7 +2954,6 @@ def linux_tree(limit=300, *, ref_store=None, persistent=False):
         cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
         for app in desktop:
             if cache_mode == "none":
-                _clear_atspi_cache(app)
                 _set_atspi_cache_mask(app, cache_none)
             elif persistent:
                 _clear_atspi_cache(app)
@@ -3120,7 +3123,6 @@ def _linux_resolve_node_by_path(node_id, *, persistent=False):
         cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
         for app in desktop:
             if cache_mode == "none":
-                _clear_atspi_cache(app)
                 _set_atspi_cache_mask(app, cache_none)
             elif persistent:
                 _clear_atspi_cache(app)

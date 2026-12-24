@@ -131,6 +131,9 @@ READ_ONLY_RETRY_ATTEMPTS = 3
 READ_FLOOR_S = 5
 SNAPSHOT_FLOOR_S = 10
 READ_ONLY_RETRY_BASE_S = 0.25
+# Bounded focus-acquisition wait for x86sim text.insert after a preceding tap (#159).
+TEXT_FOCUS_WAIT_S = 1.5
+TEXT_FOCUS_POLL_S = 0.1
 
 
 def _reads_empty(observed, focus):
@@ -835,17 +838,49 @@ class X86Sim:
     def _keyboard_visible(self):
         return self._detect_keyboard(self._snapshot())
 
+    @classmethod
+    def _is_keyboard_dismiss_candidate(cls, el, kb_bounds, target_label_lower):
+        """Return True iff *el* is a keyboard key/button or keyboard input-accessory dismiss button (#158).
+
+        Never matches arbitrary app/sheet/navigation buttons (such as a modal sheet's 'Dismiss'
+        close button or a top-bar 'Search' button).
+        """
+        if el.get("ocr") or el.get("covered") or el.get("offscreen") or el.get("enabled") is False:
+            return False
+        role = str(el.get("role") or "").lower()
+        if role not in ("button", "key"):
+            return False
+        el_label = str(el.get("label") or "").strip().lower()
+        if el_label != target_label_lower:
+            return False
+        if cls._is_keyboard_element(el):
+            return True
+        # Allow input-accessory toolbar buttons directly atop the keyboard only for explicit
+        # keyboard-dismiss accessory labels (never bare "dismiss" or "search").
+        if role == "button" and target_label_lower in ("done", "hide keyboard", "dismiss keyboard") and kb_bounds:
+            layer = str(el.get("layer") or "").lower()
+            if layer in ("alert", "overlay", "status", "remote", "picker"):
+                return False
+            frame = el.get("frame")
+            if isinstance(frame, list) and len(frame) == 4 and frame[2] > 0 and frame[3] > 0:
+                fy1, fh = frame[1], frame[3]
+                fy2 = fy1 + fh
+                kb_y = kb_bounds["y"]
+                if fh <= 64 and (kb_y - 68) <= fy1 and fy2 <= (kb_y + 8):
+                    return True
+        return False
+
     def _dismiss_keyboard(self):
         snapshot = self._snapshot()
         kb = self._detect_keyboard(snapshot)
         if not kb["visible"]:
             return {"dismissed": True, "was_visible": False}
         elements = snapshot.get("elements") or []
-        for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+        kb_bounds = kb.get("bounds")
+        for label in ("Done", "Hide keyboard", "Dismiss keyboard", "Dismiss", "Return", "Go", "Search"):
+            label_lower = label.lower()
             for el in elements:
-                if el.get("ocr") or el.get("covered") or el.get("offscreen"):
-                    continue
-                if el.get("label") == label and str(el.get("role") or "").lower() in ("button", "key"):
+                if self._is_keyboard_dismiss_candidate(el, kb_bounds, label_lower):
                     ref = el.get("ref")
                     frame = el.get("frame")
                     if isinstance(ref, str) and re.fullmatch(r"e[0-9]+", ref):
@@ -999,17 +1034,33 @@ class X86Sim:
             return True
         return False
 
-    def _focused_plain_text(self):
-        snapshot = self._snapshot()
-        if self._native_secure_field(snapshot) is not None:
-            raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
-        front = snapshot.get("front", [])
-        if front and front[0] in self.app_ids:
-            for element in snapshot["elements"]:
-                if (element.get("app") == front[0] and element["role"] in TEXT_ROLES
-                        and element.get("focused") and not self._field_blocked(snapshot, element)
-                        and element.get("id") not in self.secure_field_ids):
-                    return element
+    def _focused_plain_text(self, *, wait_s=0.0):
+        """Return the focused, unblocked, non-secure text element, optionally polling briefly
+        for UIKit first-responder focus after a preceding tap (#159)."""
+        wait_budget = max(0.0, float(wait_s))
+        deadline = monotonic() + wait_budget
+        max_attempts = max(1, int(wait_budget / TEXT_FOCUS_POLL_S) + 1) if wait_budget > 0 else 1
+        for attempt in range(max_attempts):
+            snapshot = self._snapshot()
+            if self._native_secure_field(snapshot) is not None:
+                raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
+            front = snapshot.get("front", [])
+            saw_focused_text = False
+            if front and front[0] in self.app_ids:
+                for element in snapshot["elements"]:
+                    if element.get("app") != front[0]:
+                        continue
+                    role = element.get("role")
+                    if element.get("focused") and role in (*TEXT_ROLES, "securefield"):
+                        saw_focused_text = True
+                    if (role in TEXT_ROLES and element.get("focused")
+                            and not self._field_blocked(snapshot, element)
+                            and element.get("id") not in self.secure_field_ids):
+                        return element
+            # Fail immediately if a text/secure field IS focused (but blocked or secure) or wait expired.
+            if saw_focused_text or wait_budget <= 0 or attempt + 1 >= max_attempts or monotonic() >= deadline:
+                break
+            sleep(min(TEXT_FOCUS_POLL_S, max(0.0, deadline - monotonic())))
         raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
 
     @staticmethod
@@ -1409,7 +1460,7 @@ class X86Sim:
                     or not 1 <= len(entry) <= 256 or not entry.isprintable() or entry.startswith("-")
                     or (not self.target_text and not entry.isascii())):
                 raise CommandError("invalid_arguments", "This x86Sim route supports appending non-sensitive printable text.")
-            field = self._focused_plain_text()
+            field = self._focused_plain_text(wait_s=TEXT_FOCUS_WAIT_S)
             if self.target_text:
                 reference = field.get("ref", "")
                 if not isinstance(reference, str) or not re.fullmatch(r"e[0-9]+", reference):

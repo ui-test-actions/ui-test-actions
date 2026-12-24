@@ -264,6 +264,42 @@ def verify_swing_jaw(tmp: Path):
     auto = Automation(_LiveSession(), driver)
     try:
         _focus_window(driver, "UITA Swing Regression Fixture")
+        # Quick diagnostic check on --atspi-serve startup/timing with stderr captured (bounded timeout)
+        import select as _select
+        probe = subprocess.Popen(
+            ["/usr/bin/python3", str(ROOT / "desktop_driver.py"), "--atspi-serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, bufsize=1,
+        )
+        try:
+            t_p0 = time.monotonic()
+            r1, _, _ = _select.select([probe.stdout], [], [], 10.0)
+            ready_line = probe.stdout.readline().strip() if r1 else "<TIMEOUT_READY>"
+            t_ready = (time.monotonic() - t_p0) * 1000
+            snap_line = "<SKIPPED>"
+            t_snap = 0.0
+            if ready_line == "READY":
+                probe.stdin.write("SNAPSHOT 600\n")
+                probe.stdin.flush()
+                t_s0 = time.monotonic()
+                r2, _, _ = _select.select([probe.stdout], [], [], 10.0)
+                snap_line = probe.stdout.readline() if r2 else "<TIMEOUT_SNAP>"
+                t_snap = (time.monotonic() - t_s0) * 1000
+                probe.stdin.write("QUIT\n")
+                probe.stdin.flush()
+            try:
+                _, perr = probe.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                _, perr = probe.communicate(timeout=2)
+            print(
+                f"Worker probe: ready={ready_line!r} ({t_ready:.1f}ms) snap_len={len(snap_line)} "
+                f"snap_preview={snap_line[:80]!r} ({t_snap:.1f}ms) stderr={perr!r}",
+                flush=True,
+            )
+        finally:
+            if probe.poll() is None:
+                probe.kill()
         snap1, get_started = _wait_node(
             driver,
             lambda n: (n.get("name") or "") == "Get started" and n.get("enabled"),

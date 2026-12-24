@@ -455,13 +455,12 @@ class Issue155And156LinuxAtspiCacheTests(unittest.TestCase):
             def clear_cache(self):
                 self.clears += 1
 
-        # Persistent worker defaults to NONE + clear_cache().
+        # Persistent worker defaults to NONE (no recursive clear_cache storm on every walk).
         desk_persistent = _FakeDesktop()
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("UI_TEST_LINUX_ATSPI_CACHE", None)
             mode = desktop_driver._enable_atspi_bulk_cache(desk_persistent, _FakePyAtspi, persistent=True)
         self.assertEqual(mode, "none")
-        self.assertEqual(desk_persistent.clears, 1)
         self.assertEqual(desk_persistent.masks, [0])
 
         # One-shot `--atspi` keeps bulk cache ALL by default.
