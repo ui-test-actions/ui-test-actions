@@ -2,6 +2,16 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.8.3] - 2026-12-25
+
+Reliability and diagnostics fix for intermittent `HTTP 503 backend_failed: x86Sim type failed (CalledProcessError)` on Linux iOS `x86Sim` with `darwinkit v1.2.0` (#165).
+
+### Fixed
+- **iOS `x86Sim` `type` safe error classification & pre-delivery recovery (`ios_x86sim.py`, #165):**
+  - Added `_classify_type_error()` mapping all `darwinkit v1.2.0` (`axact.rs`) and legacy `x86sim type` CLI diagnostics to fixed, secret-safe ASCII `(backend_reason, pre_delivery)` pairs — surfacing `returncode`, `backend_reason`, and `pre_delivery` in `CommandError.details` and human-readable error messages (`rc=…, reason=…`) without ever reflecting raw CLI stderr or typed secrets.
+  - Added bounded pre-delivery-only recovery (`TYPE_PRE_DELIVERY_RETRIES = 2`) in `replace_text()`, `secure_entry()`, and `text.insert` (`software` / `software-targeted`): on strictly pre-delivery failures (`target_changed`, `focus_ref_missing`, `focus_incomplete_tree`, `focus_binding_miss`, `missing_target_focus_reply`, `target_ownership_unavailable`, `receiver_bind_failed`, `covered_by_keyboard`, and `foreground_snapshot_unavailable` when `--after none` is passed) re-snapshots and re-resolves the **same verified field identity (`app`, `pid`, `oid`)**, scrolls the field clear of the iOS software keyboard when `x86sim`'s `!covered` guard rejects a keyboard-covered field (`_scroll_field_clear_of_keyboard()`), re-verifies native focus/privacy via `_native_focus()` in `replace_text()`/`secure_entry()` and plain focus via `_focused_plain_text()` in `text.insert`, and retries cleanly.
+  - Strictly fail-closed on post-delivery / outcome-unknown / privacy-unconfirmed / unrecognized errors (`protected_delivery_unconfirmed`, `delivery_outcome_unknown`, `key_delivery_failed`, `input_privacy_unconfirmed`, unknown stderr): never retried and marked `retryable: false`.
+
 ## [v5.8.2] - 2026-12-25
 
 Reliability fix for stale byte-identical screenshots on Linux iOS `x86Sim` after UI transitions and native UIKit `UIMenu` dismissal (#163).

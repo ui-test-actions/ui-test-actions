@@ -23,6 +23,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from io import BytesIO
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -135,6 +136,94 @@ READ_ONLY_RETRY_BASE_S = 0.25
 # Bounded focus-acquisition wait for x86sim text.insert after a preceding tap (#159).
 TEXT_FOCUS_WAIT_S = 1.5
 TEXT_FOCUS_POLL_S = 0.1
+# Bounded pre-delivery retries for transient x86sim type failures (#165).
+TYPE_PRE_DELIVERY_RETRIES = 2
+TYPE_RETRY_BASE_S = 0.2
+
+_FOCUS_REASON_RE = re.compile(r"\breason=([a-z0-9_]{1,32})\b")
+_QUOTED_GUEST_TEXT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_TYPE_FOCUS_REASON_MAP = {
+    "ref_missing": "focus_ref_missing",
+    "not_editor": "target_not_editor",
+    "target_changed": "focus_target_changed",
+    "no_responder": "no_text_responder",
+    "mismatch": "wrong_text_responder",
+    "incomplete_tree": "focus_incomplete_tree",
+    "other": "focus_unconfirmed",
+}
+_TYPE_INCOMPLETE_TOKENS = frozenset((
+    "timeout", "busy", "no_socket", "partial", "error",
+    "suspended", "springboard_busy", "no_front_app",
+))
+# Checked FIRST (fail-closed): post-delivery / outcome-unknown failures must NEVER be retried.
+_TYPE_POST_DELIVERY_PATTERNS = (
+    ("protected input delivery unconfirmed", "protected_delivery_unconfirmed"),
+    ("input delivery outcome unknown", "delivery_outcome_unknown"),
+    ("engine delivery outcome unknown", "delivery_outcome_unknown"),
+    ("requested key operation cannot be bound to this field", "key_operation_unbound"),
+    ("key delivery failed", "key_delivery_failed"),
+    ("key ownership unknown", "key_delivery_failed"),
+    ("key destination ", "key_delivery_failed"),
+)
+# Strictly pre-delivery failures from darwinkit axact.rs (zero characters typed).
+_TYPE_PRE_DELIVERY_PATTERNS = (
+    ("target changed", "target_changed"),
+    ("foreground snapshot unavailable", "foreground_snapshot_unavailable"),
+    ("cannot establish target ownership", "target_ownership_unavailable"),
+    ("missing target focus reply", "missing_target_focus_reply"),
+    ("missing foreground endpoint", "missing_foreground_endpoint"),
+    ("receiver could not bind the focused input", "receiver_bind_failed"),
+    ("cannot establish foreground input ownership", "foreground_ownership_unavailable"),
+    ("no confirmed foreground editor", "no_text_responder"),
+    ("cannot establish a unique foreground editor", "ambiguous_foreground_editor"),
+    ("another process also reports a focused editor", "wrong_text_responder"),
+    ("input rejected", "input_rejected"),
+    ("focus changed", "focus_changed"),
+    ("input changed", "input_changed"),
+    ("keyboard unavailable", "keyboard_unavailable"),
+    ("is under the keyboard", "covered_by_keyboard"),
+    # Legacy x86sim CLI diagnostics
+    ("no focused text field", "no_text_responder"),
+    ("no text field took the focus", "no_text_responder"),
+    ("the text would land there", "wrong_text_responder"),
+    ("the focus moved from", "wrong_text_responder"),
+    ("but the focus moved to", "wrong_text_responder"),
+)
+
+
+def _classify_type_error(diagnostic: str) -> tuple[str | None, bool]:
+    """Map x86sim `type` CLI output to a safe constant ASCII (backend_reason, pre_delivery) pair (#165).
+
+    Never reflects raw stderr/stdout substrings, keeping typed secrets and guest text out of HTTP errors.
+    """
+    low = (diagnostic or "").lower()
+    for needle, reason in _TYPE_POST_DELIVERY_PATTERNS:
+        if needle in low:
+            return reason, False
+    # Checked before quoted stripping & pre-delivery focus patterns so privacy uncertainty is never shadowed.
+    if "cannot confirm input privacy" in low:
+        return "input_privacy_unconfirmed", True
+    # Strip double-quoted guest text (e.g. element labels) so guest content cannot spoof pre-delivery tokens.
+    unquoted = _QUOTED_GUEST_TEXT_RE.sub('""', low)
+    focus_marker = "could not confirm focus on target"
+    idx = unquoted.find(focus_marker)
+    if idx != -1:
+        tail = unquoted[idx + len(focus_marker):]
+        match = _FOCUS_REASON_RE.search(tail)
+        if match:
+            tok = match.group(1)
+            if tok in _TYPE_FOCUS_REASON_MAP:
+                return _TYPE_FOCUS_REASON_MAP[tok], True
+            if tok.startswith("miss_"):
+                return "focus_binding_miss", True
+            if tok in _TYPE_INCOMPLETE_TOKENS:
+                return "focus_incomplete_tree", True
+        # Fail closed on absent or unrecognized reason=<tok> from future darwinkit versions.
+        return "focus_unconfirmed", False
+    for needle, reason in _TYPE_PRE_DELIVERY_PATTERNS:
+        if needle in unquoted:
+            return reason, True
+    return None, False
 
 
 def _reads_empty(observed, focus):
@@ -260,27 +349,46 @@ class X86Sim:
             # Guest data and sensitive text may occur in CLI output. Keep it out of HTTP errors.
             failure = type(error).__name__
             details = {"operation": args[0], "failure": failure}
-            if self.long_install and args[0] == "install" and isinstance(error, subprocess.CalledProcessError):
-                diagnostic = error.stderr or ""
-                if "no answer in 120 s" in diagnostic:
-                    details["backend_reason"] = "installd_no_reply"
-                elif "into the device failed" in diagnostic:
-                    details["backend_reason"] = "device_staging_failed"
-            if args[0] == "type" and isinstance(error, subprocess.CalledProcessError):
-                diagnostic = error.stderr or ""
-                if "no focused text field" in diagnostic or "no text field took the focus" in diagnostic:
-                    details["backend_reason"] = "no_text_responder"
-                elif ("the text would land there" in diagnostic
-                      or "the focus moved from" in diagnostic
-                      or "but the focus moved to" in diagnostic):
-                    details["backend_reason"] = "wrong_text_responder"
+            effective_retryable = retryable
+            reason = None
+            if isinstance(error, subprocess.CalledProcessError):
+                details["returncode"] = error.returncode
+                if self.long_install and args[0] == "install":
+                    diagnostic = f"{error.stderr or ''}\n{error.stdout or ''}"
+                    if "no answer in 120 s" in diagnostic:
+                        reason = "installd_no_reply"
+                        details["backend_reason"] = reason
+                    elif "into the device failed" in diagnostic:
+                        reason = "device_staging_failed"
+                        details["backend_reason"] = reason
+                elif args[0] == "type":
+                    stderr_text = error.stderr or ""
+                    type_diagnostic = stderr_text if stderr_text.strip() else (error.stdout or "")
+                    reason, pre_delivery = _classify_type_error(type_diagnostic)
+                    has_after_none = any(
+                        args[i] == "--after" and i + 1 < len(args) and args[i + 1] == "none"
+                        for i in range(1, len(args))
+                    )
+                    if reason == "foreground_snapshot_unavailable" and not has_after_none:
+                        # Without `--after none`, a snapshot failure may happen post-delivery.
+                        pre_delivery = False
+                    if reason:
+                        details["backend_reason"] = reason
+                        details["pre_delivery"] = pre_delivery
+                        if pre_delivery and reason != "input_privacy_unconfirmed":
+                            effective_retryable = True
+            suffix = failure
+            if "returncode" in details:
+                suffix += f", rc={details['returncode']}"
+            if reason:
+                suffix += f", reason={reason}"
             status = 504 if isinstance(error, subprocess.TimeoutExpired) else 503
             raise CommandError(
                 "backend_failed",
-                f"x86Sim {args[0]} failed ({failure}).",
+                f"x86Sim {args[0]} failed ({suffix}).",
                 status,
                 details=details,
-                retryable=retryable,
+                retryable=effective_retryable,
             ) from None
         return result.stdout
 
@@ -371,7 +479,8 @@ class X86Sim:
 
     def _native_secure_field(self, snapshot):
         front = snapshot.get("front", [])
-        if not self.native_secure_focus or not front or front[0] not in self.app_ids:
+        if (not self.native_secure_focus or snapshot.get("phone") != self.device
+                or snapshot.get("locked") or not front or front[0] not in self.app_ids):
             return None
         fields = [
             item for item in snapshot["elements"]
@@ -1129,6 +1238,147 @@ class X86Sim:
             and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
         ]
 
+    @staticmethod
+    def _is_retryable_type_error(error, *, has_after_snapshot=False):
+        """True iff *error* is a strictly pre-delivery x86sim `type` failure safe to retry (#165)."""
+        if not isinstance(error, CommandError) or error.code != "backend_failed":
+            return False
+        details = error.details if isinstance(error.details, dict) else {}
+        reason = details.get("backend_reason")
+        if has_after_snapshot and reason == "foreground_snapshot_unavailable":
+            return False
+        return (
+            details.get("operation") == "type"
+            and details.get("pre_delivery") is True
+            and reason != "input_privacy_unconfirmed"
+        )
+
+    def _scroll_field_clear_of_keyboard(self, snapshot, field):
+        """Scroll content upward in the visible strip above the iOS keyboard when a focused field is
+        keyboard-covered and x86sim rejected `type --into` with `!covered` / `target changed` (#165)."""
+        if self.viewport is None:
+            return False
+        kb = self._detect_keyboard(snapshot)
+        kb_b = kb.get("bounds") if kb.get("visible") else None
+        frame = field.get("frame")
+        if not isinstance(kb_b, dict) or not isinstance(frame, list) or len(frame) != 4:
+            return False
+        kb_y_raw = kb_b.get("y")
+        if (isinstance(kb_y_raw, bool) or not isinstance(kb_y_raw, (int, float))
+                or not math.isfinite(kb_y_raw)):
+            return False
+        for coord in frame:
+            if isinstance(coord, bool) or not isinstance(coord, (int, float)) or not math.isfinite(coord):
+                return False
+        if frame[2] <= 0 or frame[3] <= 0:
+            return False
+        width, height = self.viewport
+        kb_top = int(kb_y_raw)
+        if width < 40 or height < 160 or kb_top < 160 or kb_top >= height:
+            return False
+        cx = width // 2
+        # Stay above iOS QuickType / input-accessory chrome (60-68 pt above top key row).
+        start_y = min(height - 20, kb_top - 72)
+        if start_y < 92:
+            return False
+        needed = max(96, int((frame[1] + frame[3]) - (kb_top - 72)))
+        end_y = max(60, start_y - needed)
+        if start_y - end_y < 32:
+            return False
+        try:
+            start = self._pixels(cx, start_y)
+            end = self._pixels(cx, end_y)
+            self._run("swipe", *start, *end, "300", timeout=15)
+        except (CommandError, OSError, ValueError):
+            return False
+        sleep(0.25)
+        return True
+
+    def _run_verified_type_with_recovery(
+        self,
+        *,
+        entry,
+        clear,
+        reference,
+        find_field,
+        focused_field,
+        on_field_updated,
+        expect_secure,
+        denied_message,
+    ):
+        """Run `x86sim type --into` with bounded pre-delivery recovery and native privacy re-verification (#165)."""
+        attempt = 0
+        while True:
+            try:
+                self._run("type", "--into", reference, *(("--clear",) if clear else ()), "--after", "none", entry,
+                          timeout=25)
+                return
+            except CommandError as err:
+                if attempt >= TYPE_PRE_DELIVERY_RETRIES or not self._is_retryable_type_error(err):
+                    raise
+                reason = (err.details or {}).get("backend_reason")
+                recovered = False
+                while attempt < TYPE_PRE_DELIVERY_RETRIES:
+                    attempt += 1
+                    sleep(TYPE_RETRY_BASE_S * attempt)
+                    try:
+                        snapshot = self._snapshot(timeout=15)
+                        refreshed = find_field(snapshot)
+                        if refreshed is None:
+                            raise err from None
+                        if (reason in ("target_changed", "covered_by_keyboard", "focus_target_changed")
+                                and refreshed.get("covered")
+                                and self._covered_only_by_keyboard(snapshot, refreshed)):
+                            if self._scroll_field_clear_of_keyboard(snapshot, refreshed):
+                                snapshot = self._snapshot(timeout=15)
+                                refreshed = find_field(snapshot)
+                                if refreshed is None:
+                                    raise err from None
+                        field = refreshed
+                        reference = on_field_updated(field)
+                        if not field.get("focused"):
+                            self._run("tap", reference, "--after", "none", timeout=15)
+                            focus_deadline = monotonic() + 2.5
+                            with self._no_read_retry():
+                                while True:
+                                    try:
+                                        snapshot = self._snapshot(timeout=15)
+                                    except CommandError as snap_err:
+                                        if not (snap_err.retryable or snap_err.status in (503, 504)):
+                                            raise
+                                        if monotonic() >= focus_deadline:
+                                            raise snap_err
+                                        sleep(0.15)
+                                        continue
+                                    focused = focused_field(snapshot)
+                                    if focused is not None:
+                                        field = focused
+                                        reference = on_field_updated(field)
+                                        break
+                                    if monotonic() >= focus_deadline:
+                                        raise CommandError("element_not_actionable", denied_message, 422) from None
+                                    sleep(0.15)
+                        focus = self._native_focus(snapshot, field)
+                    except CommandError as rec_err:
+                        if rec_err is err or rec_err.status == 422:
+                            raise
+                        is_ro_transient = (
+                            rec_err.retryable
+                            or (rec_err.status in (503, 504)
+                                and (rec_err.details or {}).get("operation") != "tap")
+                        )
+                        if is_ro_transient and attempt < TYPE_PRE_DELIVERY_RETRIES:
+                            continue
+                        if is_ro_transient:
+                            raise err from None
+                        raise
+                    if expect_secure != self._is_secure_focus(focus):
+                        raise CommandError("element_not_actionable", denied_message, 422) from None
+                    recovered = True
+                    break
+                if not recovered:
+                    raise
+
     def secure_entry(self, entry, *, clear, target=None):
         """Type [entry] into a secure field, clearing it first when [clear] (#130).
 
@@ -1148,7 +1398,7 @@ class X86Sim:
                     candidates = [
                         field for field in snapshot["elements"]
                         if field.get("ref") == native_ref and field.get("app") == target.get("owner_app")
-                        and field.get("enabled", True)
+                        and field.get("enabled", True) and not self._field_blocked(snapshot, field)
                         and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
                     ]
         else:
@@ -1170,16 +1420,24 @@ class X86Sim:
         )
 
         def focused_again(snapshot):
-            matches = [item for item in snapshot["elements"] if item.get("focused")
-                       and tuple(item.get(key) for key in identity_keys) == identity]
+            front = snapshot.get("front", [])
+            if (snapshot.get("phone") != self.device or snapshot.get("locked")
+                    or not front or front[0] not in self.app_ids):
+                return None
+            front_app = front[0]
+            eligible = [
+                item for item in snapshot["elements"]
+                if item.get("focused") and item.get("app") == front_app
+                and item.get("enabled", True) and not self._field_blocked(snapshot, item)
+                and isinstance(item.get("ref"), str) and re.fullmatch(r"e[0-9]+", item["ref"])
+            ]
+            matches = [item for item in eligible if tuple(item.get(key) for key in identity_keys) == identity]
             if len(matches) == 1:
                 return matches[0]
             if oid_identity is not None:
                 oid_matches = [
-                    item for item in snapshot["elements"]
-                    if item.get("focused")
-                    and (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
-                    and isinstance(item.get("ref"), str) and re.fullmatch(r"e[0-9]+", item["ref"])
+                    item for item in eligible
+                    if (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
                 ]
                 if len(oid_matches) == 1:
                     return oid_matches[0]
@@ -1194,16 +1452,60 @@ class X86Sim:
                     field = focused_again(snapshot)
                     if field is not None:
                         reference = f'@{field["ref"]}'
+                        identity = tuple(field.get(key) for key in identity_keys)
                         break
                     if monotonic() >= deadline:
                         raise CommandError("element_not_actionable", SECURE_DENIED, 422)
                     sleep(0.15)
+
+        def find_same_secure(snapshot):
+            front = snapshot.get("front", [])
+            if (snapshot.get("phone") != self.device or snapshot.get("locked")
+                    or not front or front[0] not in self.app_ids):
+                return None
+            front_app = front[0]
+            pool = self._secure_fields(snapshot)
+            native_ref = self._native_secure_field(snapshot)
+            if native_ref is not None and not any(item.get("ref") == native_ref for item in pool):
+                for item in snapshot["elements"]:
+                    if (item.get("ref") == native_ref and item.get("app") == front_app
+                            and item.get("enabled", True) and not self._field_blocked(snapshot, item)
+                            and isinstance(item.get("ref"), str) and re.fullmatch(r"e[0-9]+", item["ref"])):
+                        pool = [*pool, item]
+                        break
+            matches = [item for item in pool if tuple(item.get(key) for key in identity_keys) == identity]
+            if len(matches) == 1:
+                return matches[0]
+            if oid_identity is not None:
+                oid_matches = [
+                    item for item in pool
+                    if (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
+                ]
+                if len(oid_matches) == 1:
+                    return oid_matches[0]
+            return None
+
         if not self._is_secure_focus(self._native_focus(snapshot, field)):
             # The first responder is a plain field: typing would show the secret on screen.
             raise CommandError("element_not_actionable", SECURE_DENIED, 422)
 
-        self._run("type", "--into", reference, *(("--clear",) if clear else ()), "--after", "none", entry,
-                  timeout=25)
+        def update_secure_field(new_field):
+            nonlocal field, reference, identity
+            field = new_field
+            reference = f'@{field["ref"]}'
+            identity = tuple(field.get(key) for key in identity_keys)
+            return reference
+
+        self._run_verified_type_with_recovery(
+            entry=entry,
+            clear=clear,
+            reference=reference,
+            find_field=find_same_secure,
+            focused_field=focused_again,
+            on_field_updated=update_secure_field,
+            expect_secure=True,
+            denied_message=SECURE_DENIED,
+        )
         snapshot = self._snapshot(timeout=15)
         observed = focused_again(snapshot)
         focus = self._native_focus(snapshot, observed) if observed is not None else None
@@ -1301,15 +1603,46 @@ class X86Sim:
                     field = matching_focus(snapshot)
                     if field is not None:
                         reference = f'@{field["ref"]}'
+                        identity = tuple(field.get(key) for key in identity_keys)
                         break
                     if monotonic() >= deadline:
                         raise CommandError("element_not_actionable", denied, 422)
                     sleep(0.15)
 
+        def find_same_plain(snapshot):
+            avail = available(snapshot)
+            matches = [item for item in avail if tuple(item.get(key) for key in identity_keys) == identity]
+            if len(matches) == 1:
+                return matches[0]
+            if oid_identity is not None:
+                oid_matches = [
+                    item for item in avail
+                    if (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
+                ]
+                if len(oid_matches) == 1:
+                    return oid_matches[0]
+            return None
+
         if self._is_secure_focus(self._native_focus(snapshot, field)):
             raise CommandError("element_not_actionable", denied, 422)
 
-        self._run("type", "--into", reference, "--clear", "--after", "none", entry, timeout=25)
+        def update_plain_field(new_field):
+            nonlocal field, reference, identity
+            field = new_field
+            reference = f'@{field["ref"]}'
+            identity = tuple(field.get(key) for key in identity_keys)
+            return reference
+
+        self._run_verified_type_with_recovery(
+            entry=entry,
+            clear=True,
+            reference=reference,
+            find_field=find_same_plain,
+            focused_field=matching_focus,
+            on_field_updated=update_plain_field,
+            expect_secure=False,
+            denied_message=denied,
+        )
         deadline = monotonic() + 5
         with self._no_read_retry():
             while True:
@@ -1542,13 +1875,89 @@ class X86Sim:
                     or (not self.target_text and not entry.isascii())):
                 raise CommandError("invalid_arguments", "This x86Sim route supports appending non-sensitive printable text.")
             field = self._focused_plain_text(wait_s=TEXT_FOCUS_WAIT_S)
-            if self.target_text:
-                reference = field.get("ref", "")
-                if not isinstance(reference, str) or not re.fullmatch(r"e[0-9]+", reference):
-                    raise CommandError("element_not_actionable", "The focused field has no native reference.", 422)
-                self._run("type", "--into", f"@{reference}", entry)
-            else:
-                self._run(self.text_command, entry)
+            oid_val = field.get("oid")
+            orig_oid_identity = (
+                (field.get("app"), field.get("pid"), oid_val)
+                if isinstance(oid_val, str) and oid_val else None
+            )
+            orig_fallback_identity = (
+                field.get("app"), field.get("pid"), field.get("ref"),
+                field.get("id"), field.get("label"), field.get("role"),
+            )
+            for attempt in range(TYPE_PRE_DELIVERY_RETRIES + 1):
+                if self.target_text:
+                    reference = field.get("ref", "")
+                    if not isinstance(reference, str) or not re.fullmatch(r"e[0-9]+", reference):
+                        raise CommandError("element_not_actionable", "The focused field has no native reference.", 422)
+                    cmd_args = ("type", "--into", f"@{reference}", entry)
+                else:
+                    cmd_args = (self.text_command, entry)
+                try:
+                    self._run(*cmd_args)
+                    break
+                except CommandError as err:
+                    if (self.text_command != "type"
+                            or attempt >= TYPE_PRE_DELIVERY_RETRIES
+                            or not self._is_retryable_type_error(err, has_after_snapshot=True)):
+                        raise
+                    reason = (err.details or {}).get("backend_reason")
+                    sleep(TYPE_RETRY_BASE_S * (attempt + 1))
+                    if (orig_oid_identity is not None
+                            and reason in ("target_changed", "covered_by_keyboard", "focus_target_changed")):
+                        try:
+                            snap = self._snapshot(timeout=15)
+                        except CommandError as snap_err:
+                            if not (snap_err.retryable or snap_err.status in (503, 504)):
+                                raise
+                            snap = None
+                        if (snap is not None and snap.get("phone") == self.device and not snap.get("locked")
+                                and (snap.get("front") or [])[:1] == [field.get("app")]
+                                and field.get("app") in self.app_ids):
+                            matches = [
+                                item for item in snap.get("elements") or ()
+                                if (item.get("app"), item.get("pid"), item.get("oid")) == orig_oid_identity
+                                and item.get("role") in TEXT_ROLES
+                                and item.get("enabled", True)
+                                and item.get("id") not in self.secure_field_ids
+                            ]
+                            if (len(matches) == 1 and matches[0].get("covered")
+                                    and self._covered_only_by_keyboard(snap, matches[0])):
+                                self._scroll_field_clear_of_keyboard(snap, matches[0])
+                    try:
+                        refreshed = self._focused_plain_text(wait_s=TEXT_FOCUS_WAIT_S)
+                    except CommandError as focus_err:
+                        if focus_err.status == 422:
+                            # Keep fail-closed 422 if focus moved to a secure field; else preserve original 503.
+                            try:
+                                check_snap = self._snapshot(timeout=15)
+                            except CommandError:
+                                raise err from None
+                            if self._native_secure_field(check_snap) is not None:
+                                raise focus_err from None
+                            front = check_snap.get("front") or []
+                            if front and front[0] in self.app_ids and any(
+                                item.get("app") == front[0] and item.get("focused")
+                                and (item.get("role") == "securefield" or item.get("id") in self.secure_field_ids)
+                                for item in check_snap.get("elements") or ()
+                            ):
+                                raise focus_err from None
+                            raise err from None
+                        if focus_err.retryable or focus_err.status in (503, 504):
+                            raise err from None
+                        raise
+                    if orig_oid_identity is not None:
+                        same_field = (refreshed.get("app"), refreshed.get("pid"), refreshed.get("oid")) == orig_oid_identity
+                    else:
+                        same_field = (
+                            refreshed.get("oid") in (None, "")
+                            and (
+                                refreshed.get("app"), refreshed.get("pid"), refreshed.get("ref"),
+                                refreshed.get("id"), refreshed.get("label"), refreshed.get("role"),
+                            ) == orig_fallback_identity
+                        )
+                    if not same_field:
+                        raise err from None
+                    field = refreshed
             return {"ok": True}
         if command == "keyboard.visible":
             return self._keyboard_visible()
