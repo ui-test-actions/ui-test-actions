@@ -195,7 +195,9 @@ def replay(client, workflow, inputs, output, screenshots=False):
         report["target"] = client.identify()["target"]
         capabilities = json.loads(client.fetch("/v2/capabilities"))
         steps = compile_workflow(workflow, inputs, capabilities)
-        (output / "before.png").write_bytes(ui.screenshot())
+        before_png = ui.screenshot()
+        (output / "before.png").write_bytes(before_png)
+        cached_display = list(unpack(">II", before_png[16:24])) if len(before_png) >= 24 else None
         for number, step in enumerate(steps, start=1):
             result = {"step": number, "stage": "precondition"}
             active_step = step
@@ -205,8 +207,12 @@ def replay(client, workflow, inputs, output, screenshots=False):
                 legacy = action.get("legacy")
                 result["operation"] = f"legacy.{legacy['action']}" if legacy else action.get("command", "element.click")
             report["steps"].append(result)
-            if "display" in step and list(unpack(">II", ui.screenshot()[16:24])) != step["display"]:
-                raise ValueError("The current display size differs from the recorded size.")
+            if "display" in step:
+                if cached_display is None or cached_display != step["display"]:
+                    live_png = ui.screenshot()
+                    cached_display = list(unpack(">II", live_png[16:24]))
+                if cached_display != step["display"]:
+                    raise ValueError("The current display size differs from the recorded size.")
             if "before" in step and not ui.check(step["before"], wait=True):
                 raise ValueError("The replay precondition did not appear.")
             if action:
@@ -221,6 +227,8 @@ def replay(client, workflow, inputs, output, screenshots=False):
                         params = action["params"]
                         action = {**action, "params": {**params, "baseline": baselines[params["baseline"]]}}
                     observed = ui.act(action)
+                    if action.get("command") in ("device.rotate", "device.orientation", "device.configure"):
+                        cached_display = None
                     if "save_as" in step:
                         baselines[step["save_as"]] = observed["baseline"]
                 result["client_action_ms"] = round((time.monotonic() - started) * 1000, 3)
@@ -234,7 +242,10 @@ def replay(client, workflow, inputs, output, screenshots=False):
                     result["client_action_to_expectation_ms"] = round((time.monotonic() - started) * 1000, 3)
             result["stage"] = "complete"
             if screenshots:
-                (output / f"step-{number:03}.png").write_bytes(ui.screenshot())
+                step_png = ui.screenshot()
+                (output / f"step-{number:03}.png").write_bytes(step_png)
+                if len(step_png) >= 24:
+                    cached_display = list(unpack(">II", step_png[16:24]))
         (output / "after.png").write_bytes(ui.screenshot())
         report["status"] = "passed"
     except (ClientError, ValueError, OSError, KeyError) as error:

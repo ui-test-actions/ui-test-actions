@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import secrets
+import threading
 import time
 
 from agent import Client, ClientError
@@ -287,13 +288,25 @@ class LiveUI:
             params["include_hidden"] = False
         return self.action("element.find", params)
 
-    def wait(self, selector, *, state="present", expected=None, timeout_ms=4000, interval_ms=200):
-        params = {"selector": selector, "state": state, "timeout_ms": timeout_ms, "interval_ms": interval_ms}
+    def wait(self, selector=None, *, id=None, snapshot_id=None, ref=None, index=None,
+             state="present", expected=None, timeout_ms=4000, interval_ms=200):
+        params = {"state": state, "timeout_ms": timeout_ms, "interval_ms": interval_ms}
+        if selector is not None:
+            params["selector"] = selector
+        if id is not None:
+            params["id"] = id
+        if snapshot_id is not None:
+            params["snapshot_id"] = snapshot_id
+        if ref is not None:
+            params["ref"] = ref
+        if index is not None:
+            params["index"] = index
         if expected is not None:
             params["expected"] = expected
         return self.action("element.wait", params)
 
-    def assert_element(self, selector=None, *, id=None, snapshot_id=None, state=None, expected=None):
+    def assert_element(self, selector=None, *, id=None, snapshot_id=None, ref=None, index=None,
+                       state=None, expected=None):
         params = {}
         if selector is not None:
             params["selector"] = selector
@@ -301,6 +314,10 @@ class LiveUI:
             params["id"] = id
         if snapshot_id is not None:
             params["snapshot_id"] = snapshot_id
+        if ref is not None:
+            params["ref"] = ref
+        if index is not None:
+            params["index"] = index
         if state is not None:
             params["state"] = state
         if expected is not None:
@@ -407,6 +424,8 @@ class LiveUI:
 class SessionGroup:
     def __init__(self, clients):
         self.clients = clients
+        self._devices = {}
+        self._devices_lock = threading.Lock()
 
     @classmethod
     def open(cls, path: Path):
@@ -416,7 +435,12 @@ class SessionGroup:
     def device(self, name):
         if name not in self.clients:
             raise ValueError("That device is outside the configured session group.")
-        return LiveUI(self.clients[name])
+        with self._devices_lock:
+            ui = self._devices.get(name)
+            if ui is None or ui.client is not self.clients[name]:
+                ui = LiveUI(self.clients[name])
+                self._devices[name] = ui
+            return ui
 
     def sessions(self):
         def observe(name):

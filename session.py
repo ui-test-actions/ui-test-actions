@@ -999,23 +999,40 @@ class Handler(BaseHTTPRequestHandler):
         """Upgrade an authenticated viewer to an ACK-windowed RFC 6455 binary live stream."""
         live = self.server.live
         parsed = urlsplit(self.path)
-        header_auth = self.headers.get("Authorization", "")
+        session_ids = self.headers.get_all("X-UI-Session-ID", [])
+        if len(session_ids) > 1:
+            self.reply(400, {"error": {"code": "invalid_request", "message": "Provide at most one X-UI-Session-ID header."}}, close=True)
+            return
+        if session_ids and session_ids[0] != self.server.id:
+            self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}}, close=True)
+            return
+        if time.monotonic() >= self.server.deadline:
+            self.reply(410, {"ok": False, "error": {
+                "code": "session_ended", "message": "Session ended", "details": {"seconds_remaining": 0},
+            }}, close=True)
+            return
+        auth_headers = self.headers.get_all("Authorization", [])
+        if len(auth_headers) > 1:
+            self.reply(401, {"error": "Bearer token required"}, close=True)
+            return
         authed = False
-        if header_auth.startswith("Bearer "):
-            candidate = hashlib.sha256(header_auth.removeprefix("Bearer ").encode("utf-8")).hexdigest()
-            authed = hmac.compare_digest(candidate, self.server.digest)
+        if len(auth_headers) == 1:
+            scheme, _, token = auth_headers[0].partition(" ")
+            if scheme.lower() == "bearer" and re.fullmatch(r"[0-9a-f]{64}", token):
+                candidate = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                authed = hmac.compare_digest(candidate, self.server.digest)
         try:
             viewer, numbers = self.live_query(parsed.query, allow_ticket=True)
-            if not authed:
-                ticket = numbers.get("ticket", "")
-                if not live.consume_ws_ticket(ticket):
-                    self.reply(401, {"error": "Unauthorized"}, close=True)
-                    return
             if self.headers.get("Upgrade", "").lower() != "websocket":
                 raise CommandError("invalid_arguments", "Expected WebSocket Upgrade header.", 426)
             ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
             if not ws_key or len(ws_key) > 64:
                 raise CommandError("invalid_arguments", "Missing Sec-WebSocket-Key header.", 400)
+            if not authed:
+                ticket = numbers.get("ticket", "")
+                if not live.consume_ws_ticket(ticket):
+                    self.reply(401, {"error": "Unauthorized"}, close=True)
+                    return
             with live.slot():
                 accept = ws_accept_key(ws_key)
                 response = (

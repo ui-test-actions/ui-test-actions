@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -87,6 +88,46 @@ def tool_result(value, *, error=False, content=None):
     return {"content": content, "structuredContent": value, "isError": error}
 
 
+_SAFE_DETAIL_KEYS = frozenset({
+    "field", "reason", "dispatched", "matched", "state", "seconds_remaining", "waited_ms",
+})
+_SAFE_DETAIL_STR_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_mcp_client_error(error):
+    """Build a structured MCP error payload without echoing untrusted remote message text."""
+    payload = error.payload if isinstance(error.payload, dict) else {}
+    data = payload.get("error", {}) if isinstance(payload.get("error"), dict) else {}
+    code = data.get("code", "")
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+        code = "runner_unavailable" if not error.status else "runner_rejected"
+    message = ("The session could not be reached." if not error.status else
+               f"The runner returned HTTP {error.status} ({code}).")
+    out = {"code": code, "http_status": error.status, "message": message}
+    req_id = payload.get("request_id") or data.get("request_id")
+    if isinstance(req_id, str) and _SAFE_REQUEST_ID_RE.fullmatch(req_id):
+        out["request_id"] = req_id
+    if isinstance(data.get("retryable"), bool):
+        out["retryable"] = data["retryable"]
+    if type(data.get("retry_after_ms")) is int and 0 <= data["retry_after_ms"] <= 600_000:
+        out["retry_after_ms"] = data["retry_after_ms"]
+    raw_details = data.get("details")
+    if isinstance(raw_details, dict):
+        safe_details = {}
+        for k in _SAFE_DETAIL_KEYS:
+            if k not in raw_details:
+                continue
+            v = raw_details[k]
+            if type(v) in (int, float, bool):
+                safe_details[k] = v
+            elif isinstance(v, str) and _SAFE_DETAIL_STR_RE.fullmatch(v):
+                safe_details[k] = v
+        if safe_details:
+            out["details"] = safe_details
+    return out
+
+
 class MCP:
     def __init__(self, sessions, output_root=None):
         self.sessions = sessions
@@ -94,6 +135,16 @@ class MCP:
         self.phase = "new"
         self.dashboard = None
         self.dashboard_lock = threading.Lock()
+        self._device_locks = {}
+        self._device_locks_guard = threading.Lock()
+
+    def _device_lock(self, key):
+        with self._device_locks_guard:
+            lock = self._device_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._device_locks[key] = lock
+            return lock
 
     def watch_link(self, device_name):
         """Start the loopback dashboard once per MCP process. Session tokens stay in this process."""
@@ -198,13 +249,7 @@ class MCP:
                                       policy=params.get("policy"), timeout_ms=params.get("timeout_ms"))
             return tool_result(result, error=result.get("ok") is False)
         except ClientError as error:
-            data = error.payload.get("error", {}) if isinstance(error.payload, dict) else {}
-            code = data.get("code", "") if isinstance(data, dict) else ""
-            if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
-                code = "runner_unavailable" if not error.status else "runner_rejected"
-            message = ("The session could not be reached." if not error.status else
-                       f"The runner returned HTTP {error.status} ({code}).")
-            return tool_result({"code": code, "http_status": error.status, "message": message}, error=True)
+            return tool_result(_safe_mcp_client_error(error), error=True)
         except (ValueError, KeyError, TypeError, OSError, RecursionError):
             return tool_result({"code": "invalid_arguments", "message": "The UI tool could not use the supplied input."}, error=True)
 
@@ -250,19 +295,58 @@ class MCP:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
     def serve(self, source, sink):
-        while line := source.readline(MAX_REQUEST + 1):
-            try:
+        sink_lock = threading.Lock()
+        device_futures = {}
+        all_futures = []
+
+        def _write(obj):
+            if obj is None:
+                return
+            encoded = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+            with sink_lock:
+                sink.write(encoded)
+                sink.flush()
+
+        def _run_tool_call(message, prev_future):
+            if prev_future is not None:
+                try:
+                    prev_future.result()
+                except BaseException:
+                    pass
+            _write(self.request(message))
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="uita-mcp") as pool:
+            while line := source.readline(MAX_REQUEST + 1):
                 if len(line) > MAX_REQUEST:
                     while line and not line.endswith(b"\n"):
                         line = source.readline(MAX_REQUEST + 1)
-                    result = self.error(None, -32600, "Request exceeds the transport limit")
+                    _write(self.error(None, -32600, "Request exceeds the transport limit"))
+                    continue
+                try:
+                    message = json.loads(line)
+                except (ValueError, RecursionError):
+                    _write(self.error(None, -32700, "Parse error"))
+                    continue
+                is_async_tool = (
+                    self.phase == "ready"
+                    and isinstance(message, dict)
+                    and message.get("jsonrpc") == "2.0"
+                    and message.get("method") == "tools/call"
+                    and "id" in message
+                    and type(message.get("id")) in (int, str)
+                    and isinstance(message.get("params", {}), dict)
+                )
+                if is_async_tool:
+                    args = message.get("params", {}).get("arguments")
+                    dev_key = args.get("device") if isinstance(args, dict) and isinstance(args.get("device"), str) else "__global__"
+                    prev = device_futures.get(dev_key)
+                    fut = pool.submit(_run_tool_call, message, prev)
+                    device_futures[dev_key] = fut
+                    all_futures.append(fut)
                 else:
-                    result = self.request(json.loads(line))
-            except (ValueError, RecursionError):
-                result = self.error(None, -32700, "Parse error")
-            if result is not None:
-                sink.write(json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n")
-                sink.flush()
+                    _write(self.request(message))
+            for fut in all_futures:
+                fut.result()
 
 
 def main():

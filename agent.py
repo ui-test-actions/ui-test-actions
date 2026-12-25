@@ -62,6 +62,10 @@ TRANSIENT_READ_ERROR_CODES = frozenset({
 class _KeepAlivePool:
     """Thread-safe single-origin persistent HTTP/1.1 connection pool with TCP_NODELAY and stale-socket check."""
 
+    # Server closes idle keep-alive sockets at 25s (session.py Keep-Alive: timeout=25); evict earlier
+    # so POST /v2/action after an agent pause never races a server FIN into action_outcome_unknown.
+    IDLE_TTL_S = 20.0
+
     def __init__(self, scheme, host, port, ssl_context=None):
         self.scheme = scheme
         self.host = host
@@ -85,19 +89,25 @@ class _KeepAlivePool:
             return True
 
     def acquire(self, timeout):
+        now = time.monotonic()
         with self._lock:
             while self._idle:
-                conn = self._idle.pop()
-                if not self._is_stale(conn):
-                    conn.timeout = timeout
-                    if conn.sock is not None:
-                        try:
-                            conn.sock.settimeout(timeout)
-                        except OSError:
-                            self._close_quietly(conn)
-                            continue
-                    return conn, True
-                self._close_quietly(conn)
+                item = self._idle.pop()
+                if isinstance(item, tuple):
+                    conn, released_at = item
+                else:
+                    conn, released_at = item, now
+                if (now - released_at) >= self.IDLE_TTL_S or self._is_stale(conn):
+                    self._close_quietly(conn)
+                    continue
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                    except OSError:
+                        self._close_quietly(conn)
+                        continue
+                return conn, True
         return self._new_connection(timeout), False
 
     def _new_connection(self, timeout):
@@ -119,15 +129,16 @@ class _KeepAlivePool:
             return
         with self._lock:
             if len(self._idle) < 4:
-                self._idle.append(conn)
+                self._idle.append((conn, time.monotonic()))
                 return
         self._close_quietly(conn)
 
     def close(self):
         with self._lock:
-            conns = list(self._idle)
+            items = list(self._idle)
             self._idle.clear()
-        for conn in conns:
+        for item in items:
+            conn = item[0] if isinstance(item, tuple) else item
             self._close_quietly(conn)
 
     def __del__(self):
@@ -586,19 +597,27 @@ class Client:
     def command_timeout(self, name, params):
         """Seconds to wait for a command's response (#54).
 
-        At least the client default, and long enough to cover the wait the command itself declares in timeout_ms,
-        plus the launch work around it for app lifecycle commands. A client that stops waiting first loses the
-        response while the server carries on, and a lost mutation's outcome stays unknown.
+        At least the client default, and long enough to cover the wait the command itself declares in timeout_ms
+        (plus settle_timeout_ms / wait_settled_ms / wait_stable_ms), plus launch work around app lifecycle commands.
         """
-        declared = params.get("timeout_ms") if isinstance(params, dict) else None
-        wait_s = declared / 1000.0 if type(declared) is int and declared > 0 else 0.0
-        declared_s = params.get("timeout_s") if isinstance(params, dict) else None
-        if type(declared_s) in (int, float) and declared_s > 0:
-            wait_s = max(wait_s, float(declared_s))
+        wait_s = 0.0
+        extra_s = 0.0
+        if isinstance(params, dict):
+            for key in ("timeout_ms", "wait_settled_ms", "wait_stable_ms"):
+                val = params.get(key)
+                if type(val) is int and val > 0:
+                    wait_s = max(wait_s, val / 1000.0)
+            settle_ms = params.get("settle_timeout_ms")
+            if type(settle_ms) is int and settle_ms > 0:
+                extra_s += settle_ms / 1000.0
+            declared_s = params.get("timeout_s")
+            if type(declared_s) in (int, float) and declared_s > 0:
+                wait_s = max(wait_s, float(declared_s))
+        total_wait = wait_s + extra_s
         if name in LIFECYCLE_COMMANDS:
-            return max(self.timeout, max(wait_s, LIFECYCLE_DEFAULT_WAIT_S) + LIFECYCLE_OVERHEAD_S)
+            return max(self.timeout, max(wait_s, LIFECYCLE_DEFAULT_WAIT_S) + extra_s + LIFECYCLE_OVERHEAD_S)
         floor = max(self.timeout, SLOW_COMMAND_WAIT_S.get(name, 0))
-        return max(floor, wait_s + DECLARED_WAIT_MARGIN_S) if wait_s else floor
+        return max(floor, total_wait + DECLARED_WAIT_MARGIN_S) if total_wait else floor
 
     def batch(self, steps, request_id=None, *, policy=None, timeout_ms=None, timeout=None):
         body = {"request_id": request_id or uuid.uuid4().hex, "steps": steps}
@@ -606,6 +625,9 @@ class Client:
             body["policy"] = policy
         if timeout_ms is not None:
             body["timeout_ms"] = timeout_ms
+        if timeout is None:
+            declared_ms = timeout_ms if type(timeout_ms) is int and timeout_ms > 0 else 30000
+            timeout = max(self.timeout, declared_ms / 1000.0 + DECLARED_WAIT_MARGIN_S)
         return self.action_result("/v2/batch", body, timeout=timeout)
 
     def action_result(self, path, body, *, timeout=None):
