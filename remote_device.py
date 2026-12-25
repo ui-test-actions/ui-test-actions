@@ -684,6 +684,46 @@ class RelaySessionPolicy:
         return "uita://connect?" + urlencode(params)
 
 
+DEFAULT_STREAM_QUEUE_MAXSIZE = 64
+DEFAULT_MAX_PENDING_AUTH = 8
+DEFAULT_MAX_AUTH_FAILURES = 10
+DEFAULT_AUTH_LOCKOUT_S = 30.0
+DEFAULT_AUTH_FAILURE_DELAY_S = 0.02
+
+
+@dataclass
+class _RelayStream:
+    stream_id: int
+    writer: asyncio.StreamWriter
+    open_fut: asyncio.Future[bool]
+    write_queue: asyncio.Queue[bytes | None]
+    writer_task: asyncio.Task[None] | None = None
+    closed: bool = False
+    peer_notified_close: bool = False
+
+
+async def _close_stream_writer(writer: asyncio.StreamWriter | None, *, abort: bool = False) -> None:
+    if writer is None:
+        return
+    transport = getattr(writer, "transport", None)
+    if abort and transport is not None:
+        with suppress(Exception):
+            transport.abort()
+    if not writer.is_closing():
+        with suppress(Exception):
+            writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+    except TimeoutError:
+        if transport is not None:
+            with suppress(Exception):
+                transport.abort()
+        with suppress(OSError, ConnectionError, TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(writer.wait_closed(), timeout=0.2)
+    except (OSError, ConnectionError, asyncio.CancelledError):
+        pass
+
+
 class RemoteAdbRelayBroker:
     """Runner-side E2EE reverse-WebSocket broker that exposes a local TCP port (`127.0.0.1:<port>`)
     bridged over outbound WSS to the user's phone (`uita-phone-relay`) or `local_connector.py`.
@@ -709,6 +749,11 @@ class RemoteAdbRelayBroker:
         adb_port: int = 0,
         ws_path: str = "/uita-relay",
         on_peer_change: Callable[[dict[str, Any]], None] | None = None,
+        max_pending_auth: int = DEFAULT_MAX_PENDING_AUTH,
+        max_auth_failures: int = DEFAULT_MAX_AUTH_FAILURES,
+        auth_lockout_s: float = DEFAULT_AUTH_LOCKOUT_S,
+        auth_failure_delay_s: float = DEFAULT_AUTH_FAILURE_DELAY_S,
+        stream_queue_maxsize: int = DEFAULT_STREAM_QUEUE_MAXSIZE,
     ):
         self.policy = policy or RelaySessionPolicy()
         self.ws_host = ws_host
@@ -717,6 +762,11 @@ class RemoteAdbRelayBroker:
         self.adb_port = adb_port
         self.ws_path = ws_path
         self._on_peer_change = on_peer_change
+        self.max_pending_auth = max(1, int(max_pending_auth))
+        self.max_auth_failures = max(1, int(max_auth_failures))
+        self.auth_lockout_s = max(0.0, float(auth_lockout_s))
+        self.auth_failure_delay_s = max(0.0, float(auth_failure_delay_s))
+        self.stream_queue_maxsize = max(1, int(stream_queue_maxsize))
 
         self._ws_server: asyncio.AbstractServer | None = None
         self._adb_server: asyncio.AbstractServer | None = None
@@ -724,14 +774,22 @@ class RemoteAdbRelayBroker:
         self._peer_write_lock = asyncio.Lock()
         self._peer_connected_evt = asyncio.Event()
         self._peer_meta: dict[str, Any] = {}
-        self._streams: dict[int, tuple[asyncio.StreamWriter, asyncio.Future[bool]]] = {}
+        self._streams: dict[int, _RelayStream] = {}
+        self._closing_tasks: set[asyncio.Task[None]] = set()
         self._next_stream_id = 1
         self._revoked = False
         self._revoke_reason: str | None = None
+        self._pending_auth_count = 0
+        self._consecutive_auth_failures = 0
+        self._auth_lockout_until = 0.0
+        self._auth_lockout_cycles = 0
         self._stats = {
             "connections_accepted": 0,
+            "connections_rejected_limit": 0,
             "auth_failures": 0,
+            "auth_rate_limited": 0,
             "streams_opened": 0,
+            "streams_evicted_backpressure": 0,
             "bytes_to_device": 0,
             "bytes_from_device": 0,
             "reconnects": 0,
@@ -755,6 +813,7 @@ class RemoteAdbRelayBroker:
             **self._stats,
             "peer_connected": self.peer_connected,
             "active_streams": len(self._streams),
+            "pending_auth": self._pending_auth_count,
             "revoked": self._revoked,
             "revoke_reason": self._revoke_reason,
             "remaining_ttl_s": round(self.policy.remaining_seconds(), 1),
@@ -820,120 +879,223 @@ class RemoteAdbRelayBroker:
         async with self._peer_write_lock:
             await _ws_write_frame(writer, 0x02, frame, mask=False)
 
+    def _track_closing_task(self, task: asyncio.Task[None] | None) -> None:
+        if task is None or task.done():
+            return
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
+
+    def _abort_stream(self, stream: _RelayStream) -> None:
+        stream.closed = True
+        if not stream.open_fut.done():
+            stream.open_fut.set_result(False)
+        transport = getattr(stream.writer, "transport", None)
+        if transport is not None:
+            with suppress(Exception):
+                transport.abort()
+        if stream.writer_task is not None and not stream.writer_task.done():
+            self._track_closing_task(stream.writer_task)
+            stream.writer_task.cancel()
+
+    async def _stream_writer_loop(self, stream: _RelayStream, peer: asyncio.StreamWriter) -> None:
+        sw = stream.writer
+        aborted = False
+        try:
+            while True:
+                chunk = await stream.write_queue.get()
+                if chunk is None:
+                    break
+                sw.write(chunk)
+                await sw.drain()
+        except asyncio.CancelledError:
+            aborted = True
+            raise
+        except (OSError, ConnectionError):
+            aborted = True
+            self._streams.pop(stream.stream_id, None)
+            stream.closed = True
+            if not stream.open_fut.done():
+                stream.open_fut.set_result(False)
+            if not stream.peer_notified_close and self._peer_writer is peer and not peer.is_closing():
+                stream.peer_notified_close = True
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(peer, FRAME_CLOSE, stream.stream_id)
+        finally:
+            stream.closed = True
+            await _close_stream_writer(sw, abort=aborted)
+
     async def _close_all_streams(self) -> None:
-        items = list(self._streams.items())
+        streams = list(self._streams.values())
         self._streams.clear()
-        for _sid, (sw, open_fut) in items:
-            if not open_fut.done():
-                open_fut.set_result(False)
-            sw.close()
-            with suppress(OSError):
-                await sw.wait_closed()
+        tasks: list[asyncio.Task[None]] = []
+        for stream in streams:
+            stream.closed = True
+            if not stream.open_fut.done():
+                stream.open_fut.set_result(False)
+            transport = getattr(stream.writer, "transport", None)
+            if transport is not None:
+                with suppress(Exception):
+                    transport.abort()
+            if stream.writer_task is not None and not stream.writer_task.done():
+                stream.writer_task.cancel()
+                tasks.append(stream.writer_task)
+            else:
+                await _close_stream_writer(stream.writer, abort=True)
+        for task in list(self._closing_tasks):
+            if not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._closing_tasks.clear()
+
+    async def _record_auth_failure(self) -> None:
+        self._stats["auth_failures"] += 1
+        self._consecutive_auth_failures += 1
+        if self._consecutive_auth_failures >= self.max_auth_failures:
+            self._auth_lockout_cycles += 1
+            scale = 2 ** min(self._auth_lockout_cycles - 1, 3)
+            lockout = min(self.auth_lockout_s * scale, max(self.auth_lockout_s, 300.0))
+            self._auth_lockout_until = max(self._auth_lockout_until, time.monotonic() + lockout)
+        elif self._consecutive_auth_failures >= 2 and self.auth_failure_delay_s > 0:
+            delay = min(0.5, self.auth_failure_delay_s * (2 ** min(self._consecutive_auth_failures - 2, 6)))
+            await asyncio.sleep(delay)
 
     async def _handle_ws_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._pending_auth_count >= self.max_pending_auth:
+            self._stats["connections_rejected_limit"] += 1
+            with suppress(OSError, ConnectionError):
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            await _close_stream_writer(writer, abort=True)
+            return
+
+        self._pending_auth_count += 1
+        pending_slot_held = True
+        authenticated = False
         try:
-            req_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, OSError):
-            writer.close()
-            return
-        lines = req_bytes.decode("latin-1", errors="replace").split("\r\n")
-        if not lines or not lines[0].startswith("GET "):
-            writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            try:
+                req_bytes = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError, OSError):
+                return
+            lines = req_bytes.decode("latin-1", errors="replace").split("\r\n")
+            if not lines or not lines[0].startswith("GET "):
+                with suppress(OSError, ConnectionError):
+                    writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                    await writer.drain()
+                return
+            req_path = lines[0].split(" ", 2)[1].split("?", 1)[0]
+            if req_path != self.ws_path:
+                with suppress(OSError, ConnectionError):
+                    writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    await writer.drain()
+                return
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            ws_key = headers.get("sec-websocket-key", "")
+            if headers.get("upgrade", "").lower() != "websocket" or not ws_key:
+                with suppress(OSError, ConnectionError):
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    await writer.drain()
+                return
+            accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+            writer.write(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
             await writer.drain()
-            writer.close()
-            return
-        req_path = lines[0].split(" ", 2)[1].split("?", 1)[0]
-        if req_path != self.ws_path:
-            writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
-            writer.close()
-            return
-        headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-        ws_key = headers.get("sec-websocket-key", "")
-        if headers.get("upgrade", "").lower() != "websocket" or not ws_key:
-            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
-            writer.close()
-            return
-        accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
-        writer.write(
-            (
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            ).encode("ascii")
-        )
-        await writer.drain()
 
-        # Require FRAME_AUTH as the very first message within 10s.
-        try:
-            opcode, raw = await asyncio.wait_for(_ws_read_frame(reader, expect_masked=True), timeout=10.0)
-            if opcode != 0x02:
-                raise ValueError("Expected binary AUTH frame.")
-            ftype, _sid, payload = decode_relay_frame(raw)
-            if ftype != FRAME_AUTH:
-                raise ValueError("First relay frame must be FRAME_AUTH.")
-            auth_doc = json.loads(payload.decode("utf-8"))
-        except Exception:
-            self._stats["auth_failures"] += 1
-            with suppress(OSError):
-                await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"invalid_auth_frame"}')
-            writer.close()
-            return
+            # Require FRAME_AUTH as the very first message within 10s.
+            locked_out = time.monotonic() < self._auth_lockout_until
+            try:
+                opcode, raw = await asyncio.wait_for(
+                    _ws_read_frame(reader, expect_masked=True),
+                    timeout=2.0 if locked_out else 10.0,
+                )
+                if locked_out or time.monotonic() < self._auth_lockout_until:
+                    rem = max(0.0, self._auth_lockout_until - time.monotonic())
+                    self._stats["auth_failures"] += 1
+                    self._stats["auth_rate_limited"] += 1
+                    with suppress(OSError, ConnectionError):
+                        await self._send_frame(
+                            writer,
+                            FRAME_AUTH_DENY,
+                            0,
+                            json.dumps({"error": "auth_rate_limited", "retry_after_s": round(rem, 2)}).encode("utf-8"),
+                        )
+                    return
+                if opcode != 0x02:
+                    raise ValueError("Expected binary AUTH frame.")
+                ftype, _sid, payload = decode_relay_frame(raw)
+                if ftype != FRAME_AUTH:
+                    raise ValueError("First relay frame must be FRAME_AUTH.")
+                auth_doc = json.loads(payload.decode("utf-8"))
+            except Exception:
+                await self._record_auth_failure()
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"invalid_auth_frame"}')
+                return
 
-        if self._revoked:
-            self._stats["auth_failures"] += 1
-            with suppress(OSError):
-                await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"session_revoked"}')
-            writer.close()
-            return
+            if self._revoked:
+                await self._record_auth_failure()
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"session_revoked"}')
+                return
 
-        ok, reason = self.policy.verify_auth(auth_doc if isinstance(auth_doc, dict) else {})
-        if not ok:
-            self._stats["auth_failures"] += 1
-            with suppress(OSError):
-                await self._send_frame(writer, FRAME_AUTH_DENY, 0, json.dumps({"error": reason}).encode("utf-8"))
-            writer.close()
-            return
+            ok, reason = self.policy.verify_auth(auth_doc if isinstance(auth_doc, dict) else {})
+            if not ok:
+                await self._record_auth_failure()
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, json.dumps({"error": reason}).encode("utf-8"))
+                return
 
-        # Replace any stale prior peer connection cleanly (supports phone Wi-Fi/5G reconnect).
-        if self._peer_writer is not None and not self._peer_writer.is_closing():
-            self._stats["reconnects"] += 1
-            self._peer_writer.close()
-            await self._close_all_streams()
+            # Valid auth resets failure tracking and releases the pending-auth slot.
+            self._consecutive_auth_failures = 0
+            self._auth_lockout_until = 0.0
+            self._auth_lockout_cycles = 0
+            self._pending_auth_count -= 1
+            pending_slot_held = False
+            authenticated = True
 
-        self._peer_writer = writer
-        self._stats["connections_accepted"] += 1
-        self._peer_meta = {
-            "device_id": str(auth_doc.get("device_id") or ""),
-            "model": str(auth_doc.get("model") or ""),
-            "android_version": str(auth_doc.get("android_version") or ""),
-            "adbd_port": int(auth_doc.get("adbd_port") or 0),
-            "app_version": str(auth_doc.get("app_version") or ""),
-            "connected_at": time.time(),
-        }
-        await self._send_frame(
-            writer,
-            FRAME_AUTH_OK,
-            0,
-            json.dumps({"session_id": self.policy.session_id, "ttl_remaining_s": int(self.policy.remaining_seconds())}).encode("utf-8"),
-        )
-        self._peer_connected_evt.set()
-        if self._on_peer_change:
-            with suppress(Exception):
-                self._on_peer_change({"event": "connected", "peer": dict(self._peer_meta)})
+            # Replace any stale prior peer connection cleanly (supports phone Wi-Fi/5G reconnect).
+            if self._peer_writer is not None and not self._peer_writer.is_closing():
+                self._stats["reconnects"] += 1
+                self._peer_writer.close()
+                await self._close_all_streams()
 
-        async def _send_pong(data: bytes) -> None:
-            async with self._peer_write_lock:
-                await _ws_write_frame(writer, 0x0A, data[:125], mask=False)
+            self._peer_writer = writer
+            self._stats["connections_accepted"] += 1
+            self._peer_meta = {
+                "device_id": str(auth_doc.get("device_id") or ""),
+                "model": str(auth_doc.get("model") or ""),
+                "android_version": str(auth_doc.get("android_version") or ""),
+                "adbd_port": int(auth_doc.get("adbd_port") or 0),
+                "app_version": str(auth_doc.get("app_version") or ""),
+                "connected_at": time.time(),
+            }
+            await self._send_frame(
+                writer,
+                FRAME_AUTH_OK,
+                0,
+                json.dumps({"session_id": self.policy.session_id, "ttl_remaining_s": int(self.policy.remaining_seconds())}).encode("utf-8"),
+            )
+            self._peer_connected_evt.set()
+            if self._on_peer_change:
+                with suppress(Exception):
+                    self._on_peer_change({"event": "connected", "peer": dict(self._peer_meta)})
 
-        ping_sent = False
-        try:
+            async def _send_pong(data: bytes) -> None:
+                async with self._peer_write_lock:
+                    await _ws_write_frame(writer, 0x0A, data[:125], mask=False)
+
+            ping_sent = False
             while not self._revoked:
                 rem = self.policy.remaining_seconds()
                 if rem <= 0:
@@ -974,65 +1136,83 @@ class RemoteAdbRelayBroker:
                     self._revoke_reason = reason_text
                     break
                 elif ftype == FRAME_OPEN_OK:
-                    entry = self._streams.get(stream_id)
-                    if entry and not entry[1].done():
-                        entry[1].set_result(True)
+                    stream = self._streams.get(stream_id)
+                    if stream and not stream.open_fut.done():
+                        stream.open_fut.set_result(True)
                 elif ftype == FRAME_OPEN_ERR:
-                    entry = self._streams.get(stream_id)
-                    if entry and not entry[1].done():
-                        entry[1].set_result(False)
+                    stream = self._streams.get(stream_id)
+                    if stream and not stream.open_fut.done():
+                        stream.open_fut.set_result(False)
                 elif ftype == FRAME_DATA:
-                    entry = self._streams.get(stream_id)
-                    if entry:
-                        sw, _ = entry
+                    stream = self._streams.get(stream_id)
+                    if stream and not stream.closed:
                         self._stats["bytes_from_device"] += len(payload)
+                        if not payload:
+                            continue
                         try:
-                            sw.write(payload)
-                            await sw.drain()
-                        except OSError:
+                            stream.write_queue.put_nowait(payload)
+                        except asyncio.QueueFull:
+                            # Evict ONLY the stalled local stream instead of blocking the shared WS loop.
+                            self._stats["streams_evicted_backpressure"] += 1
                             self._streams.pop(stream_id, None)
-                            sw.close()
+                            self._abort_stream(stream)
+                            if not stream.peer_notified_close:
+                                stream.peer_notified_close = True
+                                with suppress(OSError, ConnectionError):
+                                    await self._send_frame(writer, FRAME_CLOSE, stream_id)
                 elif ftype == FRAME_CLOSE:
-                    entry = self._streams.pop(stream_id, None)
-                    if entry:
-                        sw, open_fut = entry
-                        if not open_fut.done():
-                            open_fut.set_result(False)
-                        sw.close()
+                    stream = self._streams.pop(stream_id, None)
+                    if stream:
+                        stream.closed = True
+                        stream.peer_notified_close = True
+                        if not stream.open_fut.done():
+                            stream.open_fut.set_result(False)
+                        self._track_closing_task(stream.writer_task)
+                        try:
+                            stream.write_queue.put_nowait(None)
+                        except asyncio.QueueFull:
+                            self._abort_stream(stream)
         except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, ValueError, OSError):
             pass
         finally:
-            if self._peer_writer is writer:
+            if pending_slot_held:
+                self._pending_auth_count = max(0, self._pending_auth_count - 1)
+            if authenticated and self._peer_writer is writer:
                 self._peer_writer = None
                 self._peer_connected_evt.clear()
                 await self._close_all_streams()
                 if self._on_peer_change:
                     with suppress(Exception):
                         self._on_peer_change({"event": "disconnected", "revoked": self._revoked})
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            await _close_stream_writer(writer)
 
     async def _handle_adb_local_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = self._peer_writer
         if peer is None or peer.is_closing() or self._revoked or self.policy.is_expired():
-            writer.close()
+            await _close_stream_writer(writer)
             return
         if len(self._streams) >= self.policy.max_streams:
-            writer.close()
+            await _close_stream_writer(writer)
             return
         stream_id = self._next_stream_id
         self._next_stream_id += 1
         loop = asyncio.get_running_loop()
         open_fut: asyncio.Future[bool] = loop.create_future()
-        self._streams[stream_id] = (writer, open_fut)
+        stream = _RelayStream(
+            stream_id=stream_id,
+            writer=writer,
+            open_fut=open_fut,
+            write_queue=asyncio.Queue(maxsize=self.stream_queue_maxsize),
+        )
+        stream.writer_task = asyncio.create_task(self._stream_writer_loop(stream, peer))
+        self._streams[stream_id] = stream
         self._stats["streams_opened"] += 1
         try:
             await self._send_frame(peer, FRAME_OPEN, stream_id)
             opened = await asyncio.wait_for(open_fut, timeout=10.0)
             if not opened:
                 return
-            while not self._revoked and self._peer_writer is peer and not peer.is_closing():
+            while not self._revoked and not stream.closed and self._peer_writer is peer and not peer.is_closing():
                 chunk = await reader.read(65536)
                 if not chunk:
                     break
@@ -1041,13 +1221,19 @@ class RemoteAdbRelayBroker:
         except (TimeoutError, ConnectionError, OSError):
             pass
         finally:
-            self._streams.pop(stream_id, None)
-            if self._peer_writer is peer and not peer.is_closing():
+            popped = self._streams.pop(stream_id, None)
+            stream.closed = True
+            if not stream.peer_notified_close and self._peer_writer is peer and not peer.is_closing():
+                stream.peer_notified_close = True
                 with suppress(OSError, ConnectionError):
                     await self._send_frame(peer, FRAME_CLOSE, stream_id)
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            if stream.writer_task is not None and not stream.writer_task.done():
+                if popped is not None:
+                    stream.writer_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stream.writer_task
+            else:
+                await _close_stream_writer(writer)
 
 
 class RemoteAdbRelayClient:
@@ -1069,6 +1255,10 @@ class RemoteAdbRelayClient:
         model: str = "Android",
         android_version: str = "",
         approval_code: str | None = None,
+        auto_reconnect: bool = False,
+        max_reconnect_attempts: int = 5,
+        reconnect_backoff_s: float = 1.0,
+        max_reconnect_backoff_s: float = 30.0,
     ):
         self.ws_url = ws_url
         self.token = token
@@ -1078,6 +1268,10 @@ class RemoteAdbRelayClient:
         self.model = model
         self.android_version = android_version
         self.approval_code = approval_code
+        self.auto_reconnect = bool(auto_reconnect)
+        self.max_reconnect_attempts = max(0, int(max_reconnect_attempts))
+        self.reconnect_backoff_s = max(0.0, float(reconnect_backoff_s))
+        self.max_reconnect_backoff_s = max(self.reconnect_backoff_s, float(max_reconnect_backoff_s))
 
         self._writer: asyncio.StreamWriter | None = None
         self._write_lock = asyncio.Lock()
@@ -1085,6 +1279,7 @@ class RemoteAdbRelayClient:
         self._stop_evt = asyncio.Event()
         self.authenticated = False
         self.revoked_reason: str | None = None
+        self.reconnect_count = 0
 
     async def _send_frame(self, frame_type: int, stream_id: int, payload: bytes = b"") -> None:
         if self._writer is None:
@@ -1105,12 +1300,55 @@ class RemoteAdbRelayClient:
         parsed = urlsplit(self.ws_url)
         if parsed.scheme not in ("ws", "wss"):
             raise ValueError(f"Unsupported WebSocket URL scheme: {parsed.scheme!r}")
+        if not self.auto_reconnect:
+            await self._run_once(parsed)
+            return
+
+        attempt = 0
+        has_connected = False
+        while not self._stop_evt.is_set() and self.revoked_reason is None:
+            authed_this_run = False
+            try:
+                outcome, authed_this_run = await self._run_once(parsed, is_reconnect=has_connected)
+                if authed_this_run:
+                    has_connected = True
+                    attempt = 0
+                if outcome in ("revoked", "stopped", "close_normal"):
+                    return
+                # Transient EOF / keepalive drop / non-normal close.
+                transient_exc: BaseException | None = ConnectionError(f"Relay connection dropped ({outcome})")
+            except (PermissionError, ValueError, asyncio.CancelledError):
+                raise
+            except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, OSError) as exc:
+                if self.authenticated and not has_connected:
+                    has_connected = True
+                if self._authed_current_attempt:
+                    attempt = 0
+                transient_exc = exc
+
+            if self._stop_evt.is_set() or self.revoked_reason is not None:
+                return
+            attempt += 1
+            if attempt > self.max_reconnect_attempts:
+                if transient_exc is not None:
+                    raise transient_exc
+                return
+            delay = min(self.max_reconnect_backoff_s, self.reconnect_backoff_s * (2 ** min(attempt - 1, 10)))
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(self._stop_evt.wait(), timeout=delay)
+                    return
+                except TimeoutError:
+                    pass
+
+    async def _run_once(self, parsed, *, is_reconnect: bool = False) -> tuple[str, bool]:
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         path = parsed.path or "/uita-relay"
         if parsed.query:
             path = f"{path}?{parsed.query}"
         ssl_ctx = True if parsed.scheme == "wss" else None
+        self._authed_current_attempt = False
 
         reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
         self._writer = writer
@@ -1161,6 +1399,9 @@ class RemoteAdbRelayClient:
             if ftype != FRAME_AUTH_OK:
                 raise PermissionError(f"Relay authentication denied: {payload.decode('utf-8', errors='replace')}")
             self.authenticated = True
+            self._authed_current_attempt = True
+            if is_reconnect:
+                self.reconnect_count += 1
 
             async def _reply_pong(data: bytes) -> None:
                 async with self._write_lock:
@@ -1176,13 +1417,14 @@ class RemoteAdbRelayClient:
                     client_ping_sent = False
                 except TimeoutError:
                     if client_ping_sent:
-                        break
+                        return "keepalive_timeout", True
                     async with self._write_lock:
                         await _ws_write_frame(writer, 0x09, b"uita-ka", mask=True)
                     client_ping_sent = True
                     continue
                 if opcode == 0x08:
-                    break
+                    close_code = struct.unpack("!H", raw[:2])[0] if len(raw) >= 2 else 1005
+                    return ("close_normal" if close_code == 1000 else f"close_{close_code}"), True
                 if opcode == 0x09:
                     await _reply_pong(raw)
                     continue
@@ -1193,7 +1435,7 @@ class RemoteAdbRelayClient:
                 ftype, stream_id, payload = decode_relay_frame(raw)
                 if ftype == FRAME_REVOKE:
                     self.revoked_reason = payload.decode("utf-8", errors="replace")
-                    break
+                    return "revoked", True
                 elif ftype == FRAME_PING:
                     await self._send_frame(FRAME_PONG, 0, payload)
                 elif ftype == FRAME_OPEN:
@@ -1209,12 +1451,11 @@ class RemoteAdbRelayClient:
                             await self._close_target_stream(stream_id)
                 elif ftype == FRAME_CLOSE:
                     await self._close_target_stream(stream_id)
+            return "stopped", True
         finally:
             for sid in list(self._streams):
                 await self._close_target_stream(sid)
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            await _close_stream_writer(writer)
             self._writer = None
 
     async def _open_target_stream(self, stream_id: int) -> None:
@@ -1243,7 +1484,7 @@ class RemoteAdbRelayClient:
                 await self._send_frame(FRAME_CLOSE, stream_id)
             entry = self._streams.pop(stream_id, None)
             if entry:
-                entry[0].close()
+                await _close_stream_writer(entry[0])
 
     async def _close_target_stream(self, stream_id: int) -> None:
         entry = self._streams.pop(stream_id, None)
@@ -1251,7 +1492,7 @@ class RemoteAdbRelayClient:
             return
         sw, task = entry
         task.cancel()
-        sw.close()
+        await _close_stream_writer(sw, abort=True)
         with suppress(OSError, asyncio.CancelledError):
             await task
 

@@ -250,11 +250,47 @@ def battery(client, *, log_path, app_id, state_path):
         node.get("accessibility_id") == TEXT_FIELD_ID and node.get("value") == "Synthetic 42"
         for node in tree.get("nodes", [])
     )
+    inserted = call("insert", "text.insert", {"text": "!"})
+    tree = snapshot()
+    checks["text_insert_appended"] = bool(inserted.get("ok")) and any(
+        node.get("accessibility_id") == TEXT_FIELD_ID and node.get("value") == "Synthetic 42!"
+        for node in tree.get("nodes", [])
+    )
     cleared = call("clear", "text.clear", {})
     tree = snapshot()
     checks["text_clear_plain"] = bool(cleared.get("verified")) and any(
         node.get("accessibility_id") == TEXT_FIELD_ID and node.get("value") == ""
         for node in tree.get("nodes", [])
+    )
+
+    kb_before = call("kb-visible-before", "keyboard.visible", {})
+    kb_dismiss = call("kb-dismiss", "keyboard.dismiss", {})
+    kb_after = call("kb-visible-after", "keyboard.visible", {})
+    checks["keyboard_dismissed"] = (
+        kb_before.get("visible") is True
+        and kb_dismiss.get("dismissed") is True
+        and kb_dismiss.get("was_visible") is True
+        and kb_after.get("visible") is False
+    )
+
+    scrolled = call("scroll", "pointer.scroll", {"x": SCREEN[0] // 2, "y": 400, "dy": -3})
+    checks["pointer_scroll"] = bool(scrolled.get("ok"))
+
+    rotated = call("rotate-left", "device.rotate", {"direction": "left"})
+    try:
+        checks["rotate_to_landscape"] = (
+            rotated.get("verified") is True
+            and "landscape" in str(rotated.get("orientation") or "").lower()
+            and rotated.get("viewport") == [SCREEN[1], SCREEN[0]]
+        )
+        landscape_click = tap("landscape-click", 600, 200)
+        checks["landscape_pointer_click"] = bool(landscape_click.get("ok"))
+    finally:
+        restored = call("rotate-right", "device.rotate", {"direction": "right"})
+    checks["rotate_back_portrait"] = (
+        restored.get("verified") is True
+        and restored.get("orientation") == "portrait"
+        and restored.get("viewport") == list(SCREEN)
     )
 
     tap("secure-entry", SECURE_BUTTON[0] + 40, SECURE_BUTTON[1] + 20)
@@ -305,6 +341,13 @@ def battery(client, *, log_path, app_id, state_path):
     checks["app_background"] = bool(background.get("backgrounded"))
     foreground = call("foreground", "app.foreground", {"id": app_id})
     checks["app_foreground"] = bool(foreground.get("foreground"))
+    ready = call("wait-ready", "app.wait_ready", {"id": app_id, "timeout_ms": 5000, "stable_ms": 100})
+    checks["app_wait_ready"] = (
+        ready.get("ok") is True
+        and ready.get("ready") is True
+        and ready.get("foreground") is True
+        and (ready.get("nodes") or 0) >= 1
+    )
 
     enroll = call("biometric-enroll", "device.biometric", {"action": "enroll", "biometry": "face"})
     match = call("biometric-match", "device.biometric", {"action": "match", "biometry": "face"})
