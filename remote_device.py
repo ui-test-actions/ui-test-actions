@@ -73,7 +73,7 @@ DEFAULT_CHUNK_SIZE = 256 * 1024
 
 _SECRET_PATTERNS = (
     re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(-----END [A-Z0-9 ]*PRIVATE KEY-----)", re.DOTALL),
-    re.compile(r"(?i)(token|secret|password|authkey|private_key|adbkey|pairing_record)\s*[=:]\s*([^\s\"'&,;}{]+)"),
+    re.compile(r"(?i)(\"?(?:token|secret|password|authkey|private_key|adbkey|pairing_record)\"?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"'&,;}{]+)"),
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
 )
 
@@ -84,7 +84,10 @@ def redact_remote_secrets(text: str) -> str:
         return ""
     out = str(text)
     out = _SECRET_PATTERNS[0].sub(r"\1\n[REDACTED]\n\2", out)
-    out = _SECRET_PATTERNS[1].sub(r"\1=[REDACTED]", out)
+    out = _SECRET_PATTERNS[1].sub(
+        lambda m: f"{m.group(1)}\"[REDACTED]\"" if m.group(2).startswith('"') else f"{m.group(1)}[REDACTED]",
+        out,
+    )
     out = _SECRET_PATTERNS[2].sub(r"\1[REDACTED]", out)
     return out
 
@@ -552,7 +555,21 @@ def decode_relay_frame(raw: bytes) -> tuple[int, int, bytes]:
     return frame_type, stream_id, raw[FRAME_HEADER.size:]
 
 
-async def _ws_read_frame(reader: asyncio.StreamReader, *, expect_masked: bool) -> tuple[int, bytes]:
+def _xor_mask(data: bytes, mask_key: bytes) -> bytes:
+    """Fast chunked 4-byte XOR mask/unmask (~50-100x faster than per-byte generator)."""
+    n = len(data)
+    if not n:
+        return b""
+    key_bytes = (mask_key * ((n + 3) // 4))[:n]
+    return (int.from_bytes(data, "little") ^ int.from_bytes(key_bytes, "little")).to_bytes(n, "little")
+
+
+async def _ws_read_frame(
+    reader: asyncio.StreamReader,
+    *,
+    expect_masked: bool,
+    on_ping=None,
+) -> tuple[int, bytes]:
     """Read one RFC 6455 WebSocket frame (handles fragmentation up to MAX_RELAY_FRAME_PAYLOAD + 64)."""
     chunks = bytearray()
     first_opcode = None
@@ -577,10 +594,14 @@ async def _ws_read_frame(reader: asyncio.StreamReader, *, expect_masked: bool) -
         mask_key = await reader.readexactly(4) if masked else b""
         data = await reader.readexactly(length) if length else b""
         if masked and data:
-            data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+            data = _xor_mask(data, mask_key)
         if opcode >= 0x08:
-            # Control frame (close=0x8, ping=0x9, pong=0xA)
-            return opcode, data
+            # RFC 6455 §5.4: control frames may be injected mid-fragmentation without aborting chunks.
+            if opcode == 0x08 or first_opcode is None:
+                return opcode, data
+            if opcode == 0x09 and on_ping is not None:
+                await on_ping(data)
+            continue
         if first_opcode is None:
             first_opcode = opcode
         chunks.extend(data)
@@ -605,7 +626,7 @@ async def _ws_write_frame(writer: asyncio.StreamWriter, opcode: int, payload: by
     if mask:
         mask_key = os.urandom(4)
         header.extend(mask_key)
-        masked_payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        masked_payload = _xor_mask(payload, mask_key)
         writer.write(bytes(header) + masked_payload)
     else:
         writer.write(bytes(header) + payload)
@@ -907,21 +928,38 @@ class RemoteAdbRelayBroker:
             with suppress(Exception):
                 self._on_peer_change({"event": "connected", "peer": dict(self._peer_meta)})
 
+        async def _send_pong(data: bytes) -> None:
+            async with self._peer_write_lock:
+                await _ws_write_frame(writer, 0x0A, data[:125], mask=False)
+
+        ping_sent = False
         try:
             while not self._revoked:
                 rem = self.policy.remaining_seconds()
                 if rem <= 0:
                     await self.revoke("ttl_expired")
                     break
-                opcode, raw = await asyncio.wait_for(
-                    _ws_read_frame(reader, expect_masked=True),
-                    timeout=min(45.0, max(1.0, rem)),
-                )
+                wait_s = min(20.0 if not ping_sent else 25.0, max(1.0, rem))
+                try:
+                    opcode, raw = await asyncio.wait_for(
+                        _ws_read_frame(reader, expect_masked=True, on_ping=_send_pong),
+                        timeout=wait_s,
+                    )
+                    ping_sent = False
+                except TimeoutError:
+                    if ping_sent or self.policy.remaining_seconds() <= 0:
+                        break
+                    # Probe idle peer with a WS Ping before declaring the link dead (prevents 45s idle disconnects).
+                    async with self._peer_write_lock:
+                        await _ws_write_frame(writer, 0x09, b"uita-ka", mask=False)
+                    ping_sent = True
+                    continue
                 if opcode == 0x08:  # WS Close
                     break
                 if opcode == 0x09:  # WS Ping
-                    async with self._peer_write_lock:
-                        await _ws_write_frame(writer, 0x0A, raw, mask=False)
+                    await _send_pong(raw)
+                    continue
+                if opcode == 0x0A:  # WS Pong
                     continue
                 if opcode != 0x02:
                     continue
@@ -1089,8 +1127,20 @@ class RemoteAdbRelayClient:
             writer.write(req.encode("ascii"))
             await writer.drain()
             resp = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
-            if b"101 " not in resp.split(b"\r\n", 1)[0]:
-                raise ConnectionError(f"WebSocket upgrade rejected: {resp.split(b'\r\n', 1)[0].decode('latin-1', 'replace')}")
+            resp_lines = resp.decode("latin-1", "replace").split("\r\n")
+            if "101 " not in resp_lines[0]:
+                raise ConnectionError(f"WebSocket upgrade rejected: {resp_lines[0]}")
+            resp_headers = {}
+            for hdr_line in resp_lines[1:]:
+                if ":" in hdr_line:
+                    hk, hv = hdr_line.split(":", 1)
+                    resp_headers[hk.strip().lower()] = hv.strip()
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            got_accept = resp_headers.get("sec-websocket-accept", "")
+            if not hmac.compare_digest(got_accept, expected_accept):
+                raise ConnectionError("WebSocket upgrade Sec-WebSocket-Accept mismatch.")
 
             auth_payload: dict[str, Any] = {
                 "token": self.token,
@@ -1112,13 +1162,31 @@ class RemoteAdbRelayClient:
                 raise PermissionError(f"Relay authentication denied: {payload.decode('utf-8', errors='replace')}")
             self.authenticated = True
 
+            async def _reply_pong(data: bytes) -> None:
+                async with self._write_lock:
+                    await _ws_write_frame(writer, 0x0A, data[:125], mask=True)
+
+            client_ping_sent = False
             while not self._stop_evt.is_set():
-                opcode, raw = await _ws_read_frame(reader, expect_masked=False)
+                try:
+                    opcode, raw = await asyncio.wait_for(
+                        _ws_read_frame(reader, expect_masked=False, on_ping=_reply_pong),
+                        timeout=30.0 if not client_ping_sent else 15.0,
+                    )
+                    client_ping_sent = False
+                except TimeoutError:
+                    if client_ping_sent:
+                        break
+                    async with self._write_lock:
+                        await _ws_write_frame(writer, 0x09, b"uita-ka", mask=True)
+                    client_ping_sent = True
+                    continue
                 if opcode == 0x08:
                     break
                 if opcode == 0x09:
-                    async with self._write_lock:
-                        await _ws_write_frame(writer, 0x0A, raw, mask=True)
+                    await _reply_pong(raw)
+                    continue
+                if opcode == 0x0A:
                     continue
                 if opcode != 0x02:
                     continue
@@ -1408,8 +1476,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         finally:
-            if not res.get("ok") if "res" in locals() else True:
-                store.cleanup()
+            store.cleanup()
 
     if args.cmd == "relay-serve":
         async def _serve() -> int:

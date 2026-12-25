@@ -707,6 +707,15 @@ class AndroidAccessibilityDaemon:
         self._sock = None
         self._rfile = None
         self._wfile = None
+        self._io_lock = threading.Lock()
+        self._restarting = False
+
+    def _get_io_lock(self):
+        lock = self.__dict__.get("_io_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self._io_lock = lock
+        return lock
 
     @staticmethod
     def _allocate_port():
@@ -789,26 +798,36 @@ class AndroidAccessibilityDaemon:
             "-e", "token", self.token,
             _A11Y_DAEMON_RUNNER,
         ]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Redirect stdout/stderr to DEVNULL (except a small startup stderr buffer file) so an
+        # undrained 64 KiB OS pipe buffer can never deadlock am instrument over long sessions.
+        stderr_file = tempfile.TemporaryFile(mode="w+b")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_file)
         deadline = time.monotonic() + 10.0
         last_err = None
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                err_out = ""
+        try:
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    err_out = ""
+                    try:
+                        stderr_file.seek(0)
+                        err_out = (stderr_file.read(512) or b"").decode("utf-8", errors="replace")[:300]
+                    except OSError:
+                        pass
+                    raise RuntimeError(f"Accessibility daemon exited early (rc={self.proc.returncode}): {err_out}")
                 try:
-                    err_out = (self.proc.stderr.read() or b"").decode("utf-8", errors="replace")[:300]
-                except OSError:
-                    pass
-                raise RuntimeError(f"Accessibility daemon exited early (rc={self.proc.returncode}): {err_out}")
+                    reply = self._send("ping", timeout=1.5)
+                    if reply.get("ok"):
+                        return reply
+                except (OSError, RuntimeError, ValueError) as exc:
+                    last_err = exc
+                    self._disconnect()
+                    time.sleep(0.15)
+            raise RuntimeError(f"Accessibility daemon did not respond in time: {last_err}")
+        finally:
             try:
-                reply = self._send("ping", timeout=1.5)
-                if reply.get("ok"):
-                    return reply
-            except (OSError, RuntimeError, ValueError) as exc:
-                last_err = exc
-                self._disconnect()
-                time.sleep(0.15)
-        raise RuntimeError(f"Accessibility daemon did not respond in time: {last_err}")
+                stderr_file.close()
+            except OSError:
+                pass
 
     def _connect(self, timeout=5.0):
         if self._sock is not None:
@@ -828,46 +847,111 @@ class AndroidAccessibilityDaemon:
                     pass
         self._rfile = self._wfile = self._sock = None
 
+    def _restart_dead_daemon_locked(self) -> bool:
+        """Attempt one bounded restart when the instrumentation process died mid-session."""
+        if self.__dict__.get("_restarting") or self.driver is None or getattr(self.driver, "legacy", None) is None:
+            return False
+        self._restarting = True
+        try:
+            self._disconnect()
+            if self.local_port is not None:
+                try:
+                    self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+                self.local_port = None
+            self.socket_name = f"uitest-a11y-{uuid.uuid4().hex[:10]}"
+            self.token = secrets.token_hex(16)
+            self.local_port = self._allocate_port()
+            self.driver.adb("forward", f"tcp:{self.local_port}", f"localabstract:{self.socket_name}", timeout=10)
+            cmd = [
+                *self.driver.legacy.adb, "shell", "am", "instrument", "-w",
+                "-e", "socket", self.socket_name,
+                "-e", "token", self.token,
+                _A11Y_DAEMON_RUNNER,
+            ]
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    return False
+                try:
+                    self._connect(timeout=1.5)
+                    self._sock.settimeout(1.5)
+                    self._wfile.write(f"{self.token} ping\n".encode("utf-8"))
+                    self._wfile.flush()
+                    raw = self._rfile.readline(65536)
+                    if raw:
+                        data = json.loads(raw.decode("utf-8"))
+                        if isinstance(data, dict) and data.get("ok"):
+                            return True
+                except (OSError, ValueError, RuntimeError):
+                    self._disconnect()
+                    time.sleep(0.15)
+            return False
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+        finally:
+            self._restarting = False
+
     def _send(self, command_line: str, timeout: float = 10.0) -> dict:
         op = command_line.partition(" ")[0]
         mutates_input = op in ("tap", "swipe", "key")
         non_idempotent = mutates_input or op == "set_text"
         last_err = None
-        for attempt in range(2):
-            sent = False
-            try:
-                self._connect(timeout=min(timeout, 4.0))
-                self._sock.settimeout(timeout)
-                wire = f"{self.token} {command_line}\n".encode("utf-8")
-                sent = True
-                self._wfile.write(wire)
-                self._wfile.flush()
-                raw = self._rfile.readline(4 * 1024 * 1024)
-                if not raw:
-                    raise ConnectionResetError("Accessibility daemon closed connection")
-                data = json.loads(raw.decode("utf-8"))
-                if not isinstance(data, dict) or not data.get("ok"):
-                    raise RuntimeError(f"Daemon error: {data.get('error') if isinstance(data, dict) else 'invalid'}")
-                return data
-            except (OSError, ValueError, RuntimeError) as exc:
-                last_err = exc
-                self._disconnect()
-                if mutates_input and sent:
-                    raise CommandError(
-                        "action_outcome_unknown", "Android input was sent but its outcome could not be confirmed.",
-                        503, retryable=False,
-                    ) from None
-                if attempt == 0 and not (non_idempotent and sent) and self.proc and self.proc.poll() is None:
-                    continue
-                raise
+        with self._get_io_lock():
+            restarted = False
+            for attempt in range(2):
+                sent = False
+                try:
+                    self._connect(timeout=min(timeout, 4.0))
+                    self._sock.settimeout(timeout)
+                    wire = f"{self.token} {command_line}\n".encode("utf-8")
+                    sent = True
+                    self._wfile.write(wire)
+                    self._wfile.flush()
+                    # 32 MiB cap prevents silent truncation on high-DPI QHD/tablet PNG screenshots.
+                    raw = self._rfile.readline(32 * 1024 * 1024)
+                    if not raw:
+                        raise ConnectionResetError("Accessibility daemon closed connection")
+                    data = json.loads(raw.decode("utf-8"))
+                    if not isinstance(data, dict) or not data.get("ok"):
+                        raise RuntimeError(f"Daemon error: {data.get('error') if isinstance(data, dict) else 'invalid'}")
+                    return data
+                except (OSError, ValueError, RuntimeError) as exc:
+                    last_err = exc
+                    self._disconnect()
+                    if mutates_input and sent:
+                        raise CommandError(
+                            "action_outcome_unknown", "Android input was sent but its outcome could not be confirmed.",
+                            503, retryable=False,
+                        ) from None
+                    if attempt == 0 and not (non_idempotent and sent):
+                        proc = self.__dict__.get("proc")
+                        if proc is not None and proc.poll() is None:
+                            continue
+                        if (
+                            proc is not None
+                            and proc.poll() is not None
+                            and not non_idempotent
+                            and op != "quit"
+                            and not restarted
+                            and self._restart_dead_daemon_locked()
+                        ):
+                            restarted = True
+                            continue
+                    raise
         raise RuntimeError(str(last_err))
 
-    def snapshot(self, *, force_refresh=False, include_hidden=True, wait_idle_ms=0, wait_quiet_ms=80, max_depth=48):
+    def snapshot(self, *, force_refresh=False, include_hidden=True, wait_idle_ms=0, wait_quiet_ms=80, max_depth=48,
+                 scope=None):
         parts = ["snapshot"]
         if force_refresh:
             parts.append("force=1")
         if not include_hidden:
             parts.append("hidden=0")
+        if scope == "active":
+            parts.append("scope=active")
         if wait_idle_ms > 0:
             parts.append(f"idle={int(wait_idle_ms)}")
             parts.append(f"quiet={int(wait_quiet_ms)}")
@@ -878,6 +962,9 @@ class AndroidAccessibilityDaemon:
         transport_ms = round((time.monotonic() - t0) * 1000, 2)
         payload["_host_roundtrip_ms"] = transport_ms
         return payload
+
+    def windows(self):
+        return self._send("windows", timeout=3.0)
 
     def status(self):
         return self._send("status", timeout=2.0)
@@ -910,10 +997,12 @@ class AndroidAccessibilityDaemon:
             parts.append(f"end_hold={int(end_hold_ms)}")
         return self._send(" ".join(parts), timeout=max(6.0, (duration_ms + hold_ms + end_hold_ms) / 1000.0 + 4.0))
 
-    def key(self, key_name, *, meta=0):
+    def key(self, key_name, *, meta=0, mods=None):
         parts = ["key", f"name={key_name}"]
         if meta:
             parts.append(f"meta={int(meta)}")
+        if mods:
+            parts.append("mods=" + ",".join(str(m) for m in mods))
         return self._send(" ".join(parts), timeout=4.0)
 
     def set_text(
@@ -1066,44 +1155,58 @@ class AndroidIme:
         if not tools or not jar:
             raise RuntimeError("ANDROID_HOME must point to the SDK to build the test input method")
         source = Path(__file__).resolve().parent / "mobile_ime"
-        if self.driver.shell("pm", "list", "packages", _IME_PACKAGE).splitlines().count(
-            f"package:{_IME_PACKAGE}".encode()
-        ):
-            raise RuntimeError("A test IME with the reserved package ID is already installed")
+        already_installed = bool(
+            self.driver.shell("pm", "list", "packages", _IME_PACKAGE).splitlines().count(
+                f"package:{_IME_PACKAGE}".encode()
+            )
+        )
         with tempfile.TemporaryDirectory(prefix="uitest-ime-") as directory:
             build = Path(directory)
             apk = build / "ime.apk"
             key = _cached_debug_keystore(build)
             cache_dir = _android_artifact_cache_dir()
             cache_apk = None
+            built_from_cache = False
             if cache_dir is not None:
                 fp = _android_artifact_fingerprint("ime", source, tools, jar, key)
                 cache_apk = cache_dir / f"ime-{fp[:16]}.apk"
                 if cache_apk.is_file() and cache_apk.stat().st_size > 1000:
-                    self.driver.adb("install", str(cache_apk), timeout=60)
+                    shutil.copy2(cache_apk, apk)
+                    built_from_cache = True
+            if not built_from_cache:
+                classes = build / "classes"
+                dex = build / "dex"
+                classes.mkdir()
+                dex.mkdir()
+                _run("javac", "--release", "8", "-encoding", "UTF-8", "-classpath", str(jar),
+                     "-d", str(classes), str(source / "SessionIme.java"), timeout=40)
+                bytecode = sorted(str(file) for file in classes.rglob("*.class"))
+                _run(str(tools / "d8"), "--lib", str(jar), "--min-api", "26",
+                     "--output", str(dex), *bytecode, timeout=40)
+                _run(str(tools / "aapt"), "package", "-f", "-M", str(source / "AndroidManifest.xml"),
+                     "-I", str(jar), "-S", str(source / "res"), "-F", str(apk))
+                result = subprocess.run(
+                    [str(tools / "aapt"), "add", str(apk), "classes.dex"], cwd=dex,
+                    capture_output=True, timeout=20, check=False,
+                )
+                if result.returncode:
+                    raise RuntimeError("Android build tools could not add the IME bytecode")
+                _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(apk))
+                if cache_apk is not None:
+                    _atomic_copy_to_cache(apk, cache_apk)
+            if already_installed:
+                # Recover cleanly from a stale SessionIme left behind by a crashed session
+                # by verifying APK SHA-256 or reinstalling cleanly.
+                local_sha = _file_sha256(apk)
+                remote_sha = _device_installed_apk_sha256(self.driver, _IME_PACKAGE)
+                if remote_sha == local_sha:
                     self.installed = True
                     return
-            classes = build / "classes"
-            dex = build / "dex"
-            classes.mkdir()
-            dex.mkdir()
-            _run("javac", "--release", "8", "-encoding", "UTF-8", "-classpath", str(jar),
-                 "-d", str(classes), str(source / "SessionIme.java"), timeout=40)
-            bytecode = sorted(str(file) for file in classes.rglob("*.class"))
-            _run(str(tools / "d8"), "--lib", str(jar), "--min-api", "26",
-                 "--output", str(dex), *bytecode, timeout=40)
-            _run(str(tools / "aapt"), "package", "-f", "-M", str(source / "AndroidManifest.xml"),
-                 "-I", str(jar), "-S", str(source / "res"), "-F", str(apk))
-            result = subprocess.run(
-                [str(tools / "aapt"), "add", str(apk), "classes.dex"], cwd=dex,
-                capture_output=True, timeout=20, check=False,
-            )
-            if result.returncode:
-                raise RuntimeError("Android build tools could not add the IME bytecode")
-            _run(str(tools / "apksigner"), "sign", "--ks", str(key), "--ks-pass", "pass:android", str(apk))
-            if cache_apk is not None:
-                _atomic_copy_to_cache(apk, cache_apk)
-            self.driver.adb("install", str(apk), timeout=60)
+                try:
+                    self.driver.adb("uninstall", _IME_PACKAGE, timeout=15)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+            self.driver.adb("install", "-r", str(apk), timeout=60)
             self.installed = True
 
     def _broadcast(self, operation, text=None, *, activate=True):
@@ -1191,6 +1294,7 @@ class MobileDriver:
         self.previous_rotation = None
         self.target_scope = {"scope": "active"}
         self._windows_cache = (0.0, None)
+        self._cached_screen_size = None
         if target == "android":
             if os.environ.get("UI_TEST_ANDROID_IME", "1") != "0":
                 ime = AndroidIme(self)
@@ -1825,9 +1929,17 @@ class MobileDriver:
         self.shell("input", "swipe", *points, str(duration_ms))
         return {}
 
-    def _scroll(self, params):
+    def _screen_dimensions(self):
+        cached = getattr(self, "_cached_screen_size", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] > 0 and cached[1] > 0:
+            return cached
         png = self.legacy.capture()
         width, height = struct.unpack_from(">II", png, 16)
+        self._cached_screen_size = (int(width), int(height))
+        return self._cached_screen_size
+
+    def _scroll(self, params):
+        width, height = self._screen_dimensions()
         x, y = params["x"], params["y"]
         end_x = min(width - 1, max(0, x - params.get("dx", 0) * 24))
         end_y = min(height - 1, max(0, y - params.get("dy", 0) * 24))
@@ -1850,9 +1962,11 @@ class MobileDriver:
             modifiers = {"KEYCODE_CTRL_LEFT", "KEYCODE_ALT_LEFT", "KEYCODE_SHIFT_LEFT", "KEYCODE_META_LEFT"}
             if any(key not in modifiers for key in keys[:-1]) or len(keys) != len(set(keys)):
                 raise ValueError("A keyboard chord requires distinct modifiers followed by one key")
-        if self.a11y_daemon is not None and len(keys) == 1:
+        if self.a11y_daemon is not None:
             try:
-                return self.a11y_daemon.key(keys[0])
+                if len(keys) == 1:
+                    return self.a11y_daemon.key(keys[0])
+                return self.a11y_daemon.key(keys[-1], mods=keys[:-1])
             except CommandError:
                 raise
             except (OSError, RuntimeError, ValueError):
@@ -1866,6 +1980,15 @@ class MobileDriver:
             cached_at, cached = self._windows_cache
             if cached is not None and now - cached_at < 2.0:
                 return cached
+        if self.a11y_daemon is not None and callable(getattr(self.a11y_daemon, "windows", None)):
+            try:
+                resp = self.a11y_daemon.windows()
+                wins = resp.get("windows") if isinstance(resp, dict) else None
+                if isinstance(wins, list) and wins:
+                    self._windows_cache = (now, wins)
+                    return wins
+            except (OSError, RuntimeError, ValueError):
+                pass
         try:
             raw = self.shell("dumpsys", "window", "windows", timeout=8).decode("utf-8", errors="replace")
             parsed = parse_android_windows(raw)
@@ -1929,12 +2052,22 @@ class MobileDriver:
         if self.target == "android" and self.a11y_daemon is not None:
             t_start = time.monotonic()
             try:
-                raw = self.a11y_daemon.snapshot(
-                    force_refresh=force_refresh,
-                    include_hidden=include_hidden,
-                    wait_idle_ms=wait_idle_ms,
-                    max_depth=max_depth,
-                )
+                daemon_scope = "active" if (scope == "active" and not window_filter) else None
+                try:
+                    raw = self.a11y_daemon.snapshot(
+                        force_refresh=force_refresh,
+                        include_hidden=include_hidden,
+                        wait_idle_ms=wait_idle_ms,
+                        max_depth=max_depth,
+                        scope=daemon_scope,
+                    )
+                except TypeError:
+                    raw = self.a11y_daemon.snapshot(
+                        force_refresh=force_refresh,
+                        include_hidden=include_hidden,
+                        wait_idle_ms=wait_idle_ms,
+                        max_depth=max_depth,
+                    )
                 effective_filter = None if scope == "all" else window_filter
                 parsed = parse_daemon_tree(
                     raw,
@@ -2247,12 +2380,30 @@ class MobileDriver:
             self.simctl("install", artifact, timeout=45)
         return {"id": identifier}
 
+    def _android_app_pid(self, identifier):
+        """Lightweight PID lookup without running dumpsys meminfo/cpuinfo/exit-info."""
+        try:
+            out = self.shell("pidof", identifier, timeout=4).decode("utf-8", errors="replace").strip()
+            for tok in out.split():
+                if tok.isdigit():
+                    return int(tok)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        try:
+            ps_out = self.shell("ps", "-A", timeout=5).decode("utf-8", errors="replace")
+            for line in ps_out.splitlines():
+                cols = line.split()
+                if len(cols) >= 9 and cols[-1] == identifier and cols[1].isdigit():
+                    return int(cols[1])
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        return None
+
     def _android_app_status(self, identifier):
-        from process_metrics import android_metrics
-        metrics = android_metrics(self.shell, identifier)
-        pid = metrics.get("pid")
+        pid = self._android_app_pid(identifier)
+        running = pid is not None
         foreground = False
-        if pid is not None:
+        if running:
             try:
                 acts = self.shell("dumpsys", "activity", "activities", timeout=5).decode("utf-8", errors="replace")
                 foreground = bool(re.search(
@@ -2260,8 +2411,8 @@ class MobileDriver:
                 ))
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
-        state = "not_running" if not metrics["running"] else ("foreground" if foreground else "background")
-        return {"id": identifier, "running": metrics["running"], "pid": pid,
+        state = "not_running" if not running else ("foreground" if foreground else "background")
+        return {"id": identifier, "running": running, "pid": pid,
                 "foreground": foreground, "state": state}
 
     def _android_wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=200):
@@ -2502,11 +2653,21 @@ class MobileDriver:
             return android_wireless_pair(params["address"], params["code"])
         if command == "device.reconnect":
             return android_reconnect(params.get("device_id") or (self.legacy.adb[-1] if self.legacy else None))
-        if self.target == "android" and command not in (
+        daemon_self_invalidating = (
+            self.a11y_daemon is not None
+            and command in (
+                "pointer.click", "pointer.double_tap", "pointer.long_press",
+                "pointer.drag", "pointer.swipe", "pointer.scroll",
+                "keyboard.press", "text.insert", "text.replace", "text.clear",
+            )
+        )
+        if self.target == "android" and not daemon_self_invalidating and command not in (
             "tree.snapshot", "device.info", "ui.windows", "ui.active_window", "ui.active_application",
             "keyboard.visible", "clipboard.get", "app.status", "app.metrics",
         ):
             self.invalidate_a11y_cache()
+        if command in ("device.rotate", "device.orientation", "device.configure"):
+            self._cached_screen_size = None
         if command == "text.insert":
             return self._text(params)
         if command == "text.replace":

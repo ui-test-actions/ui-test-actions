@@ -70,7 +70,7 @@ class Android:
         except Exception:
             return None
 
-    def _wire_shell(self, command, *, timeout=20.0):
+    def _wire_shell(self, command, *, timeout=20.0, raise_on_nonzero=False):
         if output is not _DEFAULT_OUTPUT or len(self.adb) < 3 or self.adb[0] != "adb":
             return None
         try:
@@ -78,6 +78,12 @@ class Android:
             rc, stdout, _ = adb_wire.shell_v2(self.adb[-1], command, timeout=timeout)
             if rc == 0:
                 return stdout
+            if raise_on_nonzero:
+                raise RuntimeError(f"adb shell failed with status {rc}")
+            return None
+        except RuntimeError:
+            if raise_on_nonzero:
+                raise
             return None
         except Exception:
             return None
@@ -148,7 +154,8 @@ class Android:
     def pointer(self, kind, points, duration):
         coords = " ".join(str(value) for point in points for value in point)
         command = f"tap {coords}" if kind == "click" else f"swipe {coords} {round(duration * 1000)}"
-        if self._wire_shell(f"input {command}") is not None:
+        # Do not silently replay a mutating tap/swipe via CLI if adb_wire actually ran it and got rc != 0.
+        if self._wire_shell(f"input {command}", raise_on_nonzero=True) is not None:
             return
         output(*self.adb, "shell", f"input {command}")
 
