@@ -65,13 +65,16 @@ def download_tunnel(work):
     if _file_sha256(download) != digest:
         raise RuntimeError("cloudflared download checksum mismatch")
     if cached_asset is not None and not reused:
+        tmp_cache = cached_asset.with_name(f".{cached_asset.name}.{os.getpid()}.tmp")
         try:
             cached_asset.parent.mkdir(parents=True, exist_ok=True)
-            tmp_cache = cached_asset.with_name(f".{cached_asset.name}.{os.getpid()}.tmp")
             shutil.copy2(download, tmp_cache)
             os.replace(tmp_cache, cached_asset)
         except OSError:
-            pass
+            try:
+                tmp_cache.unlink(missing_ok=True)
+            except OSError:
+                pass
     binary = work / ("cloudflared.exe" if platform.system() == "Windows" else "cloudflared")
     if suffix.endswith(".tgz"):
         with tarfile.open(download) as archive, binary.open("wb") as destination:

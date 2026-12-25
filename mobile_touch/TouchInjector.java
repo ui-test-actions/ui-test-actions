@@ -151,6 +151,9 @@ public final class TouchInjector {
                 ys[f][p] = Float.parseFloat(pair[1]);
             }
         }
+        if (pointCount < 2) {
+            throw new IllegalArgumentException("tracks require at least 2 points");
+        }
         MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[fingers];
         MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[fingers];
         for (int f = 0; f < fingers; f++) {

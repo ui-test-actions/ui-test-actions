@@ -630,7 +630,6 @@ class DeviceLockStore:
 
     def list_reservations(self) -> list[dict]:
         results = []
-        now = _now_ms()
         for child in sorted(self.root.iterdir()):
             sp = child / "state.json"
             if not sp.is_file():

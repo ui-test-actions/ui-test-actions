@@ -135,7 +135,7 @@ class Commit1CoreEngineTests(unittest.TestCase):
         self.assertEqual(diff_full["counts"], diff_fast["counts"])
         self.assertEqual(diff_full["added"], diff_fast["added"])
         self.assertEqual(diff_full["modified"], diff_fast["modified"])
-        self.assertNotIn("_compact", diff_fast)
+        self.assertNotIn("text", diff_fast.get("_compact_internal") or {})
 
     def test_settling_mode_target_has_child_after_action_at_and_sibling_quarantine(self):
         self.assertIn("has_child", settling._RELATIONAL_SELECTOR_KEYS)
@@ -273,16 +273,30 @@ class Commit2TransportAndMcpTests(unittest.TestCase):
         srv = session_mod.Session(digest, _DummyDrv(), "linux", _DummyDrv())
         srv.size = (64, 64)
         srv.deadline = time.monotonic() + 60.0
-        srv.live.consume_ws_ticket = Mock(side_effect=AssertionError("ticket must not be consumed on 401/410"))
+        minted_ticket = srv.live.issue_ws_ticket()["ticket"]
         worker = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         worker.start()
         try:
-            # 1. Missing Upgrade header -> 426 without consuming ticket
+            # 0. Unauthenticated probe must get 401 BEFORE disclosing 409 session mismatch or 410 expiry!
+            conn0 = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+            try:
+                conn0.request(
+                    "GET",
+                    "/v2/live/ws?ticket=bad&viewer=v1",
+                    headers={"X-UI-Session-ID": "wrong-session", "Upgrade": "websocket", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="},
+                )
+                r0 = conn0.getresponse()
+                r0.read()
+                self.assertEqual(r0.status, 401)
+            finally:
+                conn0.close()
+
+            # 1. Missing Upgrade header with valid minted ticket -> 426 without consuming ticket
             conn = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             try:
                 conn.request(
                     "GET",
-                    "/v2/live/ws?ticket=t1&viewer=v1",
+                    f"/v2/live/ws?ticket={minted_ticket}&viewer=v1",
                     headers={"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="},
                 )
                 resp = conn.getresponse()
@@ -290,13 +304,14 @@ class Commit2TransportAndMcpTests(unittest.TestCase):
                 self.assertEqual(resp.status, 426)
             finally:
                 conn.close()
+            self.assertTrue(srv.live.has_ws_ticket(minted_ticket), "426 must not consume one-shot WS ticket")
 
-            # 2. Mismatched X-UI-Session-ID -> 409 without consuming ticket
+            # 2. Mismatched X-UI-Session-ID with valid minted ticket -> 409 without consuming ticket
             conn_sid = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             try:
                 conn_sid.request(
                     "GET",
-                    "/v2/live/ws?ticket=t1&viewer=v1",
+                    f"/v2/live/ws?ticket={minted_ticket}&viewer=v1",
                     headers={
                         "X-UI-Session-ID": "wrong-session",
                         "Upgrade": "websocket",
@@ -309,14 +324,15 @@ class Commit2TransportAndMcpTests(unittest.TestCase):
                 self.assertEqual(resp_sid.status, 409)
             finally:
                 conn_sid.close()
+            self.assertTrue(srv.live.has_ws_ticket(minted_ticket), "409 must not consume one-shot WS ticket")
 
-            # 3. Expired session deadline -> 410 without consuming ticket
+            # 3. Expired session deadline with valid Bearer token -> 410 without consuming ticket
             srv.deadline = time.monotonic() - 5.0
             conn2 = HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
             try:
                 conn2.request(
                     "GET",
-                    "/v2/live/ws?ticket=t1&viewer=v1",
+                    f"/v2/live/ws?ticket={minted_ticket}&viewer=v1",
                     headers={
                         "Authorization": f"Bearer {token}",
                         "Upgrade": "websocket",
@@ -330,7 +346,7 @@ class Commit2TransportAndMcpTests(unittest.TestCase):
                 self.assertEqual(resp2.status, 410)
             finally:
                 conn2.close()
-            srv.live.consume_ws_ticket.assert_not_called()
+            self.assertTrue(srv.live.has_ws_ticket(minted_ticket), "410 must not consume one-shot WS ticket")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -630,9 +646,38 @@ class Commit4AndroidAndRemoteTests(unittest.TestCase):
     def test_mobile_pointer_never_double_replays_after_wire_execution(self):
         android = object.__new__(mobile.Android)
         android.adb = ("adb", "-s", "emu-5554")
+        # Non-zero exit from adb_wire raises RuntimeError instead of replaying CLI
         with patch("adb_wire.shell_v2", return_value=(1, b"", b"failed")):
             with self.assertRaises(RuntimeError):
                 android.pointer("click", [(50, 60)], 0.0)
+        # TimeoutError after wire dispatch also raises instead of replaying CLI
+        with patch("adb_wire.shell_v2", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(RuntimeError):
+                android.pointer("click", [(50, 60)], 0.0)
+        # AdbWireUnavailable (e.g. UI_TEST_ADB_WIRE=0) cleanly falls back to CLI adb!
+        cli_calls = []
+        with patch.dict(os.environ, {"UI_TEST_ADB_WIRE": "0"}), \
+             patch.object(mobile, "output", side_effect=lambda *a, **kw: cli_calls.append(a) or b""):
+            android.pointer("click", [(50, 60)], 0.0)
+        self.assertEqual(cli_calls, [("adb", "-s", "emu-5554", "shell", "input tap 50 60")])
+
+    def test_android_a11y_daemon_clean_error_keeps_socket_and_avoids_action_outcome_unknown(self):
+        daemon = object.__new__(mobile_driver.AndroidAccessibilityDaemon)
+        daemon.token = "tok"
+        daemon.enabled = True
+        daemon.device = "emu-5554"
+        daemon._proc = Mock(poll=lambda: None)
+        disconnected = [False]
+        daemon._disconnect = lambda: disconnected.__setitem__(0, True)
+        daemon._sock = Mock()
+        daemon._wfile = Mock()
+        daemon._rfile = Mock(readline=lambda _cap: b'{"ok":false,"error":"unknown_key"}\n')
+        # Clean {"ok":false} from healthy daemon must raise RuntimeError (NOT CommandError action_outcome_unknown)
+        # and must NOT tear down the healthy socket!
+        with self.assertRaises(RuntimeError) as ctx:
+            daemon._send("key name=KEYCODE_BAD", timeout=2.0)
+        self.assertIn("unknown_key", str(ctx.exception))
+        self.assertFalse(disconnected[0], "healthy daemon JSON error must not disconnect socket")
 
     def test_android_a11y_daemon_io_lock_serializes_concurrent_requests(self):
         daemon = object.__new__(mobile_driver.AndroidAccessibilityDaemon)

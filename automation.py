@@ -238,15 +238,16 @@ class Automation:
 
     def busy_details(self):
         """What holds the session lock, for `session_busy` replies and health (#50)."""
-        details = {}
-        if self.active_action_id is not None:
-            details["active_action_id"] = self.active_action_id
-        if self.active_command is not None:
-            details["active_command"] = self.active_command
-        started = self.active_started
-        if started is not None:
-            details["running_ms"] = round((time.monotonic() - started) * 1000)
-        return details
+        with self._state_lock:
+            details = {}
+            if self.active_action_id is not None:
+                details["active_action_id"] = self.active_action_id
+            if self.active_command is not None:
+                details["active_command"] = self.active_command
+            started = self.active_started
+            if started is not None:
+                details["running_ms"] = round((time.monotonic() - started) * 1000)
+            return details
 
     def action_status(self, request_id):
         with self._state_lock:
@@ -255,7 +256,7 @@ class Automation:
                 entry = self.step_ledger.get(request_id)
             if entry is None:
                 return None
-            out = dict(entry)
+            out = {k: v for k, v in entry.items() if k != "_fingerprint"}
             if isinstance(out.get("steps"), list):
                 out["steps"] = [dict(s) if isinstance(s, dict) else s for s in out["steps"]]
             return out
@@ -331,10 +332,11 @@ class Automation:
                 {"step_id": step_ids[i], "index": i, "command": commands[i][0], "state": "pending", "ok": None}
                 for i in range(len(commands))
             ]
-        self._record_ledger(request_id, ledger_entry)
-        self.active_action_id = request_id
-        self.active_command = "batch" if batch else commands[0][0]
-        self.active_started = time.monotonic()
+        with self._state_lock:
+            self._record_ledger(request_id, ledger_entry)
+            self.active_action_id = request_id
+            self.active_command = "batch" if batch else commands[0][0]
+            self.active_started = time.monotonic()
 
         output = []
         batch_deadline = time.monotonic() + batch_timeout_s
@@ -357,15 +359,17 @@ class Automation:
                         step_out = {"step_id": sid, "command": name, "ok": True,
                                     "replayed": True, "result": prior.get("result", {})}
                         output.append(step_out)
-                        ledger_entry["steps"][idx].update(state="succeeded", ok=True, replayed=True,
-                                                          duration_ms=0.0)
-                        ledger_entry["completed"] = sum(1 for s in output if s["ok"])
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="succeeded", ok=True, replayed=True,
+                                                              duration_ms=0.0)
+                            ledger_entry["completed"] = sum(1 for s in output if s["ok"])
                         continue
 
                 started = time.monotonic()
                 count = len(output)
                 if batch:
-                    ledger_entry["steps"][idx]["state"] = "running"
+                    with self._state_lock:
+                        ledger_entry["steps"][idx]["state"] = "running"
                 try:
                     self.check_live()
                     guard = getattr(self.session, "guard_accessibility_alert", None)
@@ -500,9 +504,10 @@ class Automation:
                     state="outcome_unknown", ok=False, finished_at=_utc_now(),
                     duration_ms=round((time.monotonic() - exec_started) * 1000, 3),
                 )
-            self.active_action_id = None
-            self.active_command = None
-            self.active_started = None
+            with self._state_lock:
+                self.active_action_id = None
+                self.active_command = None
+                self.active_started = None
             raise
         finally:
             if batch:
@@ -1001,6 +1006,7 @@ class Automation:
         if name not in _READ_ONLY_COMMANDS:
             self.snapshot = None
             self.history.expire_refs()
+            self._last_verified_desktop_tree = None
         result = self.driver.execute(name, exec_params)
         if name not in _READ_ONLY_COMMANDS:
             self._last_ui_transition_at = time.monotonic()
@@ -2438,6 +2444,7 @@ class Automation:
 
         Password fields, values at the tree's read limit and trees without a focused editable answer None.
         """
+        self._last_verified_desktop_tree = None
         try:
             tree = self.capture_tree(force_refresh=True, _record_history=False)
         except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):

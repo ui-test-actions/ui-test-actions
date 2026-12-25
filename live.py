@@ -461,6 +461,14 @@ class LiveStream:
             self._ws_tickets[ticket] = now + WS_TICKET_TTL_S
         return {"ticket": ticket, "ttl_s": int(WS_TICKET_TTL_S)}
 
+    def has_ws_ticket(self, ticket):
+        if not isinstance(ticket, str) or len(ticket) != 64:
+            return False
+        now = time.monotonic()
+        with self.cond:
+            exp = self._ws_tickets.get(ticket)
+        return exp is not None and exp > now
+
     def consume_ws_ticket(self, ticket):
         if not isinstance(ticket, str) or len(ticket) != 64:
             return False
@@ -637,10 +645,17 @@ class LiveStream:
                         except (OSError, ValueError):
                             return
                     continue
-                data = self.next_frame(
-                    viewer, after=last_sent_seq, edge=cur_edge, fps=cur_fps,
-                    wait_ms=1000, delta=delta, tiles=tiles, codec=codec,
-                )
+                try:
+                    data = self.next_frame(
+                        viewer, after=last_sent_seq, edge=cur_edge, fps=cur_fps,
+                        wait_ms=1000, delta=delta, tiles=tiles, codec=codec,
+                    )
+                except CommandError:
+                    try:
+                        ws_send_frame(conn, b"", opcode=0x08)
+                    except OSError:
+                        pass
+                    return
                 if data is None:
                     return
                 meta, _ = decode_frame_header(data)

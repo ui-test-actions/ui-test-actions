@@ -533,16 +533,24 @@ class AxeSimulator:
         proc = self._serve_proc
         self._serve_proc = None
         self._serve_buf = bytearray()
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             try:
                 if proc.stdin:
                     proc.stdin.close()
-                proc.wait(timeout=0.35)
+                if proc.poll() is None:
+                    proc.wait(timeout=0.35)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
-                except OSError:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
                     pass
+            finally:
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
 
     def _axe_oneshot(self, *args, timeout=14, stdin=None):
         self._last_engine = "axe_oneshot"
@@ -567,7 +575,7 @@ class AxeSimulator:
                 return served
         remaining = deadline - time.monotonic()
         if remaining <= 0.4:
-            raise subprocess.TimeoutExpired([self.binary, *args], timeout)
+            raise subprocess.TimeoutExpired([self.binary, *args], total)
         return self._axe_oneshot(*args, timeout=min(total, remaining), stdin=stdin)
 
     def _pid_map(self, *, force=False, timeout=4.0):
@@ -2102,15 +2110,15 @@ class AxeSimulator:
         return {}
 
     def close(self):
+        if getattr(self, "xctest", None) is not None:
+            try:
+                self.xctest.close()
+            except Exception:
+                pass
         if getattr(self, "sim_bridge", None) is not None:
             try:
                 self.sim_bridge.close()
             except Exception:
                 pass
-        if self._serve_proc and self._serve_proc.poll() is None:
-            try:
-                self._serve_proc.stdin.close()
-                self._serve_proc.wait(timeout=3)
-            except (OSError, subprocess.SubprocessError):
-                self._serve_proc.kill()
+        self._reset_serve()
         self.mobile.close()

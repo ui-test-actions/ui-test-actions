@@ -245,7 +245,7 @@ class _AsyncLoopThread:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return fut.result(timeout=timeout)
-        except TimeoutError:
+        except BaseException:
             fut.cancel()
             raise
 

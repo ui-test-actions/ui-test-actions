@@ -1643,14 +1643,15 @@ public static class UitaTreeWalker {
                         var inner = new StringBuilder();
                         if (cached.HasKeyboardFocus) AppendProp(inner, ref firstProp, "focused", true);
                         if (editable) AppendProp(inner, ref firstProp, "editable", true);
+                        var childEl = el;
                         if (role == "pane" && name.Length > 0) {
                             try {
                                 bool invokable = BoolProp(el, AutomationElement.IsInvokePatternAvailableProperty);
                                 if (!invokable && cached.IsKeyboardFocusable && hasBounds && bh <= 48) {
                                     if (!hasChildren) {
-                                        try { el = el.GetUpdatedCache(ChildCache); hasChildren = true; } catch {}
+                                        try { childEl = el.GetUpdatedCache(ChildCache); hasChildren = true; } catch {}
                                     }
-                                    try { invokable = (el.CachedChildren == null || el.CachedChildren.Count == 0); } catch {}
+                                    try { invokable = (childEl.CachedChildren == null || childEl.CachedChildren.Count == 0); } catch {}
                                 }
                                 if (invokable) { role = "button"; AppendProp(inner, ref firstProp, "clickable", true); }
                             } catch {}
@@ -1675,6 +1676,7 @@ public static class UitaTreeWalker {
                                 if (((WindowPattern)pat).Cached.IsModal) AppendProp(inner, ref firstProp, "modal", true);
                             }
                         } catch {}
+                        if (hasChildren) el = childEl;
                         if (!firstProp) psb.Append(",\"properties\":{").Append(inner.ToString()).Append('}');
                     }
                     AppendNodeJson(nodes, nodeId, entry.ParentId, role, name, value, enabled, visible, hasBounds, bx, by, bw, bh, null, psb.ToString());

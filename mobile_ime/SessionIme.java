@@ -117,7 +117,11 @@ public final class SessionIme extends InputMethodService {
         }
         String text = new String(Base64.decode(encoded, Base64.NO_WRAP), StandardCharsets.UTF_8);
         if ("clipboard.set".equals(operation)) {
-            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("UI test", text));
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard == null) {
+                return REJECTED;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("UI test", text));
             return OK;
         }
         if ("text.insert".equals(operation) || "text.replace".equals(operation)) {

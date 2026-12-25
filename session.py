@@ -999,18 +999,6 @@ class Handler(BaseHTTPRequestHandler):
         """Upgrade an authenticated viewer to an ACK-windowed RFC 6455 binary live stream."""
         live = self.server.live
         parsed = urlsplit(self.path)
-        session_ids = self.headers.get_all("X-UI-Session-ID", [])
-        if len(session_ids) > 1:
-            self.reply(400, {"error": {"code": "invalid_request", "message": "Provide at most one X-UI-Session-ID header."}}, close=True)
-            return
-        if session_ids and session_ids[0] != self.server.id:
-            self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}}, close=True)
-            return
-        if time.monotonic() >= self.server.deadline:
-            self.reply(410, {"ok": False, "error": {
-                "code": "session_ended", "message": "Session ended", "details": {"seconds_remaining": 0},
-            }}, close=True)
-            return
         auth_headers = self.headers.get_all("Authorization", [])
         if len(auth_headers) > 1:
             self.reply(401, {"error": "Bearer token required"}, close=True)
@@ -1021,19 +1009,37 @@ class Handler(BaseHTTPRequestHandler):
             if scheme.lower() == "bearer" and re.fullmatch(r"[0-9a-f]{64}", token):
                 candidate = hashlib.sha256(token.encode("utf-8")).hexdigest()
                 authed = hmac.compare_digest(candidate, self.server.digest)
+        upgraded = False
         try:
             viewer, numbers = self.live_query(parsed.query, allow_ticket=True)
+            ticket = numbers.get("ticket", "")
+            # Verify caller auth (Bearer or valid ticket existence without consuming) BEFORE
+            # disclosing session_id match (409) or session liveness (410).
+            if not authed and not live.has_ws_ticket(ticket):
+                self.reply(401, {"error": "Unauthorized"}, close=True)
+                return
+            session_ids = self.headers.get_all("X-UI-Session-ID", [])
+            if len(session_ids) > 1:
+                self.reply(400, {"error": {"code": "invalid_request", "message": "Provide at most one X-UI-Session-ID header."}}, close=True)
+                return
+            if session_ids and session_ids[0] != self.server.id:
+                self.reply(409, {"error": {"code": "session_mismatch", "message": "The endpoint serves a different session."}}, close=True)
+                return
+            if time.monotonic() >= self.server.deadline:
+                self.reply(410, {"ok": False, "error": {
+                    "code": "session_ended", "message": "Session ended", "details": {"seconds_remaining": 0},
+                }}, close=True)
+                return
             if self.headers.get("Upgrade", "").lower() != "websocket":
                 raise CommandError("invalid_arguments", "Expected WebSocket Upgrade header.", 426)
             ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
             if not ws_key or len(ws_key) > 64:
                 raise CommandError("invalid_arguments", "Missing Sec-WebSocket-Key header.", 400)
-            if not authed:
-                ticket = numbers.get("ticket", "")
-                if not live.consume_ws_ticket(ticket):
+            live.validate(viewer, 0, numbers["edge"], numbers["fps"], 0)
+            with live.slot():
+                if not authed and not live.consume_ws_ticket(ticket):
                     self.reply(401, {"error": "Unauthorized"}, close=True)
                     return
-            with live.slot():
                 accept = ws_accept_key(ws_key)
                 response = (
                     "HTTP/1.1 101 Switching Protocols\r\n"
@@ -1043,6 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                     "\r\n"
                 ).encode("ascii")
                 self.connection.sendall(response)
+                upgraded = True
                 self.close_connection = True
                 live.serve_websocket(
                     self.connection,
@@ -1054,7 +1061,8 @@ class Handler(BaseHTTPRequestHandler):
                     codec=numbers["codec"],
                 )
         except CommandError as error:
-            self.reply(error.status, {"ok": False, "error": error_result(error)}, close=True)
+            if not upgraded:
+                self.reply(error.status, {"ok": False, "error": error_result(error)}, close=True)
 
     def live_post(self):
         if self.path == "/v2/live/ws-ticket":

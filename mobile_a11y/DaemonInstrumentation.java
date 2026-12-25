@@ -27,7 +27,6 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -1004,8 +1003,9 @@ public final class DaemonInstrumentation extends Instrumentation {
                 traverseNode(win.root, null, win.id, 0, maxDepth, includeHidden, win.active || win.focused, nodes, counter);
                 // On Android API 35/36, Compose AlertDialog / ModalBottomSheet windows can report
                 // isVisibleToUser()==false on every node in the active dialog window despite valid
-                // positive screen bounds. If an active/focused window has nodes with valid bounds
-                // inside the window and ZERO nodes reported visibleToUser, recover their visibility.
+                // positive screen bounds. If an active/focused window has ZERO nodes reporting
+                // visibleToUser (including when includeHidden==false filtered them all out),
+                // recover visibility for nodes with positive bounds inside the window.
                 if (win.active || win.focused) {
                     boolean anyVisToUser = false;
                     for (int k = startIdx; k < nodes.size(); k++) {
@@ -1013,6 +1013,9 @@ public final class DaemonInstrumentation extends Instrumentation {
                             anyVisToUser = true;
                             break;
                         }
+                    }
+                    if (!anyVisToUser && !includeHidden && nodes.size() == startIdx) {
+                        traverseNode(win.root, null, win.id, 0, maxDepth, true, true, nodes, counter);
                     }
                     if (!anyVisToUser && nodes.size() > startIdx) {
                         boolean hasWinBounds = win.bounds != null && win.bounds.width() > 0 && win.bounds.height() > 0;
@@ -1023,6 +1026,13 @@ public final class DaemonInstrumentation extends Instrumentation {
                                         new Rect(cn.left, cn.top, cn.left + cn.width, cn.top + cn.height),
                                         win.bounds)) {
                                     cn.visible = true;
+                                }
+                            }
+                        }
+                        if (!includeHidden) {
+                            for (int k = nodes.size() - 1; k >= startIdx; k--) {
+                                if (!nodes.get(k).visible) {
+                                    nodes.remove(k);
                                 }
                             }
                         }
@@ -1199,19 +1209,35 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
         if (activeRoot != null) {
             int activeWinId = activeRoot.getWindowId();
-            if (!hasActiveRoot || !seenWindowIdsWithRoot.contains(activeWinId)) {
+            String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
+            WindowEntry existing = null;
+            for (WindowEntry entry : result) {
+                if (winKey.equals(entry.id)) {
+                    existing = entry;
+                    break;
+                }
+            }
+            if (existing != null) {
+                existing.active = true;
+                existing.focused = true;
+                if (existing.root == null) {
+                    existing.root = activeRoot;
+                    if (existing.ownerApp.isEmpty() && activeRoot.getPackageName() != null) {
+                        existing.ownerApp = activeRoot.getPackageName().toString();
+                        if (existing.title.isEmpty()) {
+                            existing.title = existing.ownerApp;
+                        }
+                    }
+                } else if (Build.VERSION.SDK_INT < 33) {
+                    recycleQuietly(activeRoot);
+                }
+            } else {
                 Rect b = new Rect();
                 activeRoot.getBoundsInScreen(b);
                 String pkg = activeRoot.getPackageName() != null ? activeRoot.getPackageName().toString() : "";
-                String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
                 result.add(new WindowEntry(
                         winKey, pkg, pkg, classifyWindowType(AccessibilityWindowInfo.TYPE_APPLICATION, pkg),
                         b, result.size() + 1, true, true, false, activeRoot));
-            } else if (Build.VERSION.SDK_INT < 33) {
-                try {
-                    activeRoot.recycle();
-                } catch (Throwable ignored) {
-                }
             }
         }
         return result;
@@ -1293,7 +1319,10 @@ public final class DaemonInstrumentation extends Instrumentation {
 
             if (!password) {
                 AccessibilityNodeInfo.RangeInfo range = node.getRangeInfo();
-                if (range != null) {
+                if (range != null
+                        && Float.isFinite(range.getMin())
+                        && Float.isFinite(range.getMax())
+                        && Float.isFinite(range.getCurrent())) {
                     cn.hasRange = true;
                     cn.rangeMin = range.getMin();
                     cn.rangeMax = range.getMax();
@@ -1383,15 +1412,15 @@ public final class DaemonInstrumentation extends Instrumentation {
 
     private static final class WindowEntry {
         final String id;
-        final String title;
-        final String ownerApp;
+        String title;
+        String ownerApp;
         final String type;
         final Rect bounds;
         final int layer;
-        final boolean active;
-        final boolean focused;
+        boolean active;
+        boolean focused;
         final boolean modal;
-        final AccessibilityNodeInfo root;
+        AccessibilityNodeInfo root;
 
         WindowEntry(String id, String title, String ownerApp, String type, Rect bounds,
                     int layer, boolean active, boolean focused, boolean modal, AccessibilityNodeInfo root) {

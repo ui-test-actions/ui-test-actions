@@ -493,7 +493,15 @@ class XCTestRunnerProcess:
             "-only-testing:UitaRunnerUITests/UitaXCTestRunner/testServeForever",
         ]
         self._log_file = tempfile.TemporaryFile(mode="w+b")
-        self.proc = subprocess.Popen(run_cmd, env=env, stdout=self._log_file, stderr=subprocess.STDOUT)
+        try:
+            self.proc = subprocess.Popen(run_cmd, env=env, stdout=self._log_file, stderr=subprocess.STDOUT)
+        except Exception:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+            self._log_file = None
+            raise
 
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
@@ -527,7 +535,8 @@ class XCTestRunnerProcess:
             except (OSError, subprocess.SubprocessError):
                 try:
                     self.proc.kill()
-                except OSError:
+                    self.proc.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
                     pass
         if self._log_file is not None:
             try:

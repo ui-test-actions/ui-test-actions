@@ -915,9 +915,8 @@ class AndroidAccessibilityDaemon:
                     if not raw:
                         raise ConnectionResetError("Accessibility daemon closed connection")
                     data = json.loads(raw.decode("utf-8"))
-                    if not isinstance(data, dict) or not data.get("ok"):
-                        raise RuntimeError(f"Daemon error: {data.get('error') if isinstance(data, dict) else 'invalid'}")
-                    return data
+                    if not isinstance(data, dict):
+                        raise ValueError("Accessibility daemon returned non-object JSON")
                 except (OSError, ValueError, RuntimeError) as exc:
                     last_err = exc
                     self._disconnect()
@@ -941,6 +940,11 @@ class AndroidAccessibilityDaemon:
                             restarted = True
                             continue
                     raise
+                # A well-formed {"ok": false, ...} reply came from a healthy daemon socket:
+                # do NOT disconnect the socket or misclassify clean rejections as action_outcome_unknown.
+                if not data.get("ok"):
+                    raise RuntimeError(f"Daemon error: {data.get('error') or 'invalid'}")
+                return data
         raise RuntimeError(str(last_err))
 
     def snapshot(self, *, force_refresh=False, include_hidden=True, wait_idle_ms=0, wait_quiet_ms=80, max_depth=48,
@@ -1060,7 +1064,8 @@ class AndroidAccessibilityDaemon:
             except (OSError, subprocess.SubprocessError):
                 try:
                     self.proc.kill()
-                except OSError:
+                    self.proc.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
                     pass
         if self.local_port is not None:
             try:
@@ -1784,8 +1789,9 @@ class MobileDriver:
             target_rid = params.get("_target_resource_id")
             target_bounds = _normalize_target_bounds(params.get("_target_bounds"))
             has_target = bool(target_rid) or target_bounds is not None
+            prefer_ime_sensitive = bool(params.get("_sensitive")) and self.ime is not None
             verify = has_target and not params.get("_sensitive") and params.get("verify_text", True) is not False
-            if self._try_daemon_set_text(
+            if not prefer_ime_sensitive and self._try_daemon_set_text(
                 "",
                 replace=True,
                 target_rid=target_rid,
@@ -1794,12 +1800,15 @@ class MobileDriver:
                 verify=verify,
             ):
                 return {"cleared": True, "method": "a11y_daemon"}
-            if self.ime:
-                self.ime.execute("text.clear")
+            try:
+                if self.ime:
+                    self.ime.execute("text.clear")
+                    return {"cleared": True}
+                self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+                self.shell("input", "keyevent", "KEYCODE_DEL")
                 return {"cleared": True}
-            self.shell("input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
-            self.shell("input", "keyevent", "KEYCODE_DEL")
-            return {"cleared": True}
+            finally:
+                self.invalidate_a11y_cache()
         self._require_simulator_focus()
         self.legacy.gui.hotkey("command", "a")
         self.legacy.gui.press("backspace")
@@ -2653,6 +2662,12 @@ class MobileDriver:
             return android_wireless_pair(params["address"], params["code"])
         if command == "device.reconnect":
             return android_reconnect(params.get("device_id") or (self.legacy.adb[-1] if self.legacy else None))
+        read_only_cmd = command in (
+            "tree.snapshot", "device.info", "ui.windows", "ui.active_window", "ui.active_application",
+            "keyboard.visible", "clipboard.get", "app.status", "app.metrics",
+        )
+        if self.target == "android" and not read_only_cmd:
+            self._windows_cache = (0.0, None)
         daemon_self_invalidating = (
             self.a11y_daemon is not None
             and command in (
@@ -2660,11 +2675,10 @@ class MobileDriver:
                 "pointer.drag", "pointer.swipe", "pointer.scroll",
                 "keyboard.press", "text.insert", "text.replace", "text.clear",
             )
+            and not (command == "pointer.drag" and params.get("points"))
+            and not (command in ("text.insert", "text.replace", "text.clear") and params.get("_sensitive") and self.ime is not None)
         )
-        if self.target == "android" and not daemon_self_invalidating and command not in (
-            "tree.snapshot", "device.info", "ui.windows", "ui.active_window", "ui.active_application",
-            "keyboard.visible", "clipboard.get", "app.status", "app.metrics",
-        ):
+        if self.target == "android" and not daemon_self_invalidating and not read_only_cmd:
             self.invalidate_a11y_cache()
         if command in ("device.rotate", "device.orientation", "device.configure"):
             self._cached_screen_size = None

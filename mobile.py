@@ -73,13 +73,19 @@ class Android:
     def _wire_shell(self, command, *, timeout=20.0, raise_on_nonzero=False):
         if output is not _DEFAULT_OUTPUT or len(self.adb) < 3 or self.adb[0] != "adb":
             return None
+        import adb_wire
         try:
-            import adb_wire
             rc, stdout, _ = adb_wire.shell_v2(self.adb[-1], command, timeout=timeout)
             if rc == 0:
                 return stdout
             if raise_on_nonzero:
                 raise RuntimeError(f"adb shell failed with status {rc}")
+            return None
+        except adb_wire.AdbWireUnavailable:
+            return None
+        except TimeoutError:
+            if raise_on_nonzero:
+                raise RuntimeError("adb shell timed out; outcome unknown") from None
             return None
         except RuntimeError:
             if raise_on_nonzero:

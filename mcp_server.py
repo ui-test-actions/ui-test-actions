@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -135,16 +136,6 @@ class MCP:
         self.phase = "new"
         self.dashboard = None
         self.dashboard_lock = threading.Lock()
-        self._device_locks = {}
-        self._device_locks_guard = threading.Lock()
-
-    def _device_lock(self, key):
-        with self._device_locks_guard:
-            lock = self._device_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._device_locks[key] = lock
-            return lock
 
     def watch_link(self, device_name):
         """Start the loopback dashboard once per MCP process. Session tokens stay in this process."""
@@ -296,8 +287,11 @@ class MCP:
 
     def serve(self, source, sink):
         sink_lock = threading.Lock()
-        device_futures = {}
-        all_futures = []
+        queue_lock = threading.Lock()
+        done_cond = threading.Condition(queue_lock)
+        device_queues = {}
+        active_devices = set()
+        in_flight = [0]
 
         def _write(obj):
             if obj is None:
@@ -307,13 +301,36 @@ class MCP:
                 sink.write(encoded)
                 sink.flush()
 
-        def _run_tool_call(message, prev_future):
-            if prev_future is not None:
-                try:
-                    prev_future.result()
-                except BaseException:
-                    pass
-            _write(self.request(message))
+        def _drain_device(dev_key):
+            try:
+                while True:
+                    with queue_lock:
+                        q = device_queues.get(dev_key)
+                        if not q:
+                            device_queues.pop(dev_key, None)
+                            active_devices.discard(dev_key)
+                            done_cond.notify_all()
+                            return
+                        message = q.popleft()
+                    try:
+                        _write(self.request(message))
+                    finally:
+                        with queue_lock:
+                            in_flight[0] -= 1
+                            done_cond.notify_all()
+            except BaseException:
+                with queue_lock:
+                    q = device_queues.pop(dev_key, None)
+                    if q:
+                        in_flight[0] -= len(q)
+                    active_devices.discard(dev_key)
+                    done_cond.notify_all()
+                raise
+
+        def _wait_all_drained():
+            with queue_lock:
+                while in_flight[0] > 0 or active_devices:
+                    done_cond.wait(timeout=0.5)
 
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix="uita-mcp") as pool:
             while line := source.readline(MAX_REQUEST + 1):
@@ -327,26 +344,36 @@ class MCP:
                 except (ValueError, RecursionError):
                     _write(self.error(None, -32700, "Parse error"))
                     continue
-                is_async_tool = (
+                params = message.get("params") if isinstance(message, dict) else None
+                args = params.get("arguments") if isinstance(params, dict) else None
+                dev_key = args.get("device") if isinstance(args, dict) and isinstance(args.get("device"), str) and args.get("device") else None
+                is_async_device_tool = (
                     self.phase == "ready"
                     and isinstance(message, dict)
                     and message.get("jsonrpc") == "2.0"
                     and message.get("method") == "tools/call"
                     and "id" in message
                     and type(message.get("id")) in (int, str)
-                    and isinstance(message.get("params", {}), dict)
+                    and dev_key is not None
                 )
-                if is_async_tool:
-                    args = message.get("params", {}).get("arguments")
-                    dev_key = args.get("device") if isinstance(args, dict) and isinstance(args.get("device"), str) else "__global__"
-                    prev = device_futures.get(dev_key)
-                    fut = pool.submit(_run_tool_call, message, prev)
-                    device_futures[dev_key] = fut
-                    all_futures.append(fut)
+                if is_async_device_tool:
+                    with queue_lock:
+                        q = device_queues.get(dev_key)
+                        if q is None:
+                            q = deque()
+                            device_queues[dev_key] = q
+                        q.append(message)
+                        in_flight[0] += 1
+                        if dev_key not in active_devices:
+                            active_devices.add(dev_key)
+                            pool.submit(_drain_device, dev_key)
                 else:
+                    # Global/multi-device calls (e.g. ui_coordinate, ui_devices) wait for
+                    # pending per-device actions to finish so they never race on shared seats.
+                    if isinstance(message, dict) and message.get("method") == "tools/call":
+                        _wait_all_drained()
                     _write(self.request(message))
-            for fut in all_futures:
-                fut.result()
+            _wait_all_drained()
 
 
 def main():
