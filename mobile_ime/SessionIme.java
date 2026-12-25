@@ -76,8 +76,15 @@ public final class SessionIme extends InputMethodService {
         }
         if ("clipboard.get".equals(operation)) {
             ClipboardManager clipboard = getSystemService(ClipboardManager.class);
-            ClipData clip = clipboard.getPrimaryClip();
-            CharSequence text = clip == null ? "" : clip.getItemAt(0).getText();
+            ClipData clip = clipboard != null ? clipboard.getPrimaryClip() : null;
+            CharSequence text = "";
+            if (clip != null && clip.getItemCount() > 0) {
+                ClipData.Item item = clip.getItemAt(0);
+                text = item.getText();
+                if (text == null) {
+                    text = item.coerceToText(this);
+                }
+            }
             if (text == null) {
                 return REJECTED;
             }
@@ -93,6 +100,7 @@ public final class SessionIme extends InputMethodService {
             if (connection == null) {
                 return NO_FOCUS;
             }
+            connection.finishComposingText();
             if (!connection.performContextMenuAction(android.R.id.selectAll)
                     && !connection.deleteSurroundingText(100000, 100000)) {
                 return REJECTED;
@@ -109,7 +117,11 @@ public final class SessionIme extends InputMethodService {
         }
         String text = new String(Base64.decode(encoded, Base64.NO_WRAP), StandardCharsets.UTF_8);
         if ("clipboard.set".equals(operation)) {
-            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("UI test", text));
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard == null) {
+                return REJECTED;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("UI test", text));
             return OK;
         }
         if ("text.insert".equals(operation) || "text.replace".equals(operation)) {
@@ -117,9 +129,12 @@ public final class SessionIme extends InputMethodService {
             if (connection == null) {
                 return NO_FOCUS;
             }
-            if ("text.replace".equals(operation) && !connection.performContextMenuAction(android.R.id.selectAll)
-                    && !connection.deleteSurroundingText(100000, 100000)) {
-                return REJECTED;
+            if ("text.replace".equals(operation)) {
+                connection.finishComposingText();
+                if (!connection.performContextMenuAction(android.R.id.selectAll)
+                        && !connection.deleteSurroundingText(100000, 100000)) {
+                    return REJECTED;
+                }
             }
             return connection.commitText(text, 1) ? OK : REJECTED;
         }

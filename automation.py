@@ -2,6 +2,7 @@
 
 import base64
 from collections import OrderedDict, deque
+import copy
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -10,6 +11,7 @@ import logging
 from pathlib import Path
 import secrets
 import subprocess
+import threading
 import time
 
 from contract import BATCH_REQUEST, COMMANDS, OPERATION_REQUEST, CommandError, validate, validate_operation
@@ -126,12 +128,15 @@ class Automation:
         self.trace = InteractionTrace(session)
         self.timings = deque(maxlen=256)
         self.snapshot_timings = deque(maxlen=256)
+        self._state_lock = threading.RLock()
         self.replies = OrderedDict()
         self.ledger = OrderedDict()
         self.step_ledger = OrderedDict()
         self.request_hashes = {}
         self.baselines = OrderedDict()
         self.snapshot = None
+        self._index_cache = None
+        self._last_verified_desktop_tree = None
         self.history = SnapshotHistory(max_entries=8)
         self.isolation_store = isolation_store
         self.isolation_lease = isolation_lease
@@ -204,29 +209,57 @@ class Automation:
     def _record_ledger(self, request_id, entry):
         if not request_id:
             return
-        self.ledger[request_id] = entry
-        self.ledger.move_to_end(request_id)
-        while len(self.ledger) > LEDGER_SIZE:
-            self.ledger.popitem(last=False)
+        with self._state_lock:
+            self.ledger[request_id] = entry
+            self.ledger.move_to_end(request_id)
+            while len(self.ledger) > LEDGER_SIZE:
+                self.ledger.popitem(last=False)
+            self._prune_old_ledger_payloads_locked()
+
+    def _prune_old_ledger_payloads_locked(self):
+        """Retain full result bodies for the newest CACHE_SIZE ledger entries and compact older ones."""
+        overflow = len(self.ledger) - CACHE_SIZE
+        if overflow <= 0:
+            return
+        for idx, entry in enumerate(self.ledger.values()):
+            if idx >= overflow:
+                break
+            if entry.get("state") == "running":
+                continue
+            if "result" in entry:
+                entry.pop("result", None)
+                entry["result_pruned"] = True
+            steps = entry.get("steps")
+            if isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, dict) and "result" in step:
+                        step.pop("result", None)
+                        step["result_pruned"] = True
 
     def busy_details(self):
         """What holds the session lock, for `session_busy` replies and health (#50)."""
-        details = {}
-        if self.active_action_id is not None:
-            details["active_action_id"] = self.active_action_id
-        if self.active_command is not None:
-            details["active_command"] = self.active_command
-        started = self.active_started
-        if started is not None:
-            details["running_ms"] = round((time.monotonic() - started) * 1000)
-        return details
+        with self._state_lock:
+            details = {}
+            if self.active_action_id is not None:
+                details["active_action_id"] = self.active_action_id
+            if self.active_command is not None:
+                details["active_command"] = self.active_command
+            started = self.active_started
+            if started is not None:
+                details["running_ms"] = round((time.monotonic() - started) * 1000)
+            return details
 
     def action_status(self, request_id):
-        if request_id in self.ledger:
-            return dict(self.ledger[request_id])
-        if request_id in self.step_ledger:
-            return dict(self.step_ledger[request_id])
-        return None
+        with self._state_lock:
+            entry = self.ledger.get(request_id)
+            if entry is None:
+                entry = self.step_ledger.get(request_id)
+            if entry is None:
+                return None
+            out = {k: v for k, v in entry.items() if k != "_fingerprint"}
+            if isinstance(out.get("steps"), list):
+                out["steps"] = [dict(s) if isinstance(s, dict) else s for s in out["steps"]]
+            return out
 
     def _fingerprint(self, batch, payload):
         return hashlib.sha256(json.dumps(
@@ -299,10 +332,11 @@ class Automation:
                 {"step_id": step_ids[i], "index": i, "command": commands[i][0], "state": "pending", "ok": None}
                 for i in range(len(commands))
             ]
-        self._record_ledger(request_id, ledger_entry)
-        self.active_action_id = request_id
-        self.active_command = "batch" if batch else commands[0][0]
-        self.active_started = time.monotonic()
+        with self._state_lock:
+            self._record_ledger(request_id, ledger_entry)
+            self.active_action_id = request_id
+            self.active_command = "batch" if batch else commands[0][0]
+            self.active_started = time.monotonic()
 
         output = []
         batch_deadline = time.monotonic() + batch_timeout_s
@@ -325,15 +359,17 @@ class Automation:
                         step_out = {"step_id": sid, "command": name, "ok": True,
                                     "replayed": True, "result": prior.get("result", {})}
                         output.append(step_out)
-                        ledger_entry["steps"][idx].update(state="succeeded", ok=True, replayed=True,
-                                                          duration_ms=0.0)
-                        ledger_entry["completed"] = sum(1 for s in output if s["ok"])
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="succeeded", ok=True, replayed=True,
+                                                              duration_ms=0.0)
+                            ledger_entry["completed"] = sum(1 for s in output if s["ok"])
                         continue
 
                 started = time.monotonic()
                 count = len(output)
                 if batch:
-                    ledger_entry["steps"][idx]["state"] = "running"
+                    with self._state_lock:
+                        ledger_entry["steps"][idx]["state"] = "running"
                 try:
                     self.check_live()
                     guard = getattr(self.session, "guard_accessibility_alert", None)
@@ -352,18 +388,19 @@ class Automation:
                     step_out = {"command": name, "ok": True, "result": result}
                     if batch:
                         step_out["step_id"] = sid
-                        ledger_entry["steps"][idx].update(state="succeeded", ok=True, duration_ms=duration_ms,
-                                                          result=result)
-                        ledger_entry["completed"] = sum(1 for s in output if s["ok"]) + 1
-                        if explicit_sid:
-                            step_fp = self._fingerprint(False, {"command": name, "params": params})
-                            self.step_ledger[explicit_sid] = {
-                                "step_id": explicit_sid, "request_id": explicit_sid, "command": name,
-                                "state": "succeeded", "ok": True, "result": result,
-                                "duration_ms": duration_ms, "_fingerprint": step_fp,
-                            }
-                            while len(self.step_ledger) > LEDGER_SIZE:
-                                self.step_ledger.popitem(last=False)
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="succeeded", ok=True, duration_ms=duration_ms,
+                                                              result=result)
+                            ledger_entry["completed"] = sum(1 for s in output if s["ok"]) + 1
+                            if explicit_sid:
+                                step_fp = self._fingerprint(False, {"command": name, "params": params})
+                                self.step_ledger[explicit_sid] = {
+                                    "step_id": explicit_sid, "request_id": explicit_sid, "command": name,
+                                    "state": "succeeded", "ok": True, "result": result,
+                                    "duration_ms": duration_ms, "_fingerprint": step_fp,
+                                }
+                                while len(self.step_ledger) > LEDGER_SIZE:
+                                    self.step_ledger.popitem(last=False)
                     output.append(step_out)
                 except CommandError as error:
                     status = error.status
@@ -375,13 +412,15 @@ class Automation:
                     step_out = {"command": name, "ok": False, "error": err_obj}
                     if batch:
                         step_out["step_id"] = sid
-                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
-                                                          error=err_obj)
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                              error=err_obj)
                     output.append(step_out)
                     if policy == "stop_on_error":
                         if batch:
-                            for rest in range(idx + 1, len(commands)):
-                                ledger_entry["steps"][rest]["state"] = "skipped"
+                            with self._state_lock:
+                                for rest in range(idx + 1, len(commands)):
+                                    ledger_entry["steps"][rest]["state"] = "skipped"
                         break
                 except LookupError as error:
                     if isinstance(error, (KeyError, IndexError)):
@@ -406,10 +445,15 @@ class Automation:
                     step_out = {"command": name, "ok": False, "error": err_obj}
                     if batch:
                         step_out["step_id"] = sid
-                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
-                                                          error=err_obj)
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                              error=err_obj)
                     output.append(step_out)
                     if policy == "stop_on_error":
+                        if batch:
+                            with self._state_lock:
+                                for rest in range(idx + 1, len(commands)):
+                                    ledger_entry["steps"][rest]["state"] = "skipped"
                         break
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     # Distinguish JSON decode failures (subclass of ValueError!) from bad arguments.
@@ -436,10 +480,15 @@ class Automation:
                     step_out = {"command": name, "ok": False, "error": err_obj}
                     if batch:
                         step_out["step_id"] = sid
-                        ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
-                                                          error=err_obj)
+                        with self._state_lock:
+                            ledger_entry["steps"][idx].update(state="failed", ok=False, duration_ms=duration_ms,
+                                                              error=err_obj)
                     output.append(step_out)
                     if policy == "stop_on_error":
+                        if batch:
+                            with self._state_lock:
+                                for rest in range(idx + 1, len(commands)):
+                                    ledger_entry["steps"][rest]["state"] = "skipped"
                         break
                 finally:
                     if batch and name not in _BATCH_TREE_SAFE_COMMANDS and getattr(self, "_batch_tree_cache", None) is not None:
@@ -450,13 +499,15 @@ class Automation:
                                              "ok": output[-1]["ok"]})
             status = 200 if first_error_status is None else first_error_status
         except BaseException:
-            ledger_entry.update(
-                state="outcome_unknown", ok=False, finished_at=_utc_now(),
-                duration_ms=round((time.monotonic() - exec_started) * 1000, 3),
-            )
-            self.active_action_id = None
-            self.active_command = None
-            self.active_started = None
+            with self._state_lock:
+                ledger_entry.update(
+                    state="outcome_unknown", ok=False, finished_at=_utc_now(),
+                    duration_ms=round((time.monotonic() - exec_started) * 1000, 3),
+                )
+            with self._state_lock:
+                self.active_action_id = None
+                self.active_command = None
+                self.active_started = None
             raise
         finally:
             if batch:
@@ -479,26 +530,28 @@ class Automation:
         self._last_encoded_reply = (reply, encoded_reply)
 
         total_ms = round((time.monotonic() - exec_started) * 1000, 3)
-        ledger_entry.update(
-            state="succeeded" if status == 200 else "failed",
-            ok=(status == 200),
-            http_status=status,
-            finished_at=_utc_now(),
-            duration_ms=total_ms,
-        )
-        if not batch:
-            if output[0]["ok"]:
-                ledger_entry["result"] = output[0]["result"]
-            else:
-                ledger_entry["error"] = output[0]["error"]
-        self.active_action_id = None
-        self.active_command = None
-        self.active_started = None
-        if request_id is not None:
-            self.last_action_id = request_id
-            self.replies[request_id] = (status, reply)
-            if len(self.replies) > CACHE_SIZE:
-                self.replies.popitem(last=False)
+        with self._state_lock:
+            ledger_entry.update(
+                state="succeeded" if status == 200 else "failed",
+                ok=(status == 200),
+                http_status=status,
+                finished_at=_utc_now(),
+                duration_ms=total_ms,
+            )
+            if not batch:
+                if output[0]["ok"]:
+                    ledger_entry["result"] = output[0]["result"]
+                else:
+                    ledger_entry["error"] = output[0]["error"]
+            self._prune_old_ledger_payloads_locked()
+            self.active_action_id = None
+            self.active_command = None
+            self.active_started = None
+            if request_id is not None:
+                self.last_action_id = request_id
+                self.replies[request_id] = (status, reply)
+                if len(self.replies) > CACHE_SIZE:
+                    self.replies.popitem(last=False)
         return status, reply
 
     def dispatch_top_level(self, name, params, *, request_id=None):
@@ -523,6 +576,7 @@ class Automation:
 
         def _run_inner():
             res = self.dispatch(name, clean_params)
+            action_finished_at = time.monotonic() if is_mutating else None
             if not post_opts or not isinstance(res, dict):
                 return res
             out = dict(res)
@@ -535,6 +589,7 @@ class Automation:
                         mode=settle_mode,
                         quiet_ms=post_opts.get("settle_quiet_ms"),
                         timeout_ms=post_opts.get("settle_timeout_ms"),
+                        after_action_at=action_finished_at,
                     )
                     settled_snap = st.pop("snapshot", None)
                     out["settle"] = st
@@ -563,7 +618,7 @@ class Automation:
                         settled_snap = self.capture_tree(format=ret_snap)
                         out["snapshot"] = settled_snap
                     elif ret_snap == "full":
-                        out["snapshot"] = settled_snap
+                        out["snapshot"] = self._record_full_snapshot_history(settled_snap)
                     else:
                         compact = self._format_snapshot_output(settled_snap, fmt=ret_snap)
                         out["snapshot"] = compact
@@ -579,13 +634,15 @@ class Automation:
             return out
 
         if is_mutating:
-            if self.local_takeover.get("active") and not self.isolation_lease:
+            with self._state_lock:
+                takeover_snapshot = dict(self.local_takeover)
+            if takeover_snapshot.get("active") and not self.isolation_lease:
                 raise CommandError(
                     "human_takeover_active",
                     "Mutations are paused while Human Takeover is active.",
                     423,
-                    details={"hold_id": self.local_takeover.get("hold_id"),
-                             "reason": self.local_takeover.get("reason"), "dispatched": "no"},
+                    details={"hold_id": takeover_snapshot.get("hold_id"),
+                             "reason": takeover_snapshot.get("reason"), "dispatched": "no"},
                 )
             isolated_key = getattr(self.session, "isolated_device_key", None)
             if isinstance(isolated_key, str) and isolated_key:
@@ -620,9 +677,10 @@ class Automation:
             return self.driver.mobile.native_settle_status
         return None
 
-    def _settle_ui(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None):
+    def _settle_ui(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None,
+                   after_action_at=None):
         def _capture():
-            return self.capture_tree(force_refresh=True, _settle_poll=True)
+            return self.observe_live_tree(force_refresh=True, _settle_poll=True)
 
         res = settle_ui(
             _capture,
@@ -634,6 +692,7 @@ class Automation:
             native_status_fn=self._native_status_fn(),
             check_live_fn=self.check_live,
             baseline_snapshot=self.snapshot,
+            after_action_at=after_action_at,
         )
         return res
 
@@ -647,10 +706,10 @@ class Automation:
                 prev_lim = prev_entry["raw"].get("_requested_limit")
                 if isinstance(prev_lim, int) and 1 <= prev_lim <= TREE_LIMIT:
                     base_limit = prev_lim
-            raw_snapshot = self.capture_tree(
+            raw_snapshot = self.observe_live_tree(
                 limit=base_limit,
                 window_id=window_id, scope=scope, include_hidden=include_hidden,
-                force_refresh=force_refresh, _record_history=False,
+                force_refresh=force_refresh,
             )
         next_gen = self.history.next_generation()
         vp = self.session.size if self.session.size != (0, 0) else None
@@ -663,6 +722,7 @@ class Automation:
             bounds_tolerance=bounds_tolerance,
             full_recovery_ratio=full_recovery_ratio,
             target=self.session.target,
+            include_compact=False,
         )
         compact_internal = result.pop("_compact_internal", None)
         if result["mode"] == "full_recovery":
@@ -675,7 +735,32 @@ class Automation:
         self.snapshot = raw_snapshot
         return result
 
-    def _format_snapshot_output(self, raw_snapshot, *, fmt="compact", **kwargs):
+    def _record_full_snapshot_history(self, raw_snapshot):
+        prev = self.history.latest()
+        vp = self.session.size if self.session.size != (0, 0) else None
+        gen = raw_snapshot.get("generation") or self.history.next_generation()
+        raw_snapshot["generation"] = gen
+        prior_map = None
+        next_counter = 1
+        if prev is not None and prev.get("viewport") == vp:
+            prior_map = prev.get("identity_to_ref")
+            next_counter = prev.get("next_ref_counter", 1)
+        compact = build_compact_snapshot(
+            raw_snapshot,
+            mode="compact",
+            visible_only=False,
+            generation=gen,
+            prior_ref_map=prior_map,
+            next_ref_counter=next_counter,
+            viewport=vp,
+            target=self.session.target,
+            refs_only=True,
+        )
+        self.history.record(raw_snapshot, compact, viewport=vp)
+        self.snapshot = raw_snapshot
+        return {k: v for k, v in raw_snapshot.items() if not k.startswith("_")}
+
+    def _format_snapshot_output(self, raw_snapshot, *, fmt="compact", record_history=True, **kwargs):
         prev = self.history.latest()
         vp = self.session.size if self.session.size != (0, 0) else None
         gen = raw_snapshot.get("generation") or self.history.next_generation()
@@ -689,6 +774,10 @@ class Automation:
             target=self.session.target,
             **kwargs,
         )
+        if record_history:
+            raw_snapshot["generation"] = compact["generation"]
+            self.history.record(raw_snapshot, compact, viewport=vp)
+            self.snapshot = raw_snapshot
         if raw_snapshot.get("performance"):
             compact["performance"] = raw_snapshot["performance"]
         return {k: v for k, v in compact.items() if not k.startswith("_")}
@@ -757,7 +846,7 @@ class Automation:
             snap = st.pop("snapshot", None)
             rf = params.get("return_format", "none")
             if rf == "full" and snap is not None:
-                st["snapshot"] = snap
+                st["snapshot"] = self._record_full_snapshot_history(snap)
             elif rf in ("compact", "summary") and snap is not None:
                 st["snapshot"] = self._format_snapshot_output(snap, fmt=rf)
             elif rf == "diff" and snap is not None:
@@ -832,7 +921,8 @@ class Automation:
                 ttl_ms=params.get("ttl_ms", 60000),
                 drain_timeout_ms=params.get("drain_timeout_ms", 5000),
             )
-            self.local_takeover = {"active": True, "hold_id": res["hold_id"], "reason": params.get("reason", "")}
+            with self._state_lock:
+                self.local_takeover = {"active": True, "hold_id": res["hold_id"], "reason": params.get("reason", "")}
             return res
         if name == "takeover.release":
             store = self._get_isolation_store()
@@ -841,7 +931,8 @@ class Automation:
                 res = store.human_takeover_release(dk, hold_id=params.get("hold_id"))
             except IsolationError as err:
                 raise CommandError(err.code, str(err), err.status, details=err.details) from None
-            self.local_takeover = {"active": False, "hold_id": None, "reason": ""}
+            with self._state_lock:
+                self.local_takeover = {"active": False, "hold_id": None, "reason": ""}
             return res
         if name == "takeover.status":
             store = self._get_isolation_store()
@@ -902,15 +993,27 @@ class Automation:
         if name.startswith("pointer."):
             self.check_coordinates(params)
         text_mode = self._desktop_text_mode(name, params)
-        before_field = self._read_field() if text_mode else None
+        provided_before_field = params.get("_before_field")
+        provided_node_id = params.get("_node_id")
+        if "_before_field" in params or "_node_id" in params:
+            exec_params = {k: v for k, v in params.items() if k not in ("_before_field", "_node_id")}
+        else:
+            exec_params = params
+        before_field = (
+            provided_before_field if provided_before_field is not None
+            else (self._read_field() if text_mode else None)
+        )
         if name not in _READ_ONLY_COMMANDS:
             self.snapshot = None
             self.history.expire_refs()
-        result = self.driver.execute(name, params)
+            self._last_verified_desktop_tree = None
+        result = self.driver.execute(name, exec_params)
         if name not in _READ_ONLY_COMMANDS:
             self._last_ui_transition_at = time.monotonic()
         if text_mode:
-            result = self._verify_desktop_text(text_mode, params, result, before_field)
+            result = self._verify_desktop_text(
+                text_mode, exec_params, result, before_field, node_id=provided_node_id,
+            )
         if name in ("device.rotate", "device.orientation", "device.configure"):
             self._sync_screen_size(result)
         return result
@@ -992,6 +1095,35 @@ class Automation:
                 if not (0 <= pt["x"] < width and 0 <= pt["y"] < height):
                     raise CommandError("invalid_arguments", "Gesture point must lie within the latest screen size.",
                                        details={"field": f"params.points[{idx}]", "screen": [width, height]})
+
+    def observe_live_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True,
+                          max_depth=None, force_refresh=False, wait_idle_ms=0, _settle_poll=False):
+        """Internal live-tree observation: updates self.snapshot without churning SnapshotHistory or refs."""
+        return self.capture_tree(
+            limit=limit,
+            window_id=window_id,
+            scope=scope,
+            include_hidden=include_hidden,
+            format="full",
+            max_depth=max_depth,
+            force_refresh=force_refresh,
+            wait_idle_ms=wait_idle_ms,
+            _record_history=False,
+            _settle_poll=_settle_poll,
+        )
+
+    def _snapshot_index(self, snapshot):
+        """Return cached (by_id, children_by_id) for snapshot without mutating the snapshot dict."""
+        if not isinstance(snapshot, dict):
+            return {}, {}
+        nodes = snapshot.get("nodes") or ()
+        snap_id = snapshot.get("snapshot_id")
+        cache = getattr(self, "_index_cache", None)
+        if cache is not None and cache[0] == snap_id and cache[1] == id(nodes) and cache[2] == len(nodes):
+            return cache[3], cache[4]
+        by_id, children_by_id = build_index(nodes)
+        self._index_cache = (snap_id, id(nodes), len(nodes), by_id, children_by_id)
+        return by_id, children_by_id
 
     def capture_tree(self, limit=TREE_LIMIT, *, window_id=None, scope=None, include_hidden=True,
                      format="full", interactive_only=False, visible_only=False, max_depth=None,
@@ -1102,6 +1234,7 @@ class Automation:
             next_ref_counter=next_counter,
             viewport=vp,
             target=self.session.target,
+            refs_only=(format == "full"),
         )
         if _record_history:
             self.history.record(snapshot, compact, viewport=vp)
@@ -1118,7 +1251,7 @@ class Automation:
 
     def _select_matches(self, snapshot, selector):
         nodes = snapshot["nodes"]
-        by_id, children_by_id = build_index(nodes)
+        by_id, children_by_id = self._snapshot_index(snapshot)
         matched = [node for node in nodes if match_node(node, selector, by_id, children_by_id)]
         return matched, by_id, children_by_id
 
@@ -1165,7 +1298,7 @@ class Automation:
 
     def _classify_target_state(self, node, snapshot=None, by_id=None):
         if by_id is None and isinstance(snapshot, dict):
-            by_id, _ = build_index(snapshot.get("nodes") or ())
+            by_id, _ = self._snapshot_index(snapshot)
         clip = self._node_clip_rect(node, by_id)
         return classify_node_state(node, self.session.size, clip_bounds=clip)
 
@@ -1201,7 +1334,7 @@ class Automation:
         return True
 
     def _raise_for_node_state(self, node, state, current):
-        clip = self._node_clip_rect(node, build_index(current.get("nodes") or ())[0]) if isinstance(current, dict) else None
+        clip = self._node_clip_rect(node, self._snapshot_index(current)[0]) if isinstance(current, dict) else None
         if state == "hidden":
             raise CommandError("element_not_visible", "The target element is hidden.", 422,
                                details={"element_id": node["id"], "reason": "hidden",
@@ -1251,7 +1384,7 @@ class Automation:
             if pinned_gen is None and self.history.expired_ref_frame:
                 raise CommandError("stale_snapshot", "Element refs expired after a UI mutation; capture a fresh snapshot or diff.", 409,
                                    details={"ref": params["ref"], "reason": "ref_frame_expired"})
-            current = self.capture_tree()
+            current = self.observe_live_tree()
             # Reconcile target in live tree by id first, then by exact role+label+accessibility_id+nearby bounds
             live = [n for n in current["nodes"] if n.get("id") == prev_node.get("id")]
             stable_fields = ("role", "name", "text", "resource_id")
@@ -1301,7 +1434,7 @@ class Automation:
                 raise CommandError("element_not_found", "The element ID is not unique in this snapshot.", 404,
                                    details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
             prev_node = previous[0]
-            current = self.capture_tree()
+            current = self.observe_live_tree()
             nodes = [node for node in current["nodes"] if node.get("id") == params["id"]]
             stable_fields = ("role", "name", "text", "resource_id", "bounds")
             if (
@@ -1326,13 +1459,13 @@ class Automation:
             node = nodes[0]
         else:
             selector = params["selector"]
-            current = self.capture_tree()
+            current = self.observe_live_tree()
             matched, by_id, _ = self._select_matches(current, selector)
             if not matched:
                 # A cached or mid-transition tree can miss an element that is already on screen (#93).
                 # Confirm the miss against one forced fresh observation before reporting it.
                 time.sleep(self.SELECTOR_MISS_RECHECK_S)
-                current = self.capture_tree(force_refresh=True)
+                current = self.observe_live_tree(force_refresh=True)
                 matched, by_id, _ = self._select_matches(current, selector)
             if not matched:
                 raise CommandError("element_not_found", "No element matched the selector.", 404,
@@ -1403,7 +1536,7 @@ class Automation:
             raise CommandError("element_not_actionable", "The element has no visible bounds.", 422,
                                details={"element_id": node["id"], "reason": "offscreen"})
         snap = snapshot if isinstance(snapshot, dict) else self.snapshot
-        by_id = build_index(snap.get("nodes") or ())[0] if isinstance(snap, dict) else None
+        by_id = self._snapshot_index(snap)[0] if isinstance(snap, dict) else None
         clip = self._node_clip_rect(node, by_id)
         left, top = bounds["x"], bounds["y"]
         right, bottom = bounds["x"] + bounds["width"], bounds["y"] + bounds["height"]
@@ -1516,6 +1649,10 @@ class Automation:
                                    details={"ref": params["ref"], "reason": str(err)}) from None
             except LookupError:
                 prev_node = None
+            _, pinned_gen = parse_ref(params["ref"])
+            if pinned_gen is None and self.history.expired_ref_frame:
+                raise CommandError("stale_snapshot", "Element refs expired after a UI mutation; capture a fresh snapshot or diff.", 409,
+                                   details={"ref": params["ref"], "reason": "ref_frame_expired"})
             resolved_id = prev_node["id"] if prev_node else None
         elif has_pair:
             snapshot = self.snapshot
@@ -1524,10 +1661,10 @@ class Automation:
                                    details={"snapshot_id": params["snapshot_id"], "element_id": params["id"]})
             resolved_id = params["id"]
 
-        def observe(*, force_refresh=False, record_history=True):
+        def observe(*, force_refresh=False, record_history=False):
             if has_short_ref or has_pair:
                 fresh = self.capture_tree(force_refresh=force_refresh, _record_history=record_history)
-                by_id, children_by_id = build_index(fresh["nodes"])
+                by_id, children_by_id = self._snapshot_index(fresh)
                 node = by_id.get(resolved_id) if resolved_id is not None else None
                 matches = [node] if node else []
                 snapshot_out = fresh
@@ -1765,7 +1902,7 @@ class Automation:
             poll_s = 0.05
             while True:
                 self.check_live()
-                after_tree = self.capture_tree(scope="active", force_refresh=True)
+                after_tree = self.observe_live_tree(scope="active", force_refresh=True)
                 matches = [candidate for candidate in after_tree["nodes"]
                            if all(candidate.get(key) == value for key, value in identity.items())
                            and candidate.get("visible") and candidate.get("enabled", True)]
@@ -1781,7 +1918,7 @@ class Automation:
                 poll_s = min(0.15, poll_s * 1.5)
         else:
             time.sleep(0.03)
-            after_tree = self.capture_tree()
+            after_tree = self.observe_live_tree()
             after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
             if after_node is not None:
                 ap = after_node.get("properties", {})
@@ -1789,7 +1926,7 @@ class Automation:
                 expected_after = want if want is not None else (not before if before is not None else None)
                 if expected_after is not None and cur_after is not expected_after:
                     time.sleep(0.12)
-                    after_tree = self.capture_tree(force_refresh=True)
+                    after_tree = self.observe_live_tree(force_refresh=True)
                     after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         if not native_source and after_node is None and "selector" in params:
             # Re-find by non-state part of selector
@@ -1880,7 +2017,7 @@ class Automation:
             }))
 
         time.sleep(0.03)
-        after_tree = self.capture_tree()
+        after_tree = self.observe_live_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         after_val = None
         if after_node:
@@ -1889,7 +2026,7 @@ class Automation:
                 after_val = parse_numeric_value(after_node.get("value") or after_node.get("text"))
         if before_val is not None and after_val == before_val:
             time.sleep(0.12)
-            after_tree = self.capture_tree(force_refresh=True)
+            after_tree = self.observe_live_tree(force_refresh=True)
             after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
             after_val = None
             if after_node:
@@ -1912,7 +2049,7 @@ class Automation:
     ALERT_MESSAGE_LIMIT = 2048
 
     def _stepper_value(self, node_id):
-        tree = self.capture_tree(force_refresh=True)
+        tree = self.observe_live_tree(force_refresh=True)
         node = next((n for n in tree["nodes"] if n.get("id") == node_id), None)
         value = None
         if node:
@@ -1998,7 +2135,7 @@ class Automation:
                 self.dispatch("keyboard.press", {"keys": [key]})
             method, expected = "keys", None
         time.sleep(0.15)
-        after_tree = self.capture_tree()
+        after_tree = self.observe_live_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         after_val = None
         if after_node:
@@ -2103,7 +2240,7 @@ class Automation:
                     elapsed = time.monotonic() - started
                     if has_tree and node_id is not None:
                         try:
-                            after_tree = self.capture_tree()
+                            after_tree = self.observe_live_tree()
                             after_node = next((n for n in after_tree["nodes"] if n.get("id") == node_id), None)
                             if after_node is not None:
                                 after_sig = self._observable_node_text_signature(after_node)
@@ -2125,7 +2262,7 @@ class Automation:
     def focus_element(self, params):
         node, _current, sem = self._activate_for_focus(params)
         time.sleep(0.1)
-        after_tree = self.capture_tree()
+        after_tree = self.observe_live_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         focused = after_node.get("properties", {}).get("focused") if after_node else None
         result = {"focused": focused, "node": after_node, "snapshot_id": after_tree["snapshot_id"]}
@@ -2149,6 +2286,8 @@ class Automation:
         is_password = bool(node.get("properties", {}).get("password"))
         verified_replace = getattr(self.driver, "replace_text", None)
         res = None
+        self._last_verified_desktop_tree = None
+        reused_desktop_tree = None
         if replace and callable(verified_replace):
             state = self._classify_target_state(node, current)
             self._raise_for_node_state(node, state, current)
@@ -2166,6 +2305,15 @@ class Automation:
                 insert_params["_target_bounds"] = dict(node["bounds"])
             if is_password:
                 insert_params["_sensitive"] = True
+            elif (
+                self._desktop_text_mode("text.insert", insert_params)
+                and _is_editable_node(node)
+                and (node.get("properties") or {}).get("focused") is True
+            ):
+                bv = self._field_value(node)
+                if bv is not None and len(bv) < self.TEXT_READBACK_LIMIT:
+                    insert_params["_before_field"] = (node["id"], bv)
+                    insert_params["_node_id"] = node["id"]
             paste_consumed = False
             try:
                 res = self.dispatch("text.insert", insert_params)
@@ -2174,7 +2322,9 @@ class Automation:
             finally:
                 if is_password:
                     self._clear_password_clipboard_after_paste(node, text, paste_consumed=paste_consumed)
-        after_tree = self.capture_tree()
+            reused_desktop_tree = self._last_verified_desktop_tree
+            self._last_verified_desktop_tree = None
+        after_tree = reused_desktop_tree if isinstance(reused_desktop_tree, dict) else self.observe_live_tree()
         after_node = next((n for n in after_tree["nodes"] if n.get("id") == node["id"]), None)
         if after_node is None and "selector" in params:
             # Positional ids can shift after the edit (macOS report D14): find the control again.
@@ -2225,7 +2375,7 @@ class Automation:
         node, _current, _sem = self._activate_for_focus(params)
         time.sleep(0.18)
         if params.get("verify_focus"):
-            tree = self.capture_tree()
+            tree = self.observe_live_tree()
             refreshed = next((n for n in tree["nodes"] if n.get("id") == node["id"]), None)
             if refreshed is None:
                 raise CommandError("element_not_actionable", "Target element disappeared before focus could be verified.", 422,
@@ -2248,12 +2398,15 @@ class Automation:
         if text_mode and _is_editable_node(node):
             before_value = self._field_value(node)
             before_field = (node["id"], before_value) if before_value is not None else None
+        self.snapshot = None
+        self.history.expire_refs()
         paste_consumed = False
         try:
             res = self.driver.execute(name, clean)
             if isinstance(res, dict):
                 paste_consumed = bool(res.pop("_paste_consumed", False))
         finally:
+            self._last_ui_transition_at = time.monotonic()
             if is_password:
                 self._clear_password_clipboard_after_paste(node, pasted_text, paste_consumed=paste_consumed)
         if is_password and self._desktop_text_mode(name, params):
@@ -2291,10 +2444,12 @@ class Automation:
 
         Password fields, values at the tree's read limit and trees without a focused editable answer None.
         """
+        self._last_verified_desktop_tree = None
         try:
             tree = self.capture_tree(force_refresh=True, _record_history=False)
         except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
             return None
+        self._last_verified_desktop_tree = tree
         nodes = tree.get("nodes") or []
         node = next((n for n in nodes if node_id is not None and n.get("id") == node_id), None)
         if node is None or not _is_editable_node(node):
@@ -2595,7 +2750,7 @@ class Automation:
         while True:
             self.check_live()
             if snapshot is None:
-                snapshot = self.capture_tree(include_hidden=True)
+                snapshot = self.observe_live_tree(include_hidden=True)
             matched, by_id, _ = self._select_matches(snapshot, selector)
             actionable = [n for n in matched if self._is_comfortably_in_view(n, by_id)]
             if actionable:
@@ -2651,7 +2806,7 @@ class Automation:
             )
             scrolls += 1
             time.sleep(0.18 if self._uses_wheel_scroll() else 0.15)
-            after_snap = self.capture_tree(include_hidden=True)
+            after_snap = self.observe_live_tree(include_hidden=True)
             matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
             actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
             if actionable_after:
@@ -2660,7 +2815,7 @@ class Automation:
             sig_after = self._tree_signature(after_snap)
             if sig_after == sig_before and self._uses_wheel_scroll():
                 time.sleep(0.15)
-                after_snap = self.capture_tree(include_hidden=True)
+                after_snap = self.observe_live_tree(include_hidden=True)
                 matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
                 actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
                 if actionable_after:
@@ -2696,25 +2851,29 @@ class Automation:
             node, snap = self._resolve_target_node(params, require_actionable=False)
             bounds = self._effective_scroll_bounds(snap, node, node)
         else:
-            snap = self.capture_tree()
+            snap = self.observe_live_tree()
             container = self._pick_scroll_container(snap)
             bounds = self._effective_scroll_bounds(snap, container)
         scrolls = 0
         reached = False
+        before_sig = self._tree_signature(snap)
         for _ in range(max_scrolls):
-            before_sig = self._tree_signature(self.capture_tree())
+            self.check_live()
             self._scroll_inside_bounds(bounds, scroll_dir, distance=0.75, duration_ms=300)
             scrolls += 1
             time.sleep(0.15 if self._uses_wheel_scroll() else 0.12)
-            after_sig = self._tree_signature(self.capture_tree())
+            after_sig = self._tree_signature(self.observe_live_tree())
             if after_sig == before_sig:
                 reached = True
                 break
+            before_sig = after_sig
         return {"direction": scroll_dir, "scrolls": scrolls, "reached_boundary": reached}
 
     def drag_element(self, params):
-        node, _ = self._resolve_target_node(params, require_actionable=True)
-        sx, sy, _ = self._clipped_center(node)
+        # Validate both refs before live observation so resolving source never invalidates target_ref/id.
+        saved_snapshot = self.snapshot
+        node, src_snap = self._resolve_target_node(params, require_actionable=True)
+        sx, sy, _ = self._clipped_center(node, src_snap)
         width, height = self.session.size
         if "target_selector" in params or "target_id" in params or "target_ref" in params:
             if "target_ref" in params:
@@ -2722,9 +2881,15 @@ class Automation:
             elif "target_selector" in params:
                 t_params = {"selector": params["target_selector"]}
             else:
-                t_params = {"id": params["target_id"], "snapshot_id": self.snapshot["snapshot_id"]}
-            target_node, _ = self._resolve_target_node(t_params, require_actionable=True)
-            ex, ey, _ = self._clipped_center(target_node)
+                base_snap_id = (
+                    params.get("snapshot_id")
+                    or (saved_snapshot["snapshot_id"] if isinstance(saved_snapshot, dict) else src_snap["snapshot_id"])
+                )
+                if isinstance(saved_snapshot, dict) and base_snap_id == saved_snapshot.get("snapshot_id"):
+                    self.snapshot = saved_snapshot
+                t_params = {"id": params["target_id"], "snapshot_id": base_snap_id}
+            target_node, tgt_snap = self._resolve_target_node(t_params, require_actionable=True)
+            ex, ey, _ = self._clipped_center(target_node, tgt_snap)
         elif "end_x" in params:
             ex, ey = params["end_x"], params["end_y"]
         else:
@@ -2833,10 +2998,10 @@ class Automation:
         return None
 
     def _inspect_alert(self):
-        snapshot = self.capture_tree(scope="all")
+        snapshot = self.observe_live_tree(scope="all")
         nodes = snapshot["nodes"]
         windows = snapshot.get("windows", [])
-        by_id, children_by_id = build_index(nodes)
+        by_id, children_by_id = self._snapshot_index(snapshot)
         desktop = getattr(self.session, "target", None) in ("linux", "windows", "macos")
 
         def _role(n):
@@ -3210,7 +3375,7 @@ class Automation:
         correlation = "uncorrelated"
         if bind_snapshot and "tree.snapshot" in self.capabilities():
             t0 = time.monotonic()
-            snap = self.capture_tree()
+            snap = self.observe_live_tree()
             obs_interval_ms = round((time.monotonic() - t0) * 1000, 2)
             snapshot_id = snap["snapshot_id"]
             correlation = "post_capture_bounded"

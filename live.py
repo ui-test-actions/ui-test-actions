@@ -68,8 +68,8 @@ def encode_frame(meta, payload=b""):
     return FRAME_MAGIC + struct.pack(">I", len(header)) + header + payload
 
 
-def decode_frame(data):
-    """Split a live frame container into its metadata and image bytes."""
+def decode_frame_header(data):
+    """Parse only the live frame JSON header without copying the trailing image payload."""
     if len(data) < 8 or data[:4] != FRAME_MAGIC:
         raise ValueError("The response is not a live frame.")
     (size,) = struct.unpack(">I", data[4:8])
@@ -78,7 +78,13 @@ def decode_frame(data):
     meta = json.loads(data[8:8 + size].decode("ascii"))
     if not isinstance(meta, dict):
         raise ValueError("The live frame header is malformed.")
-    return meta, bytes(data[8 + size:])
+    return meta, 8 + size
+
+
+def decode_frame(data):
+    """Split a live frame container into its metadata and image bytes."""
+    meta, payload_offset = decode_frame_header(data)
+    return meta, bytes(data[payload_offset:])
 
 
 # RFC 6455 WebSocket handshake GUID and ACK-windowed push cap
@@ -298,6 +304,9 @@ class Frame:
                     data, mime = encode_image(self.image.crop((l, t, r, b)), self.quality, "webp")
                     self.webp_delta = (l, t, r - l, b - t, data, mime)
                 return self.webp_delta
+            if self.delta is None and self.delta_box is not None and self.image is not None:
+                l, t, r, b = self.delta_box
+                self.delta = (l, t, r - l, b - t, jpeg(self.image.crop((l, t, r, b)), self.quality))
             if self.delta is not None:
                 x, y, w, h, data = self.delta
                 return (x, y, w, h, data, self.mime)
@@ -336,7 +345,7 @@ class FrameEncoder:
         self.digest = None
         self.edge = None
 
-    def encode(self, raw, max_edge, quality):
+    def encode(self, raw, max_edge, quality, *, lazy_delta=False):
         """Return None for an unchanged screen, otherwise a dict describing the new frame."""
         digest = None
         if isinstance(raw, (bytes, bytearray, memoryview)):
@@ -372,10 +381,8 @@ class FrameEncoder:
         bbox = None
         diff_img = None
         if previous is not None and previous.size == small.size:
-            # Zero-allocation static-frame fast path before allocating an RGB difference image.
-            if previous == small:
-                self.digest = digest
-                return None
+            # Compute difference directly in C instead of `previous == small`, which allocates two full
+            # Python RGB `tobytes()` copies per frame inside PIL.Image.__eq__.
             from PIL import ImageChops
             diff_img = ImageChops.difference(previous, small)
             bbox = diff_img.getbbox()
@@ -388,8 +395,9 @@ class FrameEncoder:
             left, top, right, bottom = aligned(bbox, small.size)
             if (right - left) * (bottom - top) <= DELTA_MAX_AREA * small.size[0] * small.size[1]:
                 frame["delta_box"] = (left, top, right, bottom)
-                frame["delta"] = (left, top, right - left, bottom - top,
-                                  jpeg(small.crop((left, top, right, bottom)), quality))
+                if not lazy_delta:
+                    frame["delta"] = (left, top, right - left, bottom - top,
+                                      jpeg(small.crop((left, top, right, bottom)), quality))
             elif diff_img is not None:
                 tiles = compute_dirty_tiles(diff_img, small.size)
                 if tiles:
@@ -452,6 +460,14 @@ class LiveStream:
                 del self._ws_tickets[oldest]
             self._ws_tickets[ticket] = now + WS_TICKET_TTL_S
         return {"ticket": ticket, "ttl_s": int(WS_TICKET_TTL_S)}
+
+    def has_ws_ticket(self, ticket):
+        if not isinstance(ticket, str) or len(ticket) != 64:
+            return False
+        now = time.monotonic()
+        with self.cond:
+            exp = self._ws_tickets.get(ticket)
+        return exp is not None and exp > now
 
     def consume_ws_ticket(self, ticket):
         if not isinstance(ticket, str) or len(ticket) != 64:
@@ -554,24 +570,45 @@ class LiveStream:
         self.validate(viewer, 0, edge, fps, 0)
         last_sent_seq = 0
         acked_seq = 0
-        in_flight = 0
+        unacked_seqs = deque()
         cur_edge = edge
         cur_fps = fps
+        write_timeout_s = 5.0
+        read_timeout_s = 1.0
+
+        def _has_buffered_tls():
+            pending_fn = getattr(conn, "pending", None)
+            if callable(pending_fn):
+                try:
+                    return pending_fn() > 0
+                except OSError:
+                    return False
+            return False
+
         try:
-            conn.settimeout(0.05)
+            conn.settimeout(write_timeout_s)
             while not self.closed and not self._session_ended():
                 # Drain any client ACK / profile / ping / close frames without blocking push.
+                # Always inspect SSLSocket.pending() before select() so already-decrypted TLS
+                # frames never stall waiting for new wire bytes.
                 while True:
+                    if not _has_buffered_tls():
+                        try:
+                            readable = select.select([conn], [], [], 0)[0]
+                        except (OSError, ValueError):
+                            return
+                        if not readable:
+                            break
                     try:
-                        readable = select.select([conn], [], [], 0)[0]
-                    except (OSError, ValueError):
-                        return
-                    if not readable:
-                        break
-                    try:
+                        conn.settimeout(read_timeout_s)
                         opcode, payload = ws_recv_frame(conn)
                     except (EOFError, OSError, ValueError):
                         return
+                    finally:
+                        try:
+                            conn.settimeout(write_timeout_s)
+                        except OSError:
+                            pass
                     if opcode == 0x08:  # Close
                         try:
                             ws_send_frame(conn, b"", opcode=0x08)
@@ -592,34 +629,44 @@ class LiveStream:
                         if isinstance(msg, dict):
                             if isinstance(msg.get("ack"), int) and msg["ack"] >= acked_seq:
                                 acked_seq = msg["ack"]
-                                in_flight = max(0, last_sent_seq - acked_seq)
+                                while unacked_seqs and unacked_seqs[0] <= acked_seq:
+                                    unacked_seqs.popleft()
                             if isinstance(msg.get("edge"), int) and EDGE_LIMITS[0] <= msg["edge"] <= EDGE_LIMITS[1]:
                                 if msg["edge"] != cur_edge:
                                     cur_edge = msg["edge"]
                                     last_sent_seq = 0
-                                    in_flight = 0
+                                    unacked_seqs.clear()
                             if isinstance(msg.get("fps"), int) and FPS_LIMITS[0] <= msg["fps"] <= FPS_LIMITS[1]:
                                 cur_fps = msg["fps"]
-                if in_flight >= WS_MAX_IN_FLIGHT:
-                    try:
-                        select.select([conn], [], [], 0.1)
-                    except (OSError, ValueError):
-                        return
+                if len(unacked_seqs) >= WS_MAX_IN_FLIGHT:
+                    if not _has_buffered_tls():
+                        try:
+                            select.select([conn], [], [], 0.1)
+                        except (OSError, ValueError):
+                            return
                     continue
-                data = self.next_frame(
-                    viewer, after=last_sent_seq, edge=cur_edge, fps=cur_fps,
-                    wait_ms=1000, delta=delta, tiles=tiles, codec=codec,
-                )
+                try:
+                    data = self.next_frame(
+                        viewer, after=last_sent_seq, edge=cur_edge, fps=cur_fps,
+                        wait_ms=1000, delta=delta, tiles=tiles, codec=codec,
+                    )
+                except CommandError:
+                    try:
+                        ws_send_frame(conn, b"", opcode=0x08)
+                    except OSError:
+                        pass
+                    return
                 if data is None:
                     return
-                meta, _ = decode_frame(data)
+                meta, _ = decode_frame_header(data)
                 try:
+                    conn.settimeout(write_timeout_s)
                     ws_send_frame(conn, data, opcode=0x02)
                 except OSError:
                     return
                 if meta.get("kind") in ("key", "delta", "tiles"):
                     last_sent_seq = int(meta.get("seq", last_sent_seq))
-                    in_flight += 1
+                    unacked_seqs.append(last_sent_seq)
         finally:
             try:
                 self.leave(viewer)
@@ -906,7 +953,7 @@ class LiveStream:
                 self.holding = False
         capture_s = time.monotonic() - started
         try:
-            encoded = self.encoder.encode(raw, edge, 60 if edge <= 400 else 72)
+            encoded = self.encoder.encode(raw, edge, 60 if edge <= 400 else 72, lazy_delta=True)
         except Exception as error:
             self.encoder.reset()
             return error
@@ -925,17 +972,18 @@ class LiveStream:
             previous = self.frame
             self.seq += 1
             delta = encoded.get("delta")
+            delta_box = encoded.get("delta_box")
             tile_boxes = encoded.get("tile_boxes")
-            has_incremental = delta is not None or bool(tile_boxes)
+            has_incremental = delta is not None or delta_box is not None or bool(tile_boxes)
             self.frame = Frame(
                 self.seq, previous.seq if previous is not None and has_incremental else 0,
                 image=encoded.get("image"), key_bytes=encoded.get("key_bytes"), mime=encoded["mime"],
-                size=encoded.get("size"), delta=delta, delta_box=encoded.get("delta_box"),
+                size=encoded.get("size"), delta=delta, delta_box=delta_box,
                 tile_boxes=tile_boxes, captured=started, capture_ms=round(capture_s * 1000, 1),
                 quality=60 if edge <= 400 else 72,
             )
             self.counters["frames"] += 1
-            if delta is not None:
+            if delta is not None or delta_box is not None:
                 self.counters["deltas"] += 1
             if tile_boxes:
                 self.counters["tiles"] += 1

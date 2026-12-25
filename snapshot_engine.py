@@ -124,7 +124,66 @@ def _node_label_cleaned(node: dict) -> str:
     return clean_text(raw)
 
 
-def _collect_descendant_labels(node_id: str, children_by_id: dict, label_cache: dict[str, str] | None = None) -> list[str]:
+def _subtree_labels(
+    root_node: dict,
+    children_by_id: dict,
+    label_cache: dict[str, str],
+    desc_cache: dict[str, tuple[str, ...]],
+) -> tuple[str, ...]:
+    rid = root_node["id"]
+    cached = desc_cache.get(rid)
+    if cached is not None:
+        return cached
+    stack: list[tuple[dict, bool]] = [(root_node, False)]
+    visiting: set[str] = set()
+    while stack:
+        cur, expanded = stack.pop()
+        cid = cur["id"]
+        if cid in desc_cache:
+            continue
+        if expanded:
+            visiting.discard(cid)
+            lbl = label_cache.get(cid)
+            if lbl is None:
+                lbl = _node_label_cleaned(cur)
+                label_cache[cid] = lbl
+            parts: list[str] = []
+            if lbl and not _GENERIC_RES_ID_RE.fullmatch(lbl):
+                parts.append(lbl)
+            for ch in children_by_id.get(cid, ()):
+                ch_lbls = desc_cache.get(ch["id"])
+                if ch_lbls:
+                    parts.extend(ch_lbls)
+            desc_cache[cid] = tuple(parts)
+        else:
+            if cid in visiting:
+                continue
+            visiting.add(cid)
+            stack.append((cur, True))
+            for ch in reversed(children_by_id.get(cid, ())):
+                ch_id = ch["id"]
+                if ch_id not in desc_cache and ch_id not in visiting:
+                    stack.append((ch, False))
+    return desc_cache.get(rid, ())
+
+
+def _collect_descendant_labels(
+    node_id: str,
+    children_by_id: dict,
+    label_cache: dict[str, str] | None = None,
+    desc_cache: dict[str, tuple[str, ...]] | None = None,
+) -> list[str]:
+    if desc_cache is not None:
+        lcache = label_cache if label_cache is not None else {}
+        out: list[str] = []
+        seen_direct: set[str] = {node_id}
+        for ch in children_by_id.get(node_id, ()):
+            cid = ch["id"]
+            if cid in seen_direct:
+                continue
+            seen_direct.add(cid)
+            out.extend(_subtree_labels(ch, children_by_id, lcache, desc_cache))
+        return out
     out = []
     stack = list(reversed(children_by_id.get(node_id, ())))
     seen = set()
@@ -283,6 +342,7 @@ def build_compact_snapshot(
     viewport: tuple[int, int] | None = None,
     target: str = "",
     _label_cache: dict[str, str] | None = None,
+    refs_only: bool = False,
 ) -> dict:
     """Produce a token-optimized compact/summary representation + internal ref table."""
     raw_nodes = snapshot.get("nodes") or []
@@ -340,6 +400,7 @@ def build_compact_snapshot(
 
     folded_label: dict[str, str] = {}
     absorbed_ids: set[str] = set()
+    desc_label_cache: dict[str, tuple[str, ...]] = {}
     for n in nodes_pool:
         nid = n["id"]
         if nid in absorbed_ids:
@@ -351,7 +412,7 @@ def build_compact_snapshot(
             kids = children_by_id.get(nid, [])
             if not own_lbl and kids:
                 # Promote child text labels onto the interactive parent & absorb non-interactive label children
-                desc_labels = _collect_descendant_labels(nid, children_by_id, label_cache)
+                desc_labels = _collect_descendant_labels(nid, children_by_id, label_cache, desc_label_cache)
                 if desc_labels:
                     promoted = " · ".join(dict.fromkeys(desc_labels))
                     folded_label[nid] = promoted
@@ -426,7 +487,7 @@ def build_compact_snapshot(
 
     # 4. Recompute compacted display depths (O(N) via memoization) and assign stable/dense @eN refs
     display_depths: dict[str, int] = {}
-    if not effective_interactive_only:
+    if not refs_only and not effective_interactive_only:
         depth_memo: dict[str, int] = {}
         for n, _, _, _, _ in kept_nodes:
             nid = n["id"]
@@ -459,7 +520,6 @@ def build_compact_snapshot(
         ordinal_counters[key_tuple] = idx + 1
         ordinal_map[n["id"]] = idx
 
-    compact_items = []
     ref_to_node_id: dict[str, str] = {}
     node_id_to_ref: dict[str, str] = {}
     identity_to_ref: dict[str, str] = {}
@@ -467,6 +527,36 @@ def build_compact_snapshot(
     ref_counter = next_ref_counter
 
     prior_ref_map = prior_ref_map or {}
+    if refs_only:
+        for n, _, _, interactive, scrollable in kept_nodes:
+            nid = n["id"]
+            props = n.get("properties") or {}
+            skey = _structural_identity_key(n, by_id, parent_keys, ordinal_map, cleaned_lbl=label_cache.get(nid))
+            parent_keys[nid] = skey
+            if ref_all or interactive or scrollable or props.get("focused"):
+                prior_ref = prior_ref_map.get(skey)
+                if prior_ref and prior_ref not in used_refs:
+                    ref = prior_ref
+                else:
+                    while f"@e{ref_counter}" in used_refs:
+                        ref_counter += 1
+                    ref = f"@e{ref_counter}"
+                    ref_counter += 1
+                used_refs.add(ref)
+                ref_to_node_id[ref] = nid
+                node_id_to_ref[nid] = ref
+                identity_to_ref[skey] = ref
+        return {
+            "snapshot_id": snapshot.get("snapshot_id"),
+            "generation": generation,
+            "format": mode,
+            "_ref_to_node_id": ref_to_node_id,
+            "_node_id_to_ref": node_id_to_ref,
+            "_identity_to_ref": identity_to_ref,
+            "_next_ref_counter": ref_counter,
+        }
+
+    compact_items = []
     lines = []
     owner_apps = sorted({n.get("owner_app") for n in raw_nodes if n.get("owner_app")})
     vp_str = f"{viewport[0]}x{viewport[1]}" if viewport else ""
@@ -768,6 +858,7 @@ def diff_snapshots(
     bounds_tolerance: int = 2,
     full_recovery_ratio: float = 0.65,
     target: str = "",
+    include_compact: bool = True,
 ) -> dict:
     """Compute a keyed structural diff between prev_entry and curr_snapshot with automatic full-snapshot recovery."""
     if prev_entry is None:
@@ -873,6 +964,7 @@ def diff_snapshots(
         viewport=curr_viewport,
         target=target,
         _label_cache=dict(curr_labels),
+        refs_only=not include_compact,
     )
     curr_id_to_ref = compact["_node_id_to_ref"]
     prev_id_to_ref = prev_entry.get("node_id_to_ref") or {}
@@ -925,6 +1017,7 @@ def diff_snapshots(
         removed.append(item)
 
     modified = []
+    common_modified = 0
     reordered = []
     scalar_fields = (
         "role", "label", "text", "value", "numeric_value",
@@ -953,6 +1046,8 @@ def diff_snapshots(
             })
             changes["sibling_index"] = {"before": p["sibling_index"], "after": c["sibling_index"]}
         if changes:
+            if pk == ck:
+                common_modified += 1
             entry = {
                 "key": ck, "id": c["id"], "role": c["role"], "label": c["label"],
                 "changes": changes,
@@ -1015,7 +1110,7 @@ def diff_snapshots(
             "removed": len(removed),
             "modified": len(modified),
             "reordered": len(reordered),
-            "unchanged": len(common_keys) - len(modified),
+            "unchanged": max(0, len(common_keys) - common_modified),
         },
         "text": "\n".join(diff_lines),
         "_compact_internal": compact,
@@ -1055,78 +1150,85 @@ class SnapshotHistory:
 
     def __init__(self, max_entries: int = 8):
         self.max_entries = max(2, max_entries)
+        self._lock = threading.RLock()
         self._gen = 100_000 + secrets.randbelow(800_000)
         self._entries: OrderedDict[int, dict] = OrderedDict()
         self.active_generation: int | None = None
         self.expired_ref_frame: bool = False
 
     def next_generation(self) -> int:
-        self._gen += 1
-        return self._gen
+        with self._lock:
+            self._gen += 1
+            return self._gen
 
     def record(self, raw_snapshot: dict, compact: dict, *, viewport: tuple[int, int] | None = None) -> dict:
-        gen = compact.get("generation") or self.next_generation()
-        compact["generation"] = gen
-        entry = {
-            "generation": gen,
-            "snapshot_id": raw_snapshot["snapshot_id"],
-            "raw": raw_snapshot,
-            "viewport": viewport,
-            "ref_to_node_id": dict(compact.get("_ref_to_node_id") or {}),
-            "node_id_to_ref": dict(compact.get("_node_id_to_ref") or {}),
-            "identity_to_ref": dict(compact.get("_identity_to_ref") or {}),
-            "next_ref_counter": compact.get("_next_ref_counter", 1),
-        }
-        self._entries[gen] = entry
-        while len(self._entries) > self.max_entries:
-            self._entries.popitem(last=False)
-        self.active_generation = gen
-        self.expired_ref_frame = False
-        return entry
+        with self._lock:
+            gen = compact.get("generation") or self.next_generation()
+            compact["generation"] = gen
+            entry = {
+                "generation": gen,
+                "snapshot_id": raw_snapshot["snapshot_id"],
+                "raw": raw_snapshot,
+                "viewport": viewport,
+                "ref_to_node_id": dict(compact.get("_ref_to_node_id") or {}),
+                "node_id_to_ref": dict(compact.get("_node_id_to_ref") or {}),
+                "identity_to_ref": dict(compact.get("_identity_to_ref") or {}),
+                "next_ref_counter": compact.get("_next_ref_counter", 1),
+            }
+            self._entries[gen] = entry
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+            self.active_generation = gen
+            self.expired_ref_frame = False
+            return entry
 
     def latest(self) -> dict | None:
-        if not self._entries:
-            return None
-        return next(reversed(self._entries.values()))
+        with self._lock:
+            if not self._entries:
+                return None
+            return next(reversed(self._entries.values()))
 
     def get(self, generation: int | None = None, snapshot_id: str | None = None) -> dict | None:
-        if generation is not None:
-            return self._entries.get(generation)
-        if snapshot_id is not None:
-            for entry in reversed(self._entries.values()):
-                if entry["snapshot_id"] == snapshot_id:
-                    return entry
-            return None
-        return self.latest()
+        with self._lock:
+            if generation is not None:
+                return self._entries.get(generation)
+            if snapshot_id is not None:
+                for entry in reversed(self._entries.values()):
+                    if entry["snapshot_id"] == snapshot_id:
+                        return entry
+                return None
+            return self.latest()
 
     def expire_refs(self):
         """Synchronously expire active ref frame before mutating actions (ADR 0014)."""
-        self.expired_ref_frame = True
+        with self._lock:
+            self.expired_ref_frame = True
 
     def resolve_ref(self, ref_str: str) -> tuple[dict, dict]:
         """Resolve `@eN` or `@eN-sG` to `(node_dict, entry)` or raise LookupError/ValueError."""
         body, pinned_gen = parse_ref(ref_str)
-        if pinned_gen is not None:
-            entry = self._entries.get(pinned_gen)
-            if entry is None:
-                raise KeyError(f"expired_generation:{pinned_gen}")
-        else:
-            entry = self.latest()
-            if entry is None:
-                raise KeyError("no_active_snapshot")
-        nid = entry["ref_to_node_id"].get(body)
-        if not nid:
-            if pinned_gen is None:
-                # An unpinned ref that an older retained snapshot minted is stale, not missing (#94).
-                for older in reversed(self._entries.values()):
-                    if older is not entry and body in older["ref_to_node_id"]:
-                        raise KeyError(f"ref_from_older_snapshot:{body}:{older['generation']}")
-            raise LookupError(f"ref_not_found:{body}")
-        nodes_by_id = entry.get("_nodes_by_id")
-        if nodes_by_id is None:
-            nodes_by_id = {n["id"]: n for n in entry["raw"]["nodes"] if "id" in n}
-            entry["_nodes_by_id"] = nodes_by_id
-        node = nodes_by_id.get(nid)
-        if node is None:
-            raise LookupError(f"ref_node_missing:{body}")
-        return node, entry
+        with self._lock:
+            if pinned_gen is not None:
+                entry = self._entries.get(pinned_gen)
+                if entry is None:
+                    raise KeyError(f"expired_generation:{pinned_gen}")
+            else:
+                entry = self.latest()
+                if entry is None:
+                    raise KeyError("no_active_snapshot")
+            nid = entry["ref_to_node_id"].get(body)
+            if not nid:
+                if pinned_gen is None:
+                    # An unpinned ref that an older retained snapshot minted is stale, not missing (#94).
+                    for older in reversed(self._entries.values()):
+                        if older is not entry and body in older["ref_to_node_id"]:
+                            raise KeyError(f"ref_from_older_snapshot:{body}:{older['generation']}")
+                raise LookupError(f"ref_not_found:{body}")
+            nodes_by_id = entry.get("_nodes_by_id")
+            if nodes_by_id is None:
+                nodes_by_id = {n["id"]: n for n in entry["raw"]["nodes"] if "id" in n}
+                entry["_nodes_by_id"] = nodes_by_id
+            node = nodes_by_id.get(nid)
+            if node is None:
+                raise LookupError(f"ref_node_missing:{body}")
+            return node, entry

@@ -442,6 +442,7 @@ class XCTestRunnerProcess:
         else:
             self.derived_data = Path(derived_data)
         self.proc = None
+        self._log_file = None
         self.client = XCTestClient(f"http://127.0.0.1:{self.port}", token=self.token)
 
     def start(self, *, build_timeout: int = 180, ready_timeout: int = 120, xctestrun_path: str | None = None) -> XCTestClient:
@@ -491,16 +492,28 @@ class XCTestRunnerProcess:
             "-destination", destination,
             "-only-testing:UitaRunnerUITests/UitaXCTestRunner/testServeForever",
         ]
-        self.proc = subprocess.Popen(run_cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self._log_file = tempfile.TemporaryFile(mode="w+b")
+        try:
+            self.proc = subprocess.Popen(run_cmd, env=env, stdout=self._log_file, stderr=subprocess.STDOUT)
+        except Exception:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+            self._log_file = None
+            raise
 
         deadline = time.monotonic() + ready_timeout
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 out = ""
                 try:
-                    out = (self.proc.stdout.read() or b"").decode("utf-8", errors="replace")[-600:]
+                    self._log_file.flush()
+                    self._log_file.seek(0)
+                    out = (self._log_file.read() or b"").decode("utf-8", errors="replace")[-600:]
                 except OSError:
                     pass
+                self.close()
                 raise RuntimeError(f"XCTest runner exited prematurely (rc={self.proc.returncode}): {out}")
             try:
                 if self.client.health(timeout=1.5).get("ok"):
@@ -522,8 +535,15 @@ class XCTestRunnerProcess:
             except (OSError, subprocess.SubprocessError):
                 try:
                     self.proc.kill()
-                except OSError:
+                    self.proc.wait(timeout=1)
+                except (OSError, subprocess.SubprocessError):
                     pass
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+            self._log_file = None
         if self._tmp_dd is not None:
             try:
                 self._tmp_dd.cleanup()
@@ -777,5 +797,8 @@ class IosXCTestDriver:
         return self.mobile.execute(command, params)
 
     def close(self):
-        self.mobile.close()
+        try:
+            self.client.close()
+        finally:
+            self.mobile.close()
 

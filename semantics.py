@@ -446,8 +446,15 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
     """Evaluate a unified cross-platform selector against a normalized accessibility node."""
     if _depth > 6:
         return False
+    deferred_relational = None
     for key, expected in selector.items():
         if key == "index":
+            continue
+        elif key == "within" or key == "has_child":
+            if deferred_relational is None:
+                deferred_relational = [(key, expected)]
+            else:
+                deferred_relational.append((key, expected))
             continue
         elif key == "role":
             if not _role_matches(node, expected):
@@ -501,44 +508,46 @@ def match_node(node, selector, nodes_by_id=None, children_by_id=None, _depth=0):
                 actual = props.get(flag, node.get(flag))
                 if actual is not want:
                     return False
-        elif key == "within":
-            if not nodes_by_id:
-                return False
-            current_id = node.get("parent_id")
-            seen = set()
-            found = False
-            while current_id is not None and current_id not in seen:
-                seen.add(current_id)
-                ancestor = nodes_by_id.get(current_id)
-                if not ancestor:
-                    break
-                if match_node(ancestor, expected, nodes_by_id, children_by_id, _depth + 1):
-                    found = True
-                    break
-                current_id = ancestor.get("parent_id")
-            if not found:
-                return False
-        elif key == "has_child":
-            if not children_by_id:
-                return False
-            queue = deque(children_by_id.get(node.get("id"), ()))
-            seen = set()
-            found = False
-            while queue:
-                child = queue.popleft()
-                cid = child.get("id")
-                if cid in seen:
-                    continue
-                seen.add(cid)
-                if match_node(child, expected, nodes_by_id, children_by_id, _depth + 1):
-                    found = True
-                    break
-                queue.extend(children_by_id.get(cid, ()))
-            if not found:
-                return False
         else:
             if node.get(key) != expected:
                 return False
+    if deferred_relational:
+        for key, expected in deferred_relational:
+            if key == "within":
+                if not nodes_by_id:
+                    return False
+                current_id = node.get("parent_id")
+                seen = set()
+                found = False
+                while current_id is not None and current_id not in seen:
+                    seen.add(current_id)
+                    ancestor = nodes_by_id.get(current_id)
+                    if not ancestor:
+                        break
+                    if match_node(ancestor, expected, nodes_by_id, children_by_id, _depth + 1):
+                        found = True
+                        break
+                    current_id = ancestor.get("parent_id")
+                if not found:
+                    return False
+            elif key == "has_child":
+                if not children_by_id:
+                    return False
+                queue = deque(children_by_id.get(node.get("id"), ()))
+                seen = set()
+                found = False
+                while queue:
+                    child = queue.popleft()
+                    cid = child.get("id")
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    if match_node(child, expected, nodes_by_id, children_by_id, _depth + 1):
+                        found = True
+                        break
+                    queue.extend(children_by_id.get(cid, ()))
+                if not found:
+                    return False
     return True
 
 

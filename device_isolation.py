@@ -105,6 +105,9 @@ def _is_process_alive(pid: int, expected_start_time: str = "", expected_boot_id:
         return False
     if expected_boot_id and expected_boot_id != _host_boot_id():
         return False
+    if pid == os.getpid():
+        # Own process is trivially alive; avoid spawning `ps` on macOS for every guarded mutation.
+        return True
     if os.name == "nt":
         alive, actual = _windows_process_identity(pid)
         return alive and not (expected_start_time and actual and actual != expected_start_time)
@@ -247,12 +250,14 @@ class DeviceLockStore:
             tmp.unlink(missing_ok=True)
 
     @staticmethod
-    def _reconcile_expired(state: dict, now: int) -> None:
+    def _reconcile_expired(state: dict, now: int) -> bool:
+        changed = False
         ht = state.get("human_takeover") or {}
         if ht.get("active") and ht.get("expires_at_ms") and now > ht["expires_at_ms"]:
             ht["active"] = False
             ht["state"] = "expired"
             state["fence_token"] += 1
+            changed = True
             # Refresh incumbent lease TTL on takeover release so agent resumes cleanly
             lease = state.get("lease")
             if lease:
@@ -260,23 +265,25 @@ class DeviceLockStore:
 
         lease = state.get("lease")
         if lease is None:
-            return
+            return changed
         # Never expire lease while Human Takeover is active!
         if ht.get("active"):
-            return
+            return changed
         owner = lease.get("owner") or {}
         pid = owner.get("pid", 0)
         if pid and not _is_process_alive(pid, owner.get("process_start_time", ""), owner.get("host_boot_id", "")):
             state["last_expired_owner"] = {"reason": "owner_process_dead", "owner": owner, "at_ms": now}
             state["lease"] = None
             state["fence_token"] += 1
-            return
+            return True
         inflight = lease.get("in_flight") or {}
         inflight_active = inflight.get("count", 0) > 0 and now <= inflight.get("deadline_at_ms", 0)
         if not inflight_active and now > lease.get("expires_at_ms", 0):
             state["last_expired_owner"] = {"reason": "lease_ttl_expired", "owner": owner, "at_ms": now}
             state["lease"] = None
             state["fence_token"] += 1
+            return True
+        return changed
 
     def reserve(
         self,
@@ -617,13 +624,12 @@ class DeviceLockStore:
         with self._mutex(device_key) as state_path:
             now = _now_ms()
             state = self._load_state(state_path, device_key)
-            self._reconcile_expired(state, now)
-            self._save_state(state_path, state)
+            if self._reconcile_expired(state, now):
+                self._save_state(state_path, state)
             return state
 
     def list_reservations(self) -> list[dict]:
         results = []
-        now = _now_ms()
         for child in sorted(self.root.iterdir()):
             sp = child / "state.json"
             if not sp.is_file():

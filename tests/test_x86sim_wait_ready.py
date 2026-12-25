@@ -62,8 +62,23 @@ def driver(phone):
     return drv
 
 
-@patch("ios_x86sim.sleep", lambda _seconds: None)
 class X86SimWaitReadyTest(unittest.TestCase):
+    def setUp(self):
+        self._now = 1000.0
+
+        def _fake_monotonic():
+            return self._now
+
+        def _fake_sleep(seconds):
+            self._now += max(0.0, float(seconds)) if seconds and seconds > 0 else 0.05
+
+        p_mono = patch("ios_x86sim.monotonic", side_effect=_fake_monotonic)
+        p_sleep = patch("ios_x86sim.sleep", side_effect=_fake_sleep)
+        p_mono.start()
+        p_sleep.start()
+        self.addCleanup(p_mono.stop)
+        self.addCleanup(p_sleep.stop)
+
     def test_capabilities_advertise_wait_ready_and_restart(self):
         capabilities = driver(FakePhone()).capabilities()
         self.assertIn("app.wait_ready", capabilities)

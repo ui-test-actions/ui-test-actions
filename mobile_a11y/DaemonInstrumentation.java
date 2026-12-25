@@ -27,16 +27,9 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -49,14 +42,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * (adbd uid 2000/0 + bearer token), combining:
  * - TalkBack-safe UiAutomation (FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES)
  * - Event-driven dirty tracking (OnAccessibilityEventListener + monotonic eventSeq)
- * - 8-thread parallel sibling child reads with deterministic DFS JSON output
- * - Direct UTF-8 JSON serialization (zero XML build/parse overhead)
+ * - Deterministic sequential DFS traversal & direct UTF-8 JSON serialization
  * - Bounded waitForIdle (never hangs on continuous animations)
  */
 public final class DaemonInstrumentation extends Instrumentation {
     private static final int MAX_NODES = 4000;
     private static final int MAX_DEPTH = 48;
-    private static final int READ_THREADS = 8;
     private static final long CACHE_MAX_AGE_MS = 350L;
     private static final int RELEVANT_EVENTS =
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
@@ -76,10 +67,12 @@ public final class DaemonInstrumentation extends Instrumentation {
     private long startedUptimeMs = 0L;
 
     private UiAutomation automation;
-    private ExecutorService readPool;
     private long cachedSeq = -1L;
     private long cachedAtUptimeMs = 0L;
-    private String cachedJson = null;
+    private String cachedBodyJson = null;
+    private boolean cachedInvalidated = false;
+    private long cachedExtractMs = 0L;
+    private boolean cachedActiveOnly = false;
 
     @Override
     public void onCreate(Bundle arguments) {
@@ -100,15 +93,6 @@ public final class DaemonInstrumentation extends Instrumentation {
     @Override
     public void onStart() {
         startedUptimeMs = SystemClock.uptimeMillis();
-        readPool = Executors.newFixedThreadPool(READ_THREADS, new ThreadFactory() {
-            private int idx = 0;
-            @Override
-            public Thread newThread(Runnable r) {
-                Thread t = new Thread(r, "uita-a11y-" + (++idx));
-                t.setDaemon(true);
-                return t;
-            }
-        });
 
         try {
             automation = connectUiAutomation();
@@ -142,9 +126,6 @@ public final class DaemonInstrumentation extends Instrumentation {
             System.err.println("UITA_A11Y_ERROR " + t.getClass().getSimpleName() + ": " + t.getMessage());
             System.err.flush();
         } finally {
-            if (readPool != null) {
-                readPool.shutdownNow();
-            }
             if (automation != null) {
                 try {
                     automation.setOnAccessibilityEventListener(null);
@@ -283,7 +264,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         if ("invalidate".equals(cmd)) {
             boolean cleared = clearAccessibilityCache(automation);
             cachedSeq = -1L;
-            cachedJson = null;
+            cachedBodyJson = null;
             eventSeq.incrementAndGet();
             return "{\"ok\":true,\"cache_invalidated\":" + cleared
                     + ",\"event_seq\":" + eventSeq.get() + "}";
@@ -291,6 +272,9 @@ public final class DaemonInstrumentation extends Instrumentation {
         if ("quit".equals(cmd)) {
             running.set(false);
             return "{\"ok\":true,\"closing\":true}";
+        }
+        if ("windows".equals(cmd)) {
+            return handleWindows();
         }
         if ("tap".equals(cmd)) {
             return handleTap(parts);
@@ -310,6 +294,7 @@ public final class DaemonInstrumentation extends Instrumentation {
         if ("snapshot".equals(cmd)) {
             boolean forceRefresh = false;
             boolean includeHidden = true;
+            boolean activeOnly = false;
             int waitIdleMs = 0;
             int waitQuietMs = 80;
             int maxDepth = MAX_DEPTH;
@@ -319,6 +304,8 @@ public final class DaemonInstrumentation extends Instrumentation {
                     forceRefresh = true;
                 } else if ("hidden=0".equals(arg)) {
                     includeHidden = false;
+                } else if ("scope=active".equals(arg)) {
+                    activeOnly = true;
                 } else if (arg.startsWith("idle=")) {
                     waitIdleMs = parseInt(arg.substring(5), 0);
                 } else if (arg.startsWith("quiet=")) {
@@ -327,7 +314,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                     maxDepth = Math.max(1, Math.min(MAX_DEPTH, parseInt(arg.substring(6), MAX_DEPTH)));
                 }
             }
-            return captureSnapshotJson(forceRefresh, includeHidden, waitIdleMs, waitQuietMs, maxDepth);
+            return captureSnapshotJson(forceRefresh, includeHidden, activeOnly, waitIdleMs, waitQuietMs, maxDepth);
         }
         return "{\"ok\":false,\"error\":\"unknown_command\"}";
     }
@@ -342,7 +329,7 @@ public final class DaemonInstrumentation extends Instrumentation {
 
     private void markMutated() {
         cachedSeq = -1L;
-        cachedJson = null;
+        cachedBodyJson = null;
         eventSeq.incrementAndGet();
     }
 
@@ -773,15 +760,20 @@ public final class DaemonInstrumentation extends Instrumentation {
                     SystemClock.sleep(target - now);
                 }
                 MotionEvent move = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy);
-                automation.injectInputEvent(move, true);
+                // Async intermediate ACTION_MOVE avoids VSync/InputDispatcher stalls (~35-45ms/step),
+                // while ACTION_DOWN and ACTION_UP remain synchronous to preserve ordering and fling velocity.
+                automation.injectInputEvent(move, false);
                 move.recycle();
             }
             if (endHoldMs > 0) {
                 SystemClock.sleep(endHoldMs);
             }
             MotionEvent up = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2);
-            automation.injectInputEvent(up, true);
+            boolean upOk = automation.injectInputEvent(up, true);
             up.recycle();
+            if (!upOk) {
+                return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
+            }
             markMutated();
             return "{\"ok\":true,\"method\":\"daemon_inject\",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
         } catch (Throwable t) {
@@ -807,15 +799,34 @@ public final class DaemonInstrumentation extends Instrumentation {
                 InputDevice.SOURCE_TOUCHSCREEN, 0);
     }
 
+    private static int modifierMetaMask(int keyCode) {
+        if (keyCode == KeyEvent.KEYCODE_CTRL_LEFT || keyCode == KeyEvent.KEYCODE_CTRL_RIGHT) {
+            return KeyEvent.META_CTRL_ON | (keyCode == KeyEvent.KEYCODE_CTRL_LEFT ? KeyEvent.META_CTRL_LEFT_ON : KeyEvent.META_CTRL_RIGHT_ON);
+        }
+        if (keyCode == KeyEvent.KEYCODE_ALT_LEFT || keyCode == KeyEvent.KEYCODE_ALT_RIGHT) {
+            return KeyEvent.META_ALT_ON | (keyCode == KeyEvent.KEYCODE_ALT_LEFT ? KeyEvent.META_ALT_LEFT_ON : KeyEvent.META_ALT_RIGHT_ON);
+        }
+        if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
+            return KeyEvent.META_SHIFT_ON | (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT ? KeyEvent.META_SHIFT_LEFT_ON : KeyEvent.META_SHIFT_RIGHT_ON);
+        }
+        if (keyCode == KeyEvent.KEYCODE_META_LEFT || keyCode == KeyEvent.KEYCODE_META_RIGHT) {
+            return KeyEvent.META_META_ON | (keyCode == KeyEvent.KEYCODE_META_LEFT ? KeyEvent.META_META_LEFT_ON : KeyEvent.META_META_RIGHT_ON);
+        }
+        return 0;
+    }
+
     private String handleKey(String[] parts) {
         String keyName = null;
         int meta = 0;
+        String modsRaw = null;
         for (int i = 2; i < parts.length; i++) {
             String arg = parts[i];
             if (arg.startsWith("name=")) {
                 keyName = arg.substring(5);
             } else if (arg.startsWith("meta=")) {
                 meta = parseInt(arg.substring(5), 0);
+            } else if (arg.startsWith("mods=")) {
+                modsRaw = arg.substring(5);
             }
         }
         if (keyName == null || keyName.isEmpty()) {
@@ -825,14 +836,56 @@ public final class DaemonInstrumentation extends Instrumentation {
         if (code == KeyEvent.KEYCODE_UNKNOWN) {
             return "{\"ok\":false,\"error\":\"unknown_key\"}";
         }
+        List<Integer> modCodes = new ArrayList<Integer>();
+        if (modsRaw != null && !modsRaw.isEmpty()) {
+            String[] tokens = modsRaw.split(",");
+            for (String tok : tokens) {
+                if (tok.isEmpty()) continue;
+                int mc = KeyEvent.keyCodeFromString(tok);
+                if (mc == KeyEvent.KEYCODE_UNKNOWN) {
+                    return "{\"ok\":false,\"error\":\"unknown_modifier\"}";
+                }
+                modCodes.add(mc);
+            }
+        }
         long t0 = SystemClock.uptimeMillis();
         try {
             long now = SystemClock.uptimeMillis();
-            KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta,
-                    -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
-            KeyEvent up = new KeyEvent(now, now + 5, KeyEvent.ACTION_UP, code, 0, meta,
-                    -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
-            boolean ok = automation.injectInputEvent(down, true) && automation.injectInputEvent(up, true);
+            int activeMeta = meta;
+            List<Integer> pressedMods = new ArrayList<Integer>();
+            boolean ok = true;
+            try {
+                for (int mc : modCodes) {
+                    activeMeta |= modifierMetaMask(mc);
+                    KeyEvent mDown = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, mc, 0, activeMeta,
+                            -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                    if (!automation.injectInputEvent(mDown, true)) {
+                        ok = false;
+                        break;
+                    }
+                    pressedMods.add(mc);
+                    now = SystemClock.uptimeMillis();
+                }
+                if (ok) {
+                    KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, activeMeta,
+                            -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                    KeyEvent up = new KeyEvent(now, now + 5, KeyEvent.ACTION_UP, code, 0, activeMeta,
+                            -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                    ok = automation.injectInputEvent(down, true) && automation.injectInputEvent(up, true);
+                }
+            } finally {
+                for (int i = pressedMods.size() - 1; i >= 0; i--) {
+                    int mc = pressedMods.get(i);
+                    activeMeta &= ~modifierMetaMask(mc);
+                    long tUp = SystemClock.uptimeMillis();
+                    KeyEvent mUp = new KeyEvent(tUp, tUp, KeyEvent.ACTION_UP, mc, 0, activeMeta,
+                            -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                    try {
+                        automation.injectInputEvent(mUp, true);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
             if (!ok) {
                 return "{\"ok\":false,\"error\":\"inject_key_failed\"}";
             }
@@ -843,93 +896,27 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
     }
 
-    private String captureSnapshotJson(
-            boolean forceRefresh, boolean includeHidden, int waitIdleMs, int waitQuietMs, int maxDepth) {
+    private String handleWindows() {
         long t0 = SystemClock.uptimeMillis();
-        if (waitIdleMs > 0) {
-            try {
-                automation.waitForIdle(Math.min(waitQuietMs, waitIdleMs), waitIdleMs);
-            } catch (TimeoutException ignored) {
-            } catch (Throwable ignored) {
-            }
-        }
-        long seqBefore = eventSeq.get();
-        if (!forceRefresh && includeHidden && maxDepth == MAX_DEPTH
-                && cachedJson != null && cachedSeq == seqBefore
-                && (t0 - cachedAtUptimeMs) <= CACHE_MAX_AGE_MS) {
-            long elapsed = SystemClock.uptimeMillis() - t0;
-            // Inject fresh cache_hit=true envelope quickly
-            return cachedJson.replace("\"cache_hit\":false", "\"cache_hit\":true")
-                    .replace("\"total_ms\":0", "\"total_ms\":" + elapsed);
-        }
-
-        if (forceRefresh) {
-            cachedSeq = -1L;
-            cachedAtUptimeMs = 0L;
-            cachedJson = null;
-        }
-        boolean cacheInvalidated = false;
-        if (forceRefresh || cachedSeq != seqBefore) {
-            cacheInvalidated = clearAccessibilityCache(automation);
-        }
-
         List<WindowEntry> windows = collectWindows();
-        long tExtract = SystemClock.uptimeMillis();
-        List<CapturedNode> nodes = new ArrayList<CapturedNode>(256);
-        int[] counter = new int[] {0};
-
-        for (WindowEntry win : windows) {
-            if (win.root != null && counter[0] < MAX_NODES) {
-                int startIdx = nodes.size();
-                traverseNode(win.root, null, win.id, 0, maxDepth, includeHidden, win.active || win.focused, nodes, counter);
-                // On Android API 35/36, Compose AlertDialog / ModalBottomSheet windows can report
-                // isVisibleToUser()==false on every node in the active dialog window despite valid
-                // positive screen bounds. If an active/focused window has nodes with valid bounds
-                // inside the window and ZERO nodes reported visibleToUser, recover their visibility.
-                if (win.active || win.focused) {
-                    boolean anyVisToUser = false;
-                    for (int k = startIdx; k < nodes.size(); k++) {
-                        if (nodes.get(k).visibleToUser && nodes.get(k).width > 0 && nodes.get(k).height > 0) {
-                            anyVisToUser = true;
-                            break;
-                        }
-                    }
-                    if (!anyVisToUser && nodes.size() > startIdx) {
-                        boolean hasWinBounds = win.bounds != null && win.bounds.width() > 0 && win.bounds.height() > 0;
-                        for (int k = startIdx; k < nodes.size(); k++) {
-                            CapturedNode cn = nodes.get(k);
-                            if (cn.width > 0 && cn.height > 0) {
-                                if (!hasWinBounds || Rect.intersects(
-                                        new Rect(cn.left, cn.top, cn.left + cn.width, cn.top + cn.height),
-                                        win.bounds)) {
-                                    cn.visible = true;
-                                }
-                            }
-                        }
+        try {
+            StringBuilder sb = new StringBuilder(Math.max(512, windows.size() * 200));
+            sb.append("{\"ok\":true,\"windows\":[");
+            appendWindowsJson(sb, windows);
+            sb.append("],\"total_ms\":").append(SystemClock.uptimeMillis() - t0).append('}');
+            return sb.toString();
+        } finally {
+            if (Build.VERSION.SDK_INT < 33) {
+                for (WindowEntry win : windows) {
+                    if (win.root != null) {
+                        recycleQuietly(win.root);
                     }
                 }
             }
         }
-        long tTraverse = SystemClock.uptimeMillis();
+    }
 
-        // Recycle roots on API < 33
-        if (Build.VERSION.SDK_INT < 33) {
-            for (WindowEntry win : windows) {
-                if (win.root != null) {
-                    try {
-                        win.root.recycle();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-        }
-
-        StringBuilder sb = new StringBuilder(Math.max(4096, nodes.size() * 240));
-        sb.append("{\"ok\":true,\"cache_hit\":false,\"cache_invalidated\":")
-                .append(cacheInvalidated)
-                .append(",\"event_seq\":").append(eventSeq.get())
-                .append(",\"extract_ms\":").append(tTraverse - tExtract)
-                .append(",\"total_ms\":0,\"windows\":[");
+    private static void appendWindowsJson(StringBuilder sb, List<WindowEntry> windows) {
         for (int i = 0; i < windows.size(); i++) {
             if (i > 0) sb.append(',');
             WindowEntry w = windows.get(i);
@@ -956,6 +943,120 @@ public final class DaemonInstrumentation extends Instrumentation {
             }
             sb.append('}');
         }
+    }
+
+    private String captureSnapshotJson(
+            boolean forceRefresh, boolean includeHidden, boolean activeOnly,
+            int waitIdleMs, int waitQuietMs, int maxDepth) {
+        long t0 = SystemClock.uptimeMillis();
+        if (waitIdleMs > 0) {
+            try {
+                automation.waitForIdle(Math.min(waitQuietMs, waitIdleMs), waitIdleMs);
+            } catch (TimeoutException ignored) {
+            } catch (Throwable ignored) {
+            }
+        }
+        long seqBefore = eventSeq.get();
+        if (!forceRefresh && includeHidden && maxDepth == MAX_DEPTH
+                && cachedBodyJson != null && cachedSeq == seqBefore
+                && cachedActiveOnly == activeOnly
+                && (t0 - cachedAtUptimeMs) <= CACHE_MAX_AGE_MS) {
+            long elapsed = SystemClock.uptimeMillis() - t0;
+            return "{\"ok\":true,\"cache_hit\":true,\"cache_invalidated\":" + cachedInvalidated
+                    + ",\"event_seq\":" + seqBefore
+                    + ",\"extract_ms\":" + cachedExtractMs
+                    + ",\"total_ms\":" + elapsed
+                    + cachedBodyJson;
+        }
+
+        if (forceRefresh) {
+            cachedSeq = -1L;
+            cachedAtUptimeMs = 0L;
+            cachedBodyJson = null;
+        }
+        boolean cacheInvalidated = false;
+        if (forceRefresh || cachedSeq != seqBefore) {
+            cacheInvalidated = clearAccessibilityCache(automation);
+        }
+
+        List<WindowEntry> windows = collectWindows();
+        long tExtract = SystemClock.uptimeMillis();
+        List<CapturedNode> nodes = new ArrayList<CapturedNode>(256);
+        int[] counter = new int[] {0};
+
+        boolean anyActiveWin = false;
+        if (activeOnly) {
+            for (WindowEntry w : windows) {
+                if (w.root != null && (w.active || w.focused || w.modal)) {
+                    anyActiveWin = true;
+                    break;
+                }
+            }
+        }
+
+        for (WindowEntry win : windows) {
+            if (activeOnly && anyActiveWin && !win.active && !win.focused && !win.modal) {
+                continue;
+            }
+            if (win.root != null && counter[0] < MAX_NODES) {
+                int startIdx = nodes.size();
+                traverseNode(win.root, null, win.id, 0, maxDepth, includeHidden, win.active || win.focused, nodes, counter);
+                // On Android API 35/36, Compose AlertDialog / ModalBottomSheet windows can report
+                // isVisibleToUser()==false on every node in the active dialog window despite valid
+                // positive screen bounds. If an active/focused window has ZERO nodes reporting
+                // visibleToUser (including when includeHidden==false filtered them all out),
+                // recover visibility for nodes with positive bounds inside the window.
+                if (win.active || win.focused) {
+                    boolean anyVisToUser = false;
+                    for (int k = startIdx; k < nodes.size(); k++) {
+                        if (nodes.get(k).visibleToUser && nodes.get(k).width > 0 && nodes.get(k).height > 0) {
+                            anyVisToUser = true;
+                            break;
+                        }
+                    }
+                    if (!anyVisToUser && !includeHidden && nodes.size() == startIdx) {
+                        traverseNode(win.root, null, win.id, 0, maxDepth, true, true, nodes, counter);
+                    }
+                    if (!anyVisToUser && nodes.size() > startIdx) {
+                        boolean hasWinBounds = win.bounds != null && win.bounds.width() > 0 && win.bounds.height() > 0;
+                        for (int k = startIdx; k < nodes.size(); k++) {
+                            CapturedNode cn = nodes.get(k);
+                            if (cn.width > 0 && cn.height > 0) {
+                                if (!hasWinBounds || Rect.intersects(
+                                        new Rect(cn.left, cn.top, cn.left + cn.width, cn.top + cn.height),
+                                        win.bounds)) {
+                                    cn.visible = true;
+                                }
+                            }
+                        }
+                        if (!includeHidden) {
+                            for (int k = nodes.size() - 1; k >= startIdx; k--) {
+                                if (!nodes.get(k).visible) {
+                                    nodes.remove(k);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        long tTraverse = SystemClock.uptimeMillis();
+
+        // Recycle roots on API < 33
+        if (Build.VERSION.SDK_INT < 33) {
+            for (WindowEntry win : windows) {
+                if (win.root != null) {
+                    try {
+                        win.root.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        StringBuilder sb = new StringBuilder(Math.max(4096, nodes.size() * 240));
+        sb.append(",\"windows\":[");
+        appendWindowsJson(sb, windows);
         sb.append("],\"nodes\":[");
         for (int i = 0; i < nodes.size(); i++) {
             if (i > 0) sb.append(',');
@@ -1003,21 +1104,29 @@ public final class DaemonInstrumentation extends Instrumentation {
             sb.append('}');
         }
         long tDone = SystemClock.uptimeMillis();
+        long extractMs = tTraverse - tExtract;
         sb.append("],\"serialize_ms\":").append(tDone - tTraverse).append('}');
-        String json = sb.toString();
+        String bodyJson = sb.toString();
         long seqAfter = eventSeq.get();
         // Only cache when no accessibility event arrived mid-traversal; stamping seqAfter onto
         // a pre-transition tree would poison subsequent polls until the next unrelated event.
         if (includeHidden && maxDepth == MAX_DEPTH && seqAfter == seqBefore) {
             cachedSeq = seqBefore;
             cachedAtUptimeMs = tDone;
-            cachedJson = json;
+            cachedBodyJson = bodyJson;
+            cachedInvalidated = cacheInvalidated;
+            cachedExtractMs = extractMs;
+            cachedActiveOnly = activeOnly;
         } else {
             cachedSeq = -1L;
             cachedAtUptimeMs = 0L;
-            cachedJson = null;
+            cachedBodyJson = null;
         }
-        return json.replace("\"total_ms\":0", "\"total_ms\":" + (tDone - t0));
+        return "{\"ok\":true,\"cache_hit\":false,\"cache_invalidated\":" + cacheInvalidated
+                + ",\"event_seq\":" + seqAfter
+                + ",\"extract_ms\":" + extractMs
+                + ",\"total_ms\":" + (tDone - t0)
+                + bodyJson;
     }
 
     private List<WindowEntry> collectWindows() {
@@ -1077,6 +1186,12 @@ public final class DaemonInstrumentation extends Instrumentation {
                         focused,
                         modal,
                         root));
+                if (Build.VERSION.SDK_INT < 33) {
+                    try {
+                        w.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         }
         // Always check getRootInActiveWindow() so newly presented Compose Dialog / AlertDialog windows
@@ -1094,19 +1209,35 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
         if (activeRoot != null) {
             int activeWinId = activeRoot.getWindowId();
-            if (!hasActiveRoot || !seenWindowIdsWithRoot.contains(activeWinId)) {
+            String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
+            WindowEntry existing = null;
+            for (WindowEntry entry : result) {
+                if (winKey.equals(entry.id)) {
+                    existing = entry;
+                    break;
+                }
+            }
+            if (existing != null) {
+                existing.active = true;
+                existing.focused = true;
+                if (existing.root == null) {
+                    existing.root = activeRoot;
+                    if (existing.ownerApp.isEmpty() && activeRoot.getPackageName() != null) {
+                        existing.ownerApp = activeRoot.getPackageName().toString();
+                        if (existing.title.isEmpty()) {
+                            existing.title = existing.ownerApp;
+                        }
+                    }
+                } else if (Build.VERSION.SDK_INT < 33) {
+                    recycleQuietly(activeRoot);
+                }
+            } else {
                 Rect b = new Rect();
                 activeRoot.getBoundsInScreen(b);
                 String pkg = activeRoot.getPackageName() != null ? activeRoot.getPackageName().toString() : "";
-                String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
                 result.add(new WindowEntry(
                         winKey, pkg, pkg, classifyWindowType(AccessibilityWindowInfo.TYPE_APPLICATION, pkg),
                         b, result.size() + 1, true, true, false, activeRoot));
-            } else if (Build.VERSION.SDK_INT < 33) {
-                try {
-                    activeRoot.recycle();
-                } catch (Throwable ignored) {
-                }
             }
         }
         return result;
@@ -1188,7 +1319,10 @@ public final class DaemonInstrumentation extends Instrumentation {
 
             if (!password) {
                 AccessibilityNodeInfo.RangeInfo range = node.getRangeInfo();
-                if (range != null) {
+                if (range != null
+                        && Float.isFinite(range.getMin())
+                        && Float.isFinite(range.getMax())
+                        && Float.isFinite(range.getCurrent())) {
                     cn.hasRange = true;
                     cn.rangeMin = range.getMin();
                     cn.rangeMax = range.getMax();
@@ -1232,40 +1366,14 @@ public final class DaemonInstrumentation extends Instrumentation {
     }
 
     private List<AccessibilityNodeInfo> readChildren(final AccessibilityNodeInfo parent, int count) {
-        if (count <= 3 || readPool == null) {
-            List<AccessibilityNodeInfo> list = new ArrayList<AccessibilityNodeInfo>(count);
-            for (int i = 0; i < count; i++) {
-                try {
-                    list.add(parent.getChild(i));
-                } catch (Throwable ignored) {
-                    list.add(null);
-                }
-            }
-            return list;
-        }
+        // Sequential child reads avoid 8-thread pool overhead, AccessibilityCache lock contention,
+        // and leaked AccessibilityNodeInfo instances on Future timeouts.
         List<AccessibilityNodeInfo> list = new ArrayList<AccessibilityNodeInfo>(count);
-        for (int start = 0; start < count; start += READ_THREADS) {
-            int end = Math.min(count, start + READ_THREADS);
-            List<Future<AccessibilityNodeInfo>> futures = new ArrayList<Future<AccessibilityNodeInfo>>(end - start);
-            for (int i = start; i < end; i++) {
-                final int idx = i;
-                futures.add(readPool.submit(new Callable<AccessibilityNodeInfo>() {
-                    @Override
-                    public AccessibilityNodeInfo call() {
-                        try {
-                            return parent.getChild(idx);
-                        } catch (Throwable ignored) {
-                            return null;
-                        }
-                    }
-                }));
-            }
-            for (Future<AccessibilityNodeInfo> f : futures) {
-                try {
-                    list.add(f.get(3, TimeUnit.SECONDS));
-                } catch (Throwable ignored) {
-                    list.add(null);
-                }
+        for (int i = 0; i < count; i++) {
+            try {
+                list.add(parent.getChild(i));
+            } catch (Throwable ignored) {
+                list.add(null);
             }
         }
         return list;
@@ -1304,15 +1412,15 @@ public final class DaemonInstrumentation extends Instrumentation {
 
     private static final class WindowEntry {
         final String id;
-        final String title;
-        final String ownerApp;
+        String title;
+        String ownerApp;
         final String type;
         final Rect bounds;
         final int layer;
-        final boolean active;
-        final boolean focused;
+        boolean active;
+        boolean focused;
         final boolean modal;
-        final AccessibilityNodeInfo root;
+        AccessibilityNodeInfo root;
 
         WindowEntry(String id, String title, String ownerApp, String type, Rect bounds,
                     int layer, boolean active, boolean focused, boolean modal, AccessibilityNodeInfo root) {

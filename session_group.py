@@ -52,6 +52,14 @@ _ENV_FORWARD_KEYS = {
     "remote_ios_host": "UI_TEST_REMOTE_IOS_HOST",
     "ios_target_app": "UI_TEST_IOS_TARGET_APP",
     "ios_pairing_bundle_env": "UI_TEST_IOS_PAIRING_BUNDLE_ENV",
+    "ios_auto_launch": "UI_TEST_IOS_AUTO_LAUNCH",
+    "ios_runner_ipa": "UI_TEST_IOS_RUNNER_IPA",
+    "ios_runner_host_ipa": "UI_TEST_IOS_RUNNER_HOST_IPA",
+    "ios_xctest_in_tunnel": "UI_TEST_IOS_XCTEST_IN_TUNNEL",
+    "ios_wan_tuning": "UI_TEST_IOS_WAN_TUNING",
+    "ios_reuse_runner": "UI_TEST_IOS_REUSE_RUNNER",
+    "android_a11y_daemon": "UI_TEST_ANDROID_A11Y_DAEMON",
+    "dismiss_accessibility_prompt": "UI_TEST_DISMISS_ACCESSIBILITY_PROMPT",
     "remote_android_endpoint": "UI_TEST_REMOTE_ANDROID_ENDPOINT",
     "app_ids": "UI_TEST_APP_IDS",
     "app_installs": "UI_TEST_APP_INSTALLS",
@@ -72,14 +80,28 @@ _ENV_FORWARD_KEYS = {
 
 def _write_private_file(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fh = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-    except BaseException:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        fh.write(text)
+        fh.flush()
+        fh.close()
+        fh = None
         with suppress(OSError):
-            os.close(fd)
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if fh is not None:
+            with suppress(OSError):
+                fh.close()
+        elif fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            tmp.unlink(missing_ok=True)
         raise
     with suppress(OSError):
         os.chmod(path, 0o600)

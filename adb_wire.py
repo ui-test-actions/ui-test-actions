@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import socket
 import struct
+import time
 
 
 class AdbWireUnavailable(RuntimeError):
@@ -50,9 +51,25 @@ def resolve_adb_server_address() -> tuple[str, int] | None:
     return ("127.0.0.1", 5037)
 
 
-def _recv_exact(sock: socket.socket, count: int) -> bytes:
+def _remaining_timeout(deadline: float, total_timeout: float, label: str) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError(f"ADB {label} timed out after {total_timeout}s")
+    return rem
+
+
+def _recv_exact(
+    sock: socket.socket,
+    count: int,
+    *,
+    deadline: float | None = None,
+    total_timeout: float = 20.0,
+    label: str = "wire",
+) -> bytes:
     buf = bytearray()
     while len(buf) < count:
+        if deadline is not None:
+            sock.settimeout(_remaining_timeout(deadline, total_timeout, label))
         chunk = sock.recv(count - len(buf))
         if not chunk:
             raise EOFError("ADB server closed connection unexpectedly")
@@ -97,11 +114,14 @@ def _open_transport(serial: str, *, timeout: float) -> socket.socket:
 
 def exec_out(serial: str, command: str, *, timeout: float = 20.0) -> bytes:
     """Run `adb -s <serial> exec-out <command>` directly over TCP and return raw binary stdout."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
     sock = _open_transport(serial, timeout=timeout)
     try:
+        sock.settimeout(_remaining_timeout(deadline, timeout, "exec-out"))
         _send_cmd(sock, f"exec:{command}")
         chunks: list[bytes] = []
         while True:
+            sock.settimeout(_remaining_timeout(deadline, timeout, "exec-out"))
             chunk = sock.recv(65536)
             if not chunk:
                 break
@@ -123,20 +143,25 @@ def shell_v2(serial: str, command: str, *, timeout: float = 20.0) -> tuple[int, 
 
     Returns `(exit_code, stdout_bytes, stderr_bytes)` with zero subprocess overhead.
     """
+    deadline = time.monotonic() + max(0.1, float(timeout))
     sock = _open_transport(serial, timeout=timeout)
     try:
+        sock.settimeout(_remaining_timeout(deadline, timeout, "shell_v2"))
         _send_cmd(sock, f"shell,v2,TERM=dumb:{command}")
         stdout_parts: list[bytes] = []
         stderr_parts: list[bytes] = []
-        exit_code = 0
+        exit_code = None
         while True:
             try:
-                hdr = _recv_exact(sock, 5)
+                hdr = _recv_exact(sock, 5, deadline=deadline, total_timeout=timeout, label="shell_v2")
             except EOFError:
                 break
             pkt_id = hdr[0]
             pkt_len = struct.unpack("<I", hdr[1:5])[0]
-            data = _recv_exact(sock, pkt_len) if pkt_len > 0 else b""
+            data = (
+                _recv_exact(sock, pkt_len, deadline=deadline, total_timeout=timeout, label="shell_v2")
+                if pkt_len > 0 else b""
+            )
             if pkt_id == 1:
                 stdout_parts.append(data)
             elif pkt_id == 2:
@@ -144,6 +169,8 @@ def shell_v2(serial: str, command: str, *, timeout: float = 20.0) -> tuple[int, 
             elif pkt_id == 3:
                 exit_code = data[0] if data else 0
                 break
+        if exit_code is None:
+            raise AdbWireUnavailable("ADB shell_v2 closed before exit packet")
         return exit_code, b"".join(stdout_parts), b"".join(stderr_parts)
     except socket.timeout:
         raise TimeoutError(f"ADB shell_v2 timed out after {timeout}s") from None

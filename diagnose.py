@@ -88,8 +88,21 @@ def collect(client, destination, *, report=None, app_id=None, include_content=Fa
             failures[name] = "capture_unavailable"
         return None
 
+    def _fetch_fast(path):
+        try:
+            return client.fetch(path, retries=0, busy_wait=0)
+        except TypeError:
+            return client.fetch(path, retries=0)
+
     def command(name, params=None):
-        reply = client.command(name, params or {})
+        prev_busy = getattr(client, "busy_wait", None)
+        if prev_busy is not None:
+            client.busy_wait = 0
+        try:
+            reply = client.command(name, params or {})
+        finally:
+            if prev_busy is not None:
+                client.busy_wait = prev_busy
         if not reply["ok"]:
             raise ValueError("Diagnostic command rejected.")
         return reply["result"]
@@ -99,19 +112,24 @@ def collect(client, destination, *, report=None, app_id=None, include_content=Fa
         return {"target": session["target"], "seconds_remaining": session["seconds_remaining"]}
 
     def capability_schema():
-        data = json.loads(client.fetch("/v2/capabilities", retries=0))
+        data = json.loads(_fetch_fast("/v2/capabilities"))
         return {key: value for key, value in data.items() if key in
                 {"api_version", "target", "commands", "screen", "limits"}}
 
     session = store("session.json", identity)
     if session:
         manifest["target"] = session["target"]
-        store("failure.png", lambda: client.fetch("/v1/screenshot", retries=0), b"\x89PNG\r\n\x1a\n")
+        store("health.json", lambda: json.loads(_fetch_fast("/v1/health")))
+        store("failure.png", lambda: _fetch_fast("/v1/screenshot"), b"\x89PNG\r\n\x1a\n")
         capabilities = store("capabilities.json", capability_schema)
         commands = capabilities.get("commands", {}) if capabilities else {}
         if "tree.snapshot" in commands:
             store("tree.json", lambda: command("tree.snapshot", {"limit": 1200}) if include_content else
                   shape_tree(command("tree.snapshot", {"limit": 1200})))
+        if "ui.windows" in commands:
+            store("windows.json", lambda: command("ui.windows"))
+        if "alert.present" in commands:
+            store("alert.json", lambda: command("alert.present"))
         if "performance.observations" in commands:
             store("timing.json", lambda: command("performance.observations"))
         if app_id and "app.metrics" in commands:
@@ -128,7 +146,7 @@ def collect(client, destination, *, report=None, app_id=None, include_content=Fa
                 command("recording.start", {"duration_seconds": recording_seconds})
                 time.sleep(recording_seconds)
                 result = command("recording.stop")
-                return client.fetch("/v2/recording", retries=0) if result.get("download") == "/v2/recording" else b""
+                return _fetch_fast("/v2/recording") if result.get("download") == "/v2/recording" else b""
 
             store("aftermath.gif", aftermath, b"GIF8")
     manifest["unavailable"] = failures

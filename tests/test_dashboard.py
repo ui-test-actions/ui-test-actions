@@ -15,7 +15,7 @@ class DashboardTest(TestCase):
         sessions.sessions.return_value = [{"device": "linux", "available": True}]
         sessions.device.return_value.action.return_value = {"ok": True}
         with TemporaryDirectory() as directory, create_server(sessions, Path(directory)) as server:
-            worker = Thread(target=server.serve_forever)
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
             worker.start()
             try:
                 port = server.server_port

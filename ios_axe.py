@@ -533,16 +533,24 @@ class AxeSimulator:
         proc = self._serve_proc
         self._serve_proc = None
         self._serve_buf = bytearray()
-        if proc is not None and proc.poll() is None:
+        if proc is not None:
             try:
                 if proc.stdin:
                     proc.stdin.close()
-                proc.wait(timeout=0.35)
+                if proc.poll() is None:
+                    proc.wait(timeout=0.35)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
-                except OSError:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
                     pass
+            finally:
+                if proc.stdout:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
 
     def _axe_oneshot(self, *args, timeout=14, stdin=None):
         self._last_engine = "axe_oneshot"
@@ -567,7 +575,7 @@ class AxeSimulator:
                 return served
         remaining = deadline - time.monotonic()
         if remaining <= 0.4:
-            raise subprocess.TimeoutExpired([self.binary, *args], timeout)
+            raise subprocess.TimeoutExpired([self.binary, *args], total)
         return self._axe_oneshot(*args, timeout=min(total, remaining), stdin=stdin)
 
     def _pid_map(self, *, force=False, timeout=4.0):
@@ -817,8 +825,8 @@ class AxeSimulator:
 
     def _wait_orientation_settled(self, expected, wait_ms=4000):
         deadline = time.monotonic() + max(0.3, wait_ms / 1000.0)
-        last = self.current_orientation()
-        while time.monotonic() < deadline:
+        last = "unknown"
+        while True:
             self.capture_size = None
             current = self.current_orientation()
             last = current
@@ -826,6 +834,8 @@ class AxeSimulator:
                 time.sleep(0.12)
                 self._refresh_viewport()
                 return current, True
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.06)
         return last, (last == expected)
 
@@ -915,7 +925,7 @@ class AxeSimulator:
             "viewport": {"width": vp[0], "height": vp[1]},
             "density_dpi": round(160 * scale),
             "scale": scale,
-            "orientation": self.current_orientation(),
+            "orientation": ("landscape" if vp[0] > vp[1] else "portrait") if (vp[0] and vp[1]) else "unknown",
             "window_size_class": {
                 "width": width_class,
                 "height": height_class,
@@ -1236,16 +1246,52 @@ class AxeSimulator:
             out["docked_offscreen"] = True
         return out
 
+    @staticmethod
+    def _is_keyboard_dismiss_candidate(node, kb_bounds, target_label_lower):
+        """Return True iff *node* is a keyboard key or keyboard-accessory dismiss button (#158)."""
+        if not node.get("visible") or node.get("enabled") is False:
+            return False
+        b = node.get("bounds")
+        if not isinstance(b, dict) or b.get("width", 0) <= 0 or b.get("height", 0) <= 0:
+            return False
+        role = str(node.get("role") or "").lower()
+        if role not in ("button", "key"):
+            return False
+        lbl = str(node.get("label") or "").strip().lower()
+        if lbl != target_label_lower:
+            return False
+        owner = str(node.get("owner_app") or "").lower()
+        native_role = str(node.get("native_role") or "").lower()
+        if role == "key" or owner == "com.apple.inputui" or "keyboard" in native_role:
+            return True
+        if kb_bounds:
+            fy1, fh = b["y"], b["height"]
+            fy2 = fy1 + fh
+            ky1 = kb_bounds["y"]
+            # Inside the bottom software keyboard band (note _detect_keyboard computes kb_bounds
+            # from QWERTY/prediction keys when no explicit keyboard container node is exposed,
+            # so bottom-right keys like "return"/"done"/"go" sit below ky1 and across full width).
+            if fy1 >= ky1 - 8:
+                return True
+            # Explicit keyboard input-accessory toolbar directly atop the keyboard
+            # (never bare "dismiss" or "search" from app sheets or top bars).
+            if target_label_lower in ("done", "hide keyboard", "dismiss keyboard"):
+                if fh <= 64 and (ky1 - 68) <= fy1 and fy2 <= (ky1 + 8):
+                    return True
+        return False
+
     def dismiss_keyboard(self):
         tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
         kb = self._detect_keyboard(tree, self.viewport)
         if not kb["visible"] and not kb["docked_offscreen"]:
             return {"dismissed": True, "was_visible": False}
-        # First try tapping visible Done/Hide keyboard/Search/Return key if present onscreen.
+        # First try tapping a keyboard key or keyboard-accessory dismiss button (#158).
         if kb["visible"]:
-            for label in ("Done", "Hide keyboard", "Dismiss", "Search", "Return", "Go"):
+            kb_bounds = kb.get("bounds")
+            for label in ("Done", "Hide keyboard", "Dismiss keyboard", "Dismiss", "Return", "Go", "Search"):
+                label_lower = label.lower()
                 for node in tree["nodes"]:
-                    if node.get("visible") and node.get("label") == label and node.get("bounds"):
+                    if self._is_keyboard_dismiss_candidate(node, kb_bounds, label_lower):
                         b = node["bounds"]
                         self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
                         time.sleep(0.25)
@@ -1254,21 +1300,19 @@ class AxeSimulator:
                         )
                         if not after["visible"] and not after["docked_offscreen"]:
                             return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+        last_after = kb
         for key_name in ("return", "escape"):
             try:
                 self.key([key_name])
             except (CommandError, RuntimeError):
                 continue
             time.sleep(0.25)
-            after = self._detect_keyboard(
+            last_after = self._detect_keyboard(
                 source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
             )
-            if not after["visible"] and not after["docked_offscreen"]:
+            if not last_after["visible"] and not last_after["docked_offscreen"]:
                 return {"dismissed": True, "was_visible": kb["visible"], "method": key_name}
-        after = self._detect_keyboard(
-            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
-        )
-        return {"dismissed": not after["visible"], "was_visible": kb["visible"], "method": "escape"}
+        return {"dismissed": not last_after["visible"], "was_visible": kb["visible"], "method": "escape"}
 
     def adjust_slider(self, node, percent):
         """Try AXe native slider command when uniquely named/ID'd, else fall back to multi-step drag."""
@@ -1320,9 +1364,11 @@ class AxeSimulator:
         foreground = False
         observed = not metrics["running"]
         source = "simctl" if not metrics["running"] else None
+        self._last_probe_roots = None
         if pid:
             try:
                 roots = self.observe(force_oneshot=force_oneshot, timeout=14.0)
+                self._last_probe_roots = roots
                 observed = True
                 source = "axe_oneshot" if force_oneshot else self._last_engine
                 foreground = any(root.get("pid") == pid for root in roots if isinstance(root, dict))
@@ -1715,13 +1761,16 @@ class AxeSimulator:
         last_reason = "not_started"
         recovered_once = False
         while True:
+            self._last_probe_roots = None
             status, observed, _ = self._app_status_probe(identifier)
             if status["running"] and status["foreground"]:
                 if not require_tree:
                     return {"id": identifier, "ready": True, "pid": status["pid"],
                             "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
                 try:
-                    roots = self.observe()
+                    roots = getattr(self, "_last_probe_roots", None)
+                    if roots is None:
+                        roots = self.observe()
                     tree = source_tree(roots, self.viewport, pid_map=self._pid_map())
                     if len(tree["nodes"]) > 1:
                         if stable_ms > 0:
@@ -1847,6 +1896,8 @@ class AxeSimulator:
                     # the new one (and the containment read-back below would still call that verified).
                     self.key(["command", "a"])
                     self.key(["backspace"])
+                    if target is not None and not params.get("_sensitive"):
+                        self._finish_clear(target)
                 before = self._editable_values() if verify else None
                 if verify and before is None and target is not None:
                     # Without the field's value before typing, a field the keys never reached reads as
@@ -2059,15 +2110,15 @@ class AxeSimulator:
         return {}
 
     def close(self):
+        if getattr(self, "xctest", None) is not None:
+            try:
+                self.xctest.close()
+            except Exception:
+                pass
         if getattr(self, "sim_bridge", None) is not None:
             try:
                 self.sim_bridge.close()
             except Exception:
                 pass
-        if self._serve_proc and self._serve_proc.poll() is None:
-            try:
-                self._serve_proc.stdin.close()
-                self._serve_proc.wait(timeout=3)
-            except (OSError, subprocess.SubprocessError):
-                self._serve_proc.kill()
+        self._reset_serve()
         self.mobile.close()

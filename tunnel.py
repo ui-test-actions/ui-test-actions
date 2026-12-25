@@ -5,6 +5,7 @@ import os
 import platform
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 import time
@@ -23,6 +24,13 @@ CLOUDFLARED_ASSETS = {
     ("Darwin", "arm64"): ("darwin-arm64.tgz", "02fe4bcf08f2c09699cff30658228a739a0c47fb75f3653d1b8772a27ade4462"),
     ("Windows", "amd64"): ("windows-amd64.exe", "341deda3db5ec498a0482254d6c38c0b7cf01a30c37bb5dd95d2216d08955e35"),
 }
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
 def download_tunnel(work):
     architecture = platform.machine().lower()
     architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(architecture, architecture)
@@ -30,19 +38,43 @@ def download_tunnel(work):
     asset = f"cloudflared-{suffix}"
     url = f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/{asset}"
     download = work / asset
-    for attempt in range(3):
+    cache_root = os.environ.get("RUNNER_TEMP") or os.environ.get("UI_TEST_CACHE_DIR")
+    cached_asset = (
+        Path(cache_root) / "uita-cloudflared-cache" / f"{CLOUDFLARED_VERSION}-{asset}"
+        if cache_root else None
+    )
+    reused = False
+    if cached_asset is not None and cached_asset.is_file():
         try:
-            with urlopen(url, timeout=45) as response, download.open("wb") as destination:
-                while chunk := response.read(1024 * 1024):
-                    destination.write(chunk)
-            break
+            if _file_sha256(cached_asset) == digest:
+                shutil.copy2(cached_asset, download)
+                reused = True
         except OSError:
-            if attempt == 2:
-                raise
-            time.sleep(2 ** attempt)
-    with download.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
-            raise RuntimeError("cloudflared download checksum mismatch")
+            reused = False
+    if not reused:
+        for attempt in range(3):
+            try:
+                with urlopen(url, timeout=45) as response, download.open("wb") as destination:
+                    while chunk := response.read(1024 * 1024):
+                        destination.write(chunk)
+                break
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+    if _file_sha256(download) != digest:
+        raise RuntimeError("cloudflared download checksum mismatch")
+    if cached_asset is not None and not reused:
+        tmp_cache = cached_asset.with_name(f".{cached_asset.name}.{os.getpid()}.tmp")
+        try:
+            cached_asset.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(download, tmp_cache)
+            os.replace(tmp_cache, cached_asset)
+        except OSError:
+            try:
+                tmp_cache.unlink(missing_ok=True)
+            except OSError:
+                pass
     binary = work / ("cloudflared.exe" if platform.system() == "Windows" else "cloudflared")
     if suffix.endswith(".tgz"):
         with tarfile.open(download) as archive, binary.open("wb") as destination:

@@ -243,7 +243,11 @@ class _AsyncLoopThread:
         if self._loop is None or self._loop.is_closed():
             raise RuntimeError("Physical iOS background event loop is closed.")
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except BaseException:
+            fut.cancel()
+            raise
 
     def stop(self) -> None:
         loop, self._loop = self._loop, None
@@ -861,7 +865,7 @@ class RemotePhysicalIosDriver:
             if not resolved_exec and isinstance(raw_exec, str) and raw_exec.strip():
                 resolved_exec = raw_exec.strip()
 
-        async def _discover_live_pids(dvt: Any, pc: Any) -> list[int]:
+        async def _discover_live_pids(pc: Any, di: Any) -> list[int]:
             found: list[int] = []
             # 1. Authoritative DVT ProcessControl lookup by exact bundle identifier.
             pid_lookup = getattr(pc, "process_identifier_for_bundle_identifier", None)
@@ -871,17 +875,17 @@ class RemotePhysicalIosDriver:
                     if isinstance(direct_pid, int) and direct_pid > 0:
                         found.append(direct_pid)
             # 2. DVT DeviceInfo proclist scan (catches sibling processes or older DVT stacks).
-            with suppress(Exception):
-                async with dvt_di.DeviceInfo(dvt) as di:
+            if di is not None:
+                with suppress(Exception):
                     procs = await asyncio.wait_for(di.proclist(), timeout=10.0)
-                for pid in _match_proclist_pids(
-                    procs,
-                    bundle_id,
-                    executable_name=resolved_exec,
-                    app_path=app_path,
-                ):
-                    if pid not in found:
-                        found.append(pid)
+                    for pid in _match_proclist_pids(
+                        procs,
+                        bundle_id,
+                        executable_name=resolved_exec,
+                        app_path=app_path,
+                    ):
+                        if pid not in found:
+                            found.append(pid)
             return found
 
         async def _kill_pid(pc: Any, pid: int) -> bool:
@@ -899,28 +903,37 @@ class RemotePhysicalIosDriver:
         killed_any = False
         async with dvt_provider.DvtProvider(self._rsd) as dvt:
             async with process_control.ProcessControl(dvt) as pc:
-                live_pids = await _discover_live_pids(dvt, pc)
-                target_pids = list(live_pids)
-                if (
-                    bundle_id == self.active_bundle_id
-                    and self.active_pid
-                    and int(self.active_pid) not in target_pids
-                ):
-                    target_pids.append(int(self.active_pid))
+                di_cm = dvt_di.DeviceInfo(dvt)
+                di: Any = None
+                with suppress(Exception):
+                    di = await di_cm.__aenter__()
+                try:
+                    live_pids = await _discover_live_pids(pc, di)
+                    target_pids = list(live_pids)
+                    if (
+                        bundle_id == self.active_bundle_id
+                        and self.active_pid
+                        and int(self.active_pid) not in target_pids
+                    ):
+                        target_pids.append(int(self.active_pid))
 
-                for pid in target_pids:
-                    if await _kill_pid(pc, pid):
-                        killed_any = True
+                    for pid in target_pids:
+                        if await _kill_pid(pc, pid):
+                            killed_any = True
 
-                if killed_any and live_pids and verify_exit:
-                    for check_idx in range(6):
-                        await asyncio.sleep(0.35)
-                        remaining = await _discover_live_pids(dvt, pc)
-                        if not remaining:
-                            break
-                        if check_idx in (1, 3):
-                            for pid in remaining:
-                                await _kill_pid(pc, pid)
+                    if killed_any and live_pids and verify_exit:
+                        for check_idx in range(6):
+                            await asyncio.sleep(0.35)
+                            remaining = await _discover_live_pids(pc, di)
+                            if not remaining:
+                                break
+                            if check_idx in (1, 3):
+                                for pid in remaining:
+                                    await _kill_pid(pc, pid)
+                finally:
+                    if di is not None:
+                        with suppress(Exception):
+                            await di_cm.__aexit__(None, None, None)
 
         if bundle_id == self.active_bundle_id:
             self.active_pid = None
@@ -972,7 +985,7 @@ class RemotePhysicalIosDriver:
                 self._teardown_xctest_only()
                 self._loop_thread.run(self._async_teardown_tunnel(), timeout=20.0)
                 self.active_pid = None
-                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=45.0)
+                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
                 if self.active_bundle_id and (self.auto_launch or had_running_app):
                     with suppress(Exception):
                         self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
@@ -1368,22 +1381,36 @@ class RemotePhysicalIosDriver:
         self, x: float, y: float, *, viewport: tuple[int, int], count: int, hold_s: float
     ) -> dict[str, Any]:
         hid = await self._async_ensure_hid()
-        res: dict[str, Any] = {}
-        for _ in range(max(1, count)):
-            res = await hid.tap_point(x, y, viewport=(float(viewport[0]), float(viewport[1])), hold_s=max(0.03, hold_s))
-        return res
+        try:
+            res: dict[str, Any] = {}
+            for _ in range(max(1, count)):
+                res = await hid.tap_point(
+                    x, y, viewport=(float(viewport[0]), float(viewport[1])), hold_s=max(0.03, hold_s)
+                )
+            return res
+        except Exception:
+            await self._async_close_hid()
+            raise
 
     async def _async_native_drag(
         self, x: float, y: float, ex: float, ey: float, *, viewport: tuple[int, int], duration_s: float
     ) -> dict[str, Any]:
         hid = await self._async_ensure_hid()
-        return await hid.drag_points(
-            x, y, ex, ey, viewport=(float(viewport[0]), float(viewport[1])), steps=16, duration_s=duration_s
-        )
+        try:
+            return await hid.drag_points(
+                x, y, ex, ey, viewport=(float(viewport[0]), float(viewport[1])), steps=16, duration_s=duration_s
+            )
+        except Exception:
+            await self._async_close_hid()
+            raise
 
     async def _async_native_type(self, text: str) -> dict[str, Any]:
         hid = await self._async_ensure_hid()
-        return await hid.type_ascii(text)
+        try:
+            return await hid.type_ascii(text)
+        except Exception:
+            await self._async_close_hid()
+            raise
 
     def close(self) -> None:
         with self._lock:

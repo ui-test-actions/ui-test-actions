@@ -399,15 +399,18 @@ class RsdLoopbackForwarder:
             if pumps:
                 await asyncio.gather(*pumps, return_exceptions=True)
         finally:
-            if remote_conn is not None:
-                with suppress(Exception):
-                    await remote_conn.close()
-            elif remote_writer is not None:
-                with suppress(Exception):
-                    remote_writer.close()
             with suppress(BaseException):
                 local_writer.close()
-                await asyncio.wait_for(local_writer.wait_closed(), timeout=1.0)
+            try:
+                if remote_conn is not None:
+                    with suppress(BaseException):
+                        await asyncio.wait_for(remote_conn.close(), timeout=0.5)
+                if remote_writer is not None:
+                    with suppress(BaseException):
+                        remote_writer.close()
+            finally:
+                with suppress(BaseException):
+                    await asyncio.wait_for(local_writer.wait_closed(), timeout=0.5)
 
     async def close(self) -> None:
         self._closing = True
