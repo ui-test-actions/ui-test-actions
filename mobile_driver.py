@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import re
 import secrets
+import select
 from shlex import quote
 import shutil
 import socket
@@ -697,6 +698,9 @@ def _device_installed_apk_sha256(driver, package: str) -> str | None:
 class AndroidAccessibilityDaemon:
     """Persistent unrooted on-device Accessibility daemon over ADB-forwarded abstract Unix socket."""
 
+    # Pre-flight `ping` threshold before a mutating input command on an idle cached TCP socket (#161).
+    IDLE_PING_S = 5.0
+
     def __init__(self, driver):
         self.driver = driver
         self.installed = False
@@ -709,6 +713,7 @@ class AndroidAccessibilityDaemon:
         self._wfile = None
         self._io_lock = threading.Lock()
         self._restarting = False
+        self._last_ok_at = None
 
     def _get_io_lock(self):
         lock = self.__dict__.get("_io_lock")
@@ -802,7 +807,7 @@ class AndroidAccessibilityDaemon:
         # undrained 64 KiB OS pipe buffer can never deadlock am instrument over long sessions.
         stderr_file = tempfile.TemporaryFile(mode="w+b")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_file)
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 15.0
         last_err = None
         try:
             while time.monotonic() < deadline:
@@ -815,8 +820,15 @@ class AndroidAccessibilityDaemon:
                         pass
                     raise RuntimeError(f"Accessibility daemon exited early (rc={self.proc.returncode}): {err_out}")
                 try:
-                    reply = self._send("ping", timeout=1.5)
+                    reply = self._send("ping", timeout=2.5)
                     if reply.get("ok"):
+                        # Warm up the UiAutomation / WindowManager binder over the forwarded
+                        # socket before reporting ready so the first mutating action does not
+                        # pay cold-boot binder/surface initialization latency (#161).
+                        try:
+                            self._send("windows", timeout=5.0)
+                        except (OSError, RuntimeError, ValueError):
+                            pass
                         return reply
                 except (OSError, RuntimeError, ValueError) as exc:
                     last_err = exc
@@ -846,6 +858,114 @@ class AndroidAccessibilityDaemon:
                 except OSError:
                     pass
         self._rfile = self._wfile = self._sock = None
+
+    def _is_socket_stale(self) -> bool:
+        """Detect a peer-closed or errored cached TCP socket before writing a mutating command (#161)."""
+        sock = self._sock
+        if not isinstance(sock, socket.socket):
+            return False
+        try:
+            if sock.fileno() < 0:
+                return True
+            if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
+                return True
+            readable, _, errored = select.select([sock], [], [sock], 0.0)
+            return bool(readable or errored)
+        except (OSError, ValueError):
+            return True
+
+    def _ensure_adb_forward_locked(self) -> bool:
+        driver = self.__dict__.get("driver")
+        local_port = self.__dict__.get("local_port")
+        socket_name = self.__dict__.get("socket_name")
+        if driver is None or local_port is None or not socket_name:
+            return False
+        try:
+            driver.adb("forward", f"tcp:{local_port}", f"localabstract:{socket_name}", timeout=10)
+            return True
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+
+    def _preflight_mutating_socket_locked(self) -> None:
+        """Verify daemon & forwarded socket health BEFORE writing non-idempotent input (#161).
+
+        Any failure here happens strictly BEFORE the input bytes leave Python, so raising a
+        normal RuntimeError lets callers fall back cleanly to TouchInjector / adb shell input
+        with zero risk of double-tap and without false `action_outcome_unknown` (HTTP 503).
+        """
+        proc = self.__dict__.get("proc")
+        rc = proc.poll() if proc is not None else None
+        if isinstance(rc, int):
+            if not self._restart_dead_daemon_locked():
+                raise RuntimeError(f"Accessibility daemon exited before input dispatch (rc={rc})")
+
+        if self._is_socket_stale():
+            self._disconnect()
+
+        # On a real TCP socket that has been idle beyond IDLE_PING_S, send a sub-millisecond
+        # `ping` probe first to catch silent `adb forward` / peer drops before sending input.
+        sock = self._sock
+        last_ok = self.__dict__.get("_last_ok_at")
+        need_ping = (
+            isinstance(sock, socket.socket)
+            and last_ok is not None
+            and (time.monotonic() - last_ok) >= self.IDLE_PING_S
+        )
+        if not need_ping:
+            return
+
+        try:
+            sock.settimeout(2.0)
+            self._wfile.write(f"{self.token} ping\n".encode("utf-8"))
+            self._wfile.flush()
+            raw = self._rfile.readline(65536)
+            if not raw:
+                raise ConnectionResetError("Accessibility daemon closed idle connection")
+            pong = json.loads(raw.decode("utf-8"))
+            if not isinstance(pong, dict) or not pong.get("ok"):
+                raise RuntimeError("Accessibility daemon pre-flight ping rejected")
+            self._last_ok_at = time.monotonic()
+            return
+        except (OSError, ValueError, RuntimeError):
+            self._disconnect()
+
+        # Recover idle forward/socket before dispatching input.
+        proc = self.__dict__.get("proc")
+        rc = proc.poll() if proc is not None else None
+        if isinstance(rc, int):
+            if not self._restart_dead_daemon_locked():
+                raise RuntimeError(f"Accessibility daemon exited before input dispatch (rc={rc})")
+            return
+        self._ensure_adb_forward_locked()
+        try:
+            self._connect(timeout=4.0)
+            self._sock.settimeout(2.0)
+            self._wfile.write(f"{self.token} ping\n".encode("utf-8"))
+            self._wfile.flush()
+            raw = self._rfile.readline(65536)
+            if not raw:
+                raise RuntimeError("Accessibility daemon closed connection during pre-flight ping")
+            pong = json.loads(raw.decode("utf-8"))
+            if not isinstance(pong, dict) or not pong.get("ok"):
+                raise RuntimeError("Accessibility daemon rejected pre-flight ping")
+            self._last_ok_at = time.monotonic()
+        except (OSError, ValueError, RuntimeError):
+            self._disconnect()
+            raise
+
+    @staticmethod
+    def _classify_transport_error(exc: BaseException) -> str:
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return "timeout"
+        if isinstance(exc, BrokenPipeError):
+            return "broken_pipe"
+        if isinstance(exc, ConnectionResetError):
+            if "closed" in str(exc).lower():
+                return "eof"
+            return "connection_reset"
+        if isinstance(exc, ValueError):
+            return "invalid_reply"
+        return "io_error"
 
     def _restart_dead_daemon_locked(self) -> bool:
         """Attempt one bounded restart when the instrumentation process died mid-session."""
@@ -884,6 +1004,7 @@ class AndroidAccessibilityDaemon:
                     if raw:
                         data = json.loads(raw.decode("utf-8"))
                         if isinstance(data, dict) and data.get("ok"):
+                            self._last_ok_at = time.monotonic()
                             return True
                 except (OSError, ValueError, RuntimeError):
                     self._disconnect()
@@ -900,13 +1021,19 @@ class AndroidAccessibilityDaemon:
         non_idempotent = mutates_input or op == "set_text"
         last_err = None
         with self._get_io_lock():
+            if mutates_input:
+                self._preflight_mutating_socket_locked()
             restarted = False
             for attempt in range(2):
                 sent = False
+                t_send = time.monotonic()
                 try:
+                    if self._is_socket_stale():
+                        self._disconnect()
                     self._connect(timeout=min(timeout, 4.0))
                     self._sock.settimeout(timeout)
                     wire = f"{self.token} {command_line}\n".encode("utf-8")
+                    t_send = time.monotonic()
                     sent = True
                     self._wfile.write(wire)
                     self._wfile.flush()
@@ -921,17 +1048,45 @@ class AndroidAccessibilityDaemon:
                     last_err = exc
                     self._disconnect()
                     if mutates_input and sent:
+                        reason = self._classify_transport_error(exc)
+                        elapsed_ms = round((time.monotonic() - t_send) * 1000.0, 1)
+                        proc = self.__dict__.get("proc")
+                        raw_rc = proc.poll() if proc is not None else None
+                        daemon_rc = raw_rc if isinstance(raw_rc, int) else None
+                        daemon_alive = (True if raw_rc is None else (False if isinstance(raw_rc, int) else None)) if proc is not None else None
+                        details = {
+                            "operation": op,
+                            "error_type": type(exc).__name__,
+                            "reason": reason,
+                            "timeout_s": round(float(timeout), 2),
+                            "elapsed_ms": elapsed_ms,
+                            "daemon_alive": daemon_alive,
+                            "daemon_rc": daemon_rc,
+                        }
+                        print(
+                            f"AndroidAccessibilityDaemon {op} outcome unknown: "
+                            f"{type(exc).__name__} ({reason}) after {elapsed_ms}ms "
+                            f"(timeout={details['timeout_s']}s, daemon_alive={daemon_alive}, rc={daemon_rc})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         raise CommandError(
-                            "action_outcome_unknown", "Android input was sent but its outcome could not be confirmed.",
-                            503, retryable=False,
+                            "action_outcome_unknown",
+                            f"Android input was sent but its outcome could not be confirmed "
+                            f"({type(exc).__name__}: {reason} after {elapsed_ms:.0f}ms).",
+                            503,
+                            details=details,
+                            retryable=False,
                         ) from None
                     if attempt == 0 and not (non_idempotent and sent):
                         proc = self.__dict__.get("proc")
-                        if proc is not None and proc.poll() is None:
+                        raw_rc = proc.poll() if proc is not None else None
+                        if proc is not None and not isinstance(raw_rc, int):
+                            self._ensure_adb_forward_locked()
                             continue
                         if (
                             proc is not None
-                            and proc.poll() is not None
+                            and isinstance(raw_rc, int)
                             and not non_idempotent
                             and op != "quit"
                             and not restarted
@@ -940,6 +1095,7 @@ class AndroidAccessibilityDaemon:
                             restarted = True
                             continue
                     raise
+                self._last_ok_at = time.monotonic()
                 # A well-formed {"ok": false, ...} reply came from a healthy daemon socket:
                 # do NOT disconnect the socket or misclassify clean rejections as action_outcome_unknown.
                 if not data.get("ok"):
@@ -986,7 +1142,9 @@ class AndroidAccessibilityDaemon:
         if count != 1:
             parts.append(f"count={int(count)}")
             parts.append(f"interval={int(interval_ms)}")
-        return self._send(" ".join(parts), timeout=max(5.0, (hold_ms + count * interval_ms) / 1000.0 + 4.0))
+        # Exceed Android InputManagerService INJECTION_TIMEOUT_MILLIS (5s x 2 sync events = 10s)
+        # so cold-boot software-rendered (Lavapipe) UI stalls do not trigger premature 503s (#161).
+        return self._send(" ".join(parts), timeout=max(12.0, (hold_ms + count * interval_ms) / 1000.0 + 10.0))
 
     def swipe(self, x1, y1, x2, y2, *, duration_ms=250, steps=16, hold_ms=0, end_hold_ms=0):
         parts = [
@@ -999,7 +1157,7 @@ class AndroidAccessibilityDaemon:
             parts.append(f"hold={int(hold_ms)}")
         if end_hold_ms:
             parts.append(f"end_hold={int(end_hold_ms)}")
-        return self._send(" ".join(parts), timeout=max(6.0, (duration_ms + hold_ms + end_hold_ms) / 1000.0 + 4.0))
+        return self._send(" ".join(parts), timeout=max(12.0, (duration_ms + hold_ms + end_hold_ms) / 1000.0 + 10.0))
 
     def key(self, key_name, *, meta=0, mods=None):
         parts = ["key", f"name={key_name}"]
@@ -1007,7 +1165,7 @@ class AndroidAccessibilityDaemon:
             parts.append(f"meta={int(meta)}")
         if mods:
             parts.append("mods=" + ",".join(str(m) for m in mods))
-        return self._send(" ".join(parts), timeout=4.0)
+        return self._send(" ".join(parts), timeout=max(10.0, (len(mods) if mods else 0) * 1.0 + 10.0))
 
     def set_text(
         self,

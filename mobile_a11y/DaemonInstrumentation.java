@@ -207,7 +207,12 @@ public final class DaemonInstrumentation extends Instrumentation {
                 if (line.isEmpty()) {
                     continue;
                 }
-                String reply = dispatchLine(line);
+                String reply;
+                try {
+                    reply = dispatchLine(line);
+                } catch (Throwable t) {
+                    reply = "{\"ok\":false,\"error\":\"internal_" + t.getClass().getSimpleName() + "\"}";
+                }
                 writer.write(reply);
                 writer.write('\n');
                 writer.flush();
