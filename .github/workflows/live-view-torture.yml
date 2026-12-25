@@ -9,7 +9,10 @@ on:
       - '.github/workflows/live-view-torture.yml'
       - 'live.py'
       - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'automation.py'
+      - 'automation_*.py'
       - 'device_isolation.py'
       - 'contract.py'
   workflow_dispatch:

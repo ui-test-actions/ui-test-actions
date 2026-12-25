@@ -4,6 +4,8 @@ on:
     paths:
       - 'live.py'
       - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'agent.py'
       - 'contract.py'
       - 'ios_x86sim.py'
@@ -15,6 +17,8 @@ on:
     paths:
       - 'live.py'
       - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'agent.py'
       - 'contract.py'
       - 'ios_x86sim.py'

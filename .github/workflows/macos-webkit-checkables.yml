@@ -2,7 +2,7 @@ name: Verify macOS WebKit checkables
 run-name: macOS WebKit checkables · ${{ inputs.harness || github.event_name }}
 on:
   pull_request:
-    paths: ['desktop_driver.py', 'automation.py', 'fixtures/webkit_checkbox.py', 'verification/macos-webkit/**', '.github/workflows/macos-webkit-checkables.yml']
+    paths: ['desktop_driver.py', 'desktop_macos.py', 'automation.py', 'automation_*.py', 'fixtures/webkit_checkbox.py', 'verification/macos-webkit/**', '.github/workflows/macos-webkit-checkables.yml']
   workflow_dispatch:
     inputs:
       harness:
