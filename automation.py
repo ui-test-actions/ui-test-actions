@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 from pathlib import Path
 import secrets
 import subprocess
@@ -148,6 +149,59 @@ class Automation:
         self.active_command = None
         self.active_started = None
         self._last_ui_transition_at = 0.0
+        self._ui_state_epoch = 0
+        self._last_screenshot_epoch = -1
+        self._last_tree_fingerprints = OrderedDict()
+
+    def _mark_ui_transition(self, timestamp=None):
+        self._last_ui_transition_at = time.monotonic() if timestamp is None else timestamp
+        self._ui_state_epoch += 1
+
+    def _driver_flush_budgets(self):
+        def _ms(attr):
+            val = getattr(self.driver, attr, 0)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                return max(0.0, float(val))
+            return 0.0
+
+        flush_lag_ms = _ms("framebuffer_flush_lag_ms")
+        stale_flush_ms = max(flush_lag_ms, _ms("stale_frame_flush_ms"))
+        return flush_lag_ms, stale_flush_ms
+
+    @staticmethod
+    def _tree_fingerprint(nodes, foreground_app=""):
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(f"{foreground_app or ''}\0{len(nodes)}\0".encode("utf-8", "replace"))
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            props = node.get("properties") or {}
+            is_password = bool(node.get("password") or props.get("password"))
+            val = "" if is_password else (
+                node.get("value") if node.get("value") is not None else (node.get("text") or "")
+            )
+            part = (
+                f"{node.get('role') or ''}\x1f{node.get('label') or node.get('name') or ''}\x1f"
+                f"{node.get('accessibility_id') or node.get('resource_id') or ''}\x1f"
+                f"{int(bool(node.get('visible', True)))}{int(bool(node.get('enabled', True)))}"
+                f"{int(bool(node.get('selected') or props.get('selected')))}"
+                f"{int(bool(props.get('checked')))}{int(is_password)}\x1f{str(val)[:64]}\x1e"
+            )
+            digest.update(part.encode("utf-8", "replace"))
+        return digest.digest()
+
+    def _record_tree_fingerprint(self, query_key, nodes, foreground_app=""):
+        _, stale_flush_ms = self._driver_flush_budgets()
+        if stale_flush_ms <= 0:
+            return
+        fp = self._tree_fingerprint(nodes, foreground_app)
+        prev = self._last_tree_fingerprints.get(query_key)
+        self._last_tree_fingerprints[query_key] = fp
+        self._last_tree_fingerprints.move_to_end(query_key)
+        while len(self._last_tree_fingerprints) > 8:
+            self._last_tree_fingerprints.popitem(last=False)
+        if prev is not None and prev != fp:
+            self._mark_ui_transition()
 
     def _get_isolation_store(self):
         if self.isolation_store is None:
@@ -576,7 +630,12 @@ class Automation:
 
         def _run_inner():
             res = self.dispatch(name, clean_params)
-            action_finished_at = time.monotonic() if is_mutating else None
+            did_mutate = is_mutating and not (
+                name == "element.toggle" and isinstance(res, dict) and res.get("toggled") is False
+            )
+            action_finished_at = time.monotonic() if did_mutate else None
+            if did_mutate:
+                self._mark_ui_transition(action_finished_at)
             if not post_opts or not isinstance(res, dict):
                 return res
             out = dict(res)
@@ -1009,7 +1068,7 @@ class Automation:
             self._last_verified_desktop_tree = None
         result = self.driver.execute(name, exec_params)
         if name not in _READ_ONLY_COMMANDS:
-            self._last_ui_transition_at = time.monotonic()
+            self._mark_ui_transition()
         if text_mode:
             result = self._verify_desktop_text(
                 text_mode, exec_params, result, before_field, node_id=provided_node_id,
@@ -1204,6 +1263,12 @@ class Automation:
         if perf:
             snapshot["performance"] = perf
         self.snapshot = snapshot
+        if not used_batch_cache:
+            self._record_tree_fingerprint(
+                (limit, window_id, scope, include_hidden, max_depth),
+                nodes,
+                data.get("foreground_app") or "",
+            )
 
         if not _record_history and format == "full":
             return snapshot
@@ -1732,7 +1797,7 @@ class Automation:
                 self.check_live()
                 if obs["satisfied"]:
                     if attempt > 1 or state == "absent":
-                        self._last_ui_transition_at = time.monotonic()
+                        self._mark_ui_transition()
                     obs.pop("mismatches", None)
                     return obs
                 remaining = deadline - time.monotonic()
@@ -1828,6 +1893,8 @@ class Automation:
                 if isinstance(sem, dict) and sem.get("ok"):
                     self.snapshot = None
                     self.history.expire_refs()
+                    self._last_verified_desktop_tree = None
+                    self._mark_ui_transition()
                     b = node.get("bounds") or {}
                     tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
                     ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
@@ -1841,6 +1908,8 @@ class Automation:
             if isinstance(sem, dict) and sem.get("ok"):
                 self.snapshot = None
                 self.history.expire_refs()
+                self._last_verified_desktop_tree = None
+                self._mark_ui_transition()
                 b = node.get("bounds") or {}
                 tx = int(b.get("x", 0) + b.get("width", 0) // 2) if b else 0
                 ty = int(b.get("y", 0) + b.get("height", 0) // 2) if b else 0
@@ -1890,6 +1959,8 @@ class Automation:
         if isinstance(sem, dict) and sem.get("ok"):
             self.snapshot = None
             self.history.expire_refs()
+            self._last_verified_desktop_tree = None
+            self._mark_ui_transition()
         else:
             self.dispatch("pointer.click", {"x": x, "y": y})
         self.trace.click(node, current["nodes"], x, y)
@@ -1992,6 +2063,7 @@ class Automation:
             native = self.driver.adjust_slider(node, target_pct)
             if native:
                 method = native.get("method", "native")
+                self._mark_ui_transition()
 
         if method == "drag":
             _, _, (left, top, right, bottom) = self._clipped_center(node)
@@ -2180,6 +2252,8 @@ class Automation:
                     if isinstance(res, dict) and res.get("ok"):
                         self.snapshot = None
                         self.history.expire_refs()
+                        self._last_verified_desktop_tree = None
+                        self._mark_ui_transition()
                         return res
             return None
 
@@ -2294,7 +2368,10 @@ class Automation:
             self.check_live()
             self.snapshot = None
             self.history.expire_refs()
-            res = verified_replace({"text": text}, target=node)
+            try:
+                res = verified_replace({"text": text}, target=node)
+            finally:
+                self._mark_ui_transition()
         else:
             node, _current, _sem = self._activate_for_focus(params, resolved=(node, current))
             time.sleep(0.1)
@@ -2371,7 +2448,10 @@ class Automation:
             self.check_live()
             self.snapshot = None
             self.history.expire_refs()
-            return verified_replace(params, target=node)
+            try:
+                return verified_replace(params, target=node)
+            finally:
+                self._mark_ui_transition()
         node, _current, _sem = self._activate_for_focus(params)
         time.sleep(0.18)
         if params.get("verify_focus"):
@@ -2406,7 +2486,7 @@ class Automation:
             if isinstance(res, dict):
                 paste_consumed = bool(res.pop("_paste_consumed", False))
         finally:
-            self._last_ui_transition_at = time.monotonic()
+            self._mark_ui_transition()
             if is_password:
                 self._clear_password_clipboard_after_paste(node, pasted_text, paste_consumed=paste_consumed)
         if is_password and self._desktop_text_mode(name, params):
@@ -3318,12 +3398,36 @@ class Automation:
 
         started = time.monotonic()
         deadline = started + max(0.1, timeout_ms / 1000.0)
+        prior_png = self.latest_screenshot
+        ui_changed_since_shot = (
+            prior_png is not None
+            and self._ui_state_epoch != self._last_screenshot_epoch
+        )
+        flush_lag_ms, stale_flush_ms = self._driver_flush_budgets()
+        stale_wait_ms = (
+            min(stale_flush_ms, timeout_ms * 0.65)
+            if (stale_flush_ms > 0 and ui_changed_since_shot)
+            else 0.0
+        )
+
         png = self.session.capture()
         frames = 1
         stable = wait_stable_ms == 0
         timed_out = False
 
-        if wait_stable_ms > 0:
+        if wait_stable_ms == 0 and stale_wait_ms > 0 and png == prior_png:
+            stale_deadline = min(deadline, started + stale_wait_ms / 1000.0)
+            while True:
+                remaining = stale_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.12, remaining))
+                self.check_live()
+                png = self.session.capture()
+                frames += 1
+                if png != prior_png:
+                    break
+        elif wait_stable_ms > 0:
             from PIL import Image, ImageChops, ImageStat
 
             def sample_image(raw_png):
@@ -3338,29 +3442,48 @@ class Automation:
                         rgb = rgb.convert("RGB")
                     return rgb, rgb.tobytes()
 
-            flush_lag_ms = max(0.0, float(getattr(self.driver, "framebuffer_flush_lag_ms", 0) or 0))
             min_flush_wait_ms = min(flush_lag_ms, timeout_ms * 0.6) if flush_lag_ms > 0 else 0.0
             prev_img, prev_bytes = sample_image(png)
+            prev_png = png
+            prev_was_prior = bool(stale_wait_ms > 0 and png == prior_png)
             stable_since = None
             saw_frame_change = False
             while time.monotonic() < deadline:
-                time.sleep(0.12)
+                remaining = deadline - time.monotonic()
+                time.sleep(min(0.12, max(0.0, remaining)))
                 self.check_live()
                 png = self.session.capture()
                 frames += 1
-                cur_img, cur_bytes = sample_image(png)
-                if cur_bytes == prev_bytes:
+                cur_is_prior = bool(stale_wait_ms > 0 and png == prior_png)
+                if png == prev_png:
                     diff = 0.0
                 else:
-                    mean_ch = ImageStat.Stat(ImageChops.difference(prev_img, cur_img)).mean
-                    diff = sum(mean_ch) / len(mean_ch) if mean_ch else 0.0
-                prev_img, prev_bytes = cur_img, cur_bytes
+                    cur_img, cur_bytes = sample_image(png)
+                    if cur_bytes == prev_bytes:
+                        diff = 0.0
+                    else:
+                        mean_ch = ImageStat.Stat(ImageChops.difference(prev_img, cur_img)).mean
+                        diff = sum(mean_ch) / len(mean_ch) if mean_ch else 0.0
+                    prev_img, prev_bytes = cur_img, cur_bytes
+                    prev_png = png
                 now = time.monotonic()
+                if prev_was_prior and not cur_is_prior and not saw_frame_change:
+                    # Transitioned off a stale byte-identical prior frame; re-settle on the new frame
+                    # even when a localized change stays under the downscaled mean threshold (#163).
+                    prev_was_prior = False
+                    saw_frame_change = True
+                    stable_since = None
+                    continue
+                if not saw_frame_change:
+                    prev_was_prior = cur_is_prior
                 if diff <= threshold:
                     stable_since = stable_since if stable_since is not None else now
                     if (now - stable_since) * 1000 >= wait_stable_ms:
                         if min_flush_wait_ms > 0 and not saw_frame_change and self._last_ui_transition_at > 0:
                             if (now - self._last_ui_transition_at) * 1000 < min_flush_wait_ms:
+                                continue
+                        if stale_wait_ms > 0 and not saw_frame_change and cur_is_prior:
+                            if (now - started) * 1000 < stale_wait_ms:
                                 continue
                         stable = True
                         break
@@ -3370,6 +3493,7 @@ class Automation:
             if not stable:
                 timed_out = True
 
+        epoch_before_bind = self._ui_state_epoch
         snapshot_id = None
         obs_interval_ms = 0.0
         correlation = "uncorrelated"
@@ -3398,6 +3522,7 @@ class Automation:
         }
         self.latest_screenshot = png
         self.latest_screenshot_meta = meta
+        self._last_screenshot_epoch = self._ui_state_epoch if png != prior_png else epoch_before_bind
         result = dict(meta)
         if include_base64:
             result["base64"] = base64.b64encode(png).decode("ascii")

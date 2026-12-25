@@ -243,6 +243,9 @@ class X86Sim:
     secure_text_bypasses_clipboard = True
     # Software-rendered frames (lavapipe) can lag the accessibility tree briefly after navigation (#140).
     framebuffer_flush_lag_ms = 650
+    # Ring-buffered frames (simfb lazy_hold + lavapipe) can briefly return the exact byte-identical
+    # previous frame after a UI transition or native UIKit UIMenu dismissal (#163).
+    stale_frame_flush_ms = 2000
 
     def _run(self, *args, timeout=30, retryable=False, stdin=None):
         env = None
