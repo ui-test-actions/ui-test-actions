@@ -1,5 +1,6 @@
 """Native control for the interactive desktop in a hosted UI session."""
 
+import ctypes  # noqa: F401
 import json
 import math
 import os

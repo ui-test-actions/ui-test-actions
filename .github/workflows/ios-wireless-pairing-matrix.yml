@@ -6,6 +6,8 @@ on:
     paths:
       - 'ios_*.py'
       - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'action.yml'
       - 'scripts/ios_setup_wizard.py'
       - 'scripts/endurance_physical_ios.py'

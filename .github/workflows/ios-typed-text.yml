@@ -2,7 +2,7 @@ name: Verify iOS typed-text read-back
 run-name: iOS typed-text read-back · ${{ inputs.harness || github.event_name }}
 on:
   pull_request:
-    paths: ['ios_axe.py', 'automation.py', 'fixtures/ios/**', 'verification/ios-typed-text/**', '.github/workflows/ios-typed-text.yml']
+    paths: ['ios_axe.py', 'automation.py', 'automation_*.py', 'fixtures/ios/**', 'verification/ios-typed-text/**', '.github/workflows/ios-typed-text.yml']
   workflow_dispatch:
     inputs:
       harness:

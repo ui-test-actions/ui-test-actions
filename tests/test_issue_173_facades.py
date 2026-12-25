@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -77,6 +78,7 @@ class Issue173ModuleDecompositionTests(unittest.TestCase):
             "linux_tree",
             "linux_tree_serve",
             "os_command",
+            "ctypes",
         ):
             self.assertTrue(hasattr(desktop_driver, sym), f"desktop_driver missing {sym}")
 
@@ -122,6 +124,7 @@ class Issue173ModuleDecompositionTests(unittest.TestCase):
     def test_monkeypatch_forwarding_through_facades(self):
         import desktop_driver
         import desktop_macos
+        import desktop_windows
         import mobile_driver
         import android_daemon
         import automation
@@ -129,14 +132,14 @@ class Issue173ModuleDecompositionTests(unittest.TestCase):
         import session
         import session_http
 
-        # desktop_driver -> desktop_macos
-        sentinel_pid = object()
-        with patch.object(desktop_driver, "_probe_macos_usernotificationcenter_pid", lambda *_a, **_kw: sentinel_pid):
-            resolved = desktop_macos._resolve(
-                "_probe_macos_usernotificationcenter_pid",
-                desktop_macos._probe_macos_usernotificationcenter_pid,
-            )
-            self.assertIs(resolved(), sentinel_pid)
+        # desktop_driver -> desktop_macos end-to-end via _find_macos_usernotificationcenter_pid
+        with patch.object(desktop_driver, "_probe_macos_usernotificationcenter_pid", lambda ax=None: (4242, True)):
+            self.assertEqual(desktop_driver._find_macos_usernotificationcenter_pid(), 4242)
+
+        # desktop_driver.ctypes -> desktop_windows._resolve("ctypes", ...)
+        fake_ctypes = object()
+        with patch.object(desktop_driver, "ctypes", fake_ctypes):
+            self.assertIs(desktop_windows._resolve("ctypes", desktop_windows.ctypes, desktop_windows._ORIG_CTYPES), fake_ctypes)
 
         # mobile_driver -> android_daemon
         sentinel_tools = {"javac": "/fake/javac"}
@@ -150,6 +153,30 @@ class Issue173ModuleDecompositionTests(unittest.TestCase):
         # session -> session_http
         with patch.object(session, "BUSY_RETRY_AFTER_MS", 777):
             self.assertEqual(session_http._sess().BUSY_RETRY_AFTER_MS, 777)
+
+    def test_cold_standalone_imports_have_no_circular_dependencies(self):
+        modules = (
+            "android_tree",
+            "android_daemon",
+            "desktop_windows",
+            "desktop_macos",
+            "desktop_linux_atspi",
+            "automation_targeting",
+            "automation_scroll",
+            "automation_alerts",
+            "automation_visual",
+            "session_desktop",
+            "session_http",
+        )
+        script = "; ".join(f"import {m}" for m in modules)
+        res = subprocess.run(
+            [sys.executable, "-B", "-W", "error", "-c", script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, f"Standalone import failed: {res.stderr}")
 
     def test_monolith_line_counts_stay_bounded_after_decomposition(self):
         limits = {
