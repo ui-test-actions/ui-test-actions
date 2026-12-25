@@ -2,6 +2,16 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.8.2] - 2026-12-25
+
+Reliability fix for stale byte-identical screenshots on Linux iOS `x86Sim` after UI transitions and native UIKit `UIMenu` dismissal (#163).
+
+### Fixed
+- **iOS `x86Sim` stale framebuffer flush & UI transition tracking (`automation.py`, `ios_x86sim.py`, #163):**
+  - Declared `X86Sim.stale_frame_flush_ms = 2000` alongside `framebuffer_flush_lag_ms = 650` so `Automation.capture_stable_screenshot()` detects when `simfb` (`lazy_hold` / Lavapipe compositing) returns a byte-identical copy of `latest_screenshot` after a UI mutation or accessibility-tree change, and keeps polling within a bounded grace window (`min(stale_frame_flush_ms, timeout_ms * 0.65)`) until the fresh frame lands and stabilizes (for both `wait_stable_ms > 0` and `wait_stable_ms == 0`), while exiting cleanly with `stable: true` on genuine no-op screens and adding zero overhead on non-lagging drivers or already-fresh frames.
+  - Treated transitions off a stale prior frame as an explicit frame change in `capture_stable_screenshot()` (re-settling even when localized UI diffs stay below the downscaled `64×64` mean threshold) and skipped redundant Pillow decode/resize when consecutive raw PNGs are byte-identical.
+  - Centralized `_mark_ui_transition()` across `dispatch_top_level()`, `click_element()` (`try_semantic_click` fast-paths), `toggle_element()` (`try_semantic_toggle` / `try_semantic_click` fast-paths), `_scoped_text()`, `element.wait`, and live `tree.snapshot` structural fingerprint changes (secret-safe: excludes password values) so client-side wait loops and semantic actions are always visible to framebuffer flush guards.
+
 ## [v5.8.1] - 2026-12-25
 
 Reliability fix for intermittent cold-boot Android `HTTP 503 action_outcome_unknown` on the first mutating input against healthy Android API 35 KVM + Lavapipe emulators (#161).
