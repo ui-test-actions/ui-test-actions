@@ -789,7 +789,7 @@ class DashboardRelayTests(unittest.TestCase):
             client.client.takeover_start.return_value = {"hold_id": "h" * 32}
         group.device.side_effect = lambda name: clients[name]
         with tempfile.TemporaryDirectory() as directory, create_server(group, Path(directory)) as server:
-            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             worker.start()
             try:
                 port = server.server_port

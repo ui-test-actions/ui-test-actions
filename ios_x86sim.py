@@ -20,6 +20,7 @@ Capabilities:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from io import BytesIO
 import json
 import os
@@ -280,8 +281,19 @@ class X86Sim:
             ) from None
         return result.stdout
 
+    @contextmanager
+    def _no_read_retry(self):
+        prev = getattr(self, "_suppress_read_retries", False)
+        self._suppress_read_retries = True
+        try:
+            yield
+        finally:
+            self._suppress_read_retries = prev
+
     def _retry_read_only(self, fn, *, attempts=READ_ONLY_RETRY_ATTEMPTS):
         """Bounded, idempotent retry/backoff strictly for read-only observation probes (#87)."""
+        if getattr(self, "_suppress_read_retries", False):
+            return fn()
         last_err = None
         for idx in range(max(1, int(attempts))):
             try:
@@ -293,7 +305,7 @@ class X86Sim:
                 sleep(READ_ONLY_RETRY_BASE_S * (idx + 1))
         raise last_err
 
-    def _snapshot(self, *, native_details=False, timeout=30):
+    def _snapshot(self, *, native_details=False, timeout=30, retry=True):
         def _once():
             try:
                 command = "ax-inspect" if native_details else "snapshot"
@@ -313,7 +325,7 @@ class X86Sim:
             self.viewport = (round(width), round(height))
             return data
 
-        return self._retry_read_only(_once)
+        return self._retry_read_only(_once) if retry else _once()
 
     def capture(self):
         from PIL import Image
@@ -565,13 +577,15 @@ class X86Sim:
         }
 
     def _validate_point(self, x, y):
-        if self.viewport is None or self.capture_size is None:
+        if self.viewport is None:
+            self._snapshot()
+        if self.viewport is None:
             raise CommandError("backend_failed", "x86Sim display geometry is unavailable.", 503)
         width, height = self.viewport
         if not (0 <= x < width and 0 <= y < height):
             raise CommandError("invalid_arguments", "The touch lies outside the x86Sim viewport.")
 
-    def _app_status(self, app_id, *, timeout=15):
+    def _app_status(self, app_id, *, timeout=15, retry=True):
         def _once():
             try:
                 response = json.loads(self._run("app-state", app_id, "--json", timeout=timeout, retryable=True))
@@ -596,7 +610,7 @@ class X86Sim:
             return {"id": app_id, "installed": installed, "running": running,
                     "pid": min(pids) if pids else None, "process_ids": sorted(pids)}
 
-        return self._retry_read_only(_once)
+        return self._retry_read_only(_once) if retry else _once()
 
     def _install(self, app_id):
         configured = self.install_paths.get(app_id)
@@ -623,17 +637,17 @@ class X86Sim:
     def _move_app(self, app_id, *, foreground, wait_ready=False, timeout=15):
         deadline = monotonic() + timeout
 
-        def remaining():
+        def remaining(cap=5, floor=0):
             time_left = deadline - monotonic()
             if time_left <= 0:
                 raise CommandError("app_transition_timeout", "x86Sim did not verify the requested app transition.", 504)
-            return min(5, time_left)
+            return max(floor, min(cap, time_left))
 
-        before = self._app_status(app_id, timeout=remaining())
+        before = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
         pids = set(before["process_ids"])
         if not before["installed"] or not pids:
             raise CommandError("app_not_running", "The app must be running to change its foreground state.", 409)
-        observed = self._snapshot(timeout=remaining())
+        observed = self._snapshot(timeout=remaining(30, SNAPSHOT_FLOOR_S))
         active = observed["front"]
         if observed.get("phone") != self.device or not active or observed.get("locked"):
             raise CommandError("backend_failed", "x86Sim could not identify the active app.", 503)
@@ -641,31 +655,45 @@ class X86Sim:
         if not foreground and app_id in active and active[0] != app_id:
             raise CommandError("app_not_foreground", "The app is visible but is not the active app.", 409)
         moved = active[0] != app_id if foreground else app_id in active
+        if not moved:
+            if foreground:
+                ready = not wait_ready or any(
+                    node.get("app") == app_id and node.get("pid") in pids
+                    and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
+                    for node in observed["elements"]
+                )
+                if active[0] == app_id and ready:
+                    return {"ok": True, "id": app_id, "foreground": True, "verified": True,
+                            "process_ids": sorted(pids), **({"ready": True} if wait_ready else {})}
+            elif app_id not in active:
+                return {"ok": True, "id": app_id, "foreground": False, "backgrounded": True,
+                        "verified": True, "process_ids": sorted(pids)}
         if moved:
             if foreground:
-                self._run("app", app_id, timeout=remaining())
+                self._run("app", app_id, timeout=remaining(15))
             else:
-                self._run("home", timeout=remaining())
-        while True:
-            observed = self._snapshot(timeout=remaining())
-            after = self._app_status(app_id, timeout=remaining())
-            if not after["installed"] or set(after["process_ids"]) != pids:
-                raise CommandError("app_process_changed", "The running app processes changed during the transition.", 409)
-            active = observed["front"]
-            if observed.get("phone") == self.device and active and not observed.get("locked"):
-                if foreground:
-                    ready = not wait_ready or any(
-                        node.get("app") == app_id and node.get("pid") in pids
-                        and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
-                        for node in observed["elements"]
-                    )
-                    if active[0] == app_id and ready:
-                        return {"ok": True, "id": app_id, "foreground": True, "verified": True,
-                                "process_ids": sorted(pids), **({"ready": True} if wait_ready else {})}
-                elif app_id not in active and (not moved or active[0] == SPRINGBOARD):
-                    return {"ok": True, "id": app_id, "foreground": False, "backgrounded": True,
-                            "verified": True, "process_ids": sorted(pids)}
-            sleep(min(0.15, remaining()))
+                self._run("home", timeout=remaining(15))
+        with self._no_read_retry():
+            while True:
+                observed = self._snapshot(timeout=remaining(30, SNAPSHOT_FLOOR_S))
+                after = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
+                if not after["installed"] or set(after["process_ids"]) != pids:
+                    raise CommandError("app_process_changed", "The running app processes changed during the transition.", 409)
+                active = observed["front"]
+                if observed.get("phone") == self.device and active and not observed.get("locked"):
+                    if foreground:
+                        ready = not wait_ready or any(
+                            node.get("app") == app_id and node.get("pid") in pids
+                            and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
+                            for node in observed["elements"]
+                        )
+                        if active[0] == app_id and ready:
+                            return {"ok": True, "id": app_id, "foreground": True, "verified": True,
+                                    "process_ids": sorted(pids), **({"ready": True} if wait_ready else {})}
+                    elif app_id not in active and (not moved or active[0] == SPRINGBOARD):
+                        return {"ok": True, "id": app_id, "foreground": False, "backgrounded": True,
+                                "verified": True, "process_ids": sorted(pids)}
+                sleep(min(0.15, remaining(0.15)))
 
     def _wait_ready(self, app_id, *, deadline, require_tree=True, stable_ms=250):
         """Observe readiness without changing app state (#124).
@@ -685,55 +713,56 @@ class X86Sim:
         def budget(cap, floor):
             return max(floor, min(cap, deadline - monotonic()))
 
-        while True:
-            try:
-                status = self._app_status(app_id, timeout=budget(15, READ_FLOOR_S))
-                pids = set(status["process_ids"])
-                if not status["installed"]:
-                    raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
-                                       details={"id": app_id})
-                if not pids:
-                    last_reason, observed = "not_running", True
-                else:
-                    screen = self._snapshot(timeout=budget(30, SNAPSHOT_FLOOR_S))
-                    observed = True
-                    front = screen.get("front") or []
-                    nodes = [
-                        node for node in screen["elements"]
-                        if node.get("app") == app_id and node.get("pid") in pids
-                        and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
-                    ]
-                    if screen.get("phone") != self.device or not front:
-                        last_reason = "no_active_app"
-                    elif screen.get("locked"):
-                        last_reason = "locked"
-                    elif front[0] != app_id:
-                        last_reason = "not_foreground"
-                    elif require_tree and not nodes:
-                        last_reason = "empty_tree"
-                    elif stable_ms > 0 and not self._same_process(app_id, pids, stable_ms, deadline, budget):
-                        last_reason = "process_changed"
+        with self._no_read_retry():
+            while True:
+                try:
+                    status = self._app_status(app_id, timeout=budget(15, READ_FLOOR_S))
+                    pids = set(status["process_ids"])
+                    if not status["installed"]:
+                        raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
+                                           details={"id": app_id})
+                    if not pids:
+                        last_reason, observed = "not_running", True
                     else:
-                        result = {"ok": True, "id": app_id, "ready": True, "foreground": True,
-                                  "pid": min(pids), "process_ids": sorted(pids),
-                                  "elapsed_ms": round((monotonic() - started) * 1000, 1)}
-                        if require_tree:
-                            result["nodes"] = len(nodes)
-                        return result
-            except CommandError as error:
-                if not (error.retryable or error.status in (503, 504)):
-                    raise
-                if not observed:
-                    last_reason = error.code
-            if monotonic() >= deadline:
-                if not observed:
-                    raise CommandError("driver_not_ready", "x86Sim did not answer while waiting for the app.", 503,
-                                       details={"id": app_id, "state": last_reason}, retryable=True,
+                        screen = self._snapshot(timeout=budget(30, SNAPSHOT_FLOOR_S))
+                        observed = True
+                        front = screen.get("front") or []
+                        nodes = [
+                            node for node in screen["elements"]
+                            if node.get("app") == app_id and node.get("pid") in pids
+                            and not any(node.get(flag) for flag in ("ocr", "covered", "offscreen"))
+                        ]
+                        if screen.get("phone") != self.device or not front:
+                            last_reason = "no_active_app"
+                        elif screen.get("locked"):
+                            last_reason = "locked"
+                        elif front[0] != app_id:
+                            last_reason = "not_foreground"
+                        elif require_tree and not nodes:
+                            last_reason = "empty_tree"
+                        elif stable_ms > 0 and not self._same_process(app_id, pids, stable_ms, deadline, budget):
+                            last_reason = "process_changed"
+                        else:
+                            result = {"ok": True, "id": app_id, "ready": True, "foreground": True,
+                                      "pid": min(pids), "process_ids": sorted(pids),
+                                      "elapsed_ms": round((monotonic() - started) * 1000, 1)}
+                            if require_tree:
+                                result["nodes"] = len(nodes)
+                            return result
+                except CommandError as error:
+                    if not (error.retryable or error.status in (503, 504)):
+                        raise
+                    if not observed:
+                        last_reason = error.code
+                if monotonic() >= deadline:
+                    if not observed:
+                        raise CommandError("driver_not_ready", "x86Sim did not answer while waiting for the app.", 503,
+                                           details={"id": app_id, "state": last_reason}, retryable=True,
+                                           retry_after_ms=500)
+                    raise CommandError("app_not_ready", f"Application '{app_id}' did not become ready ({last_reason}).",
+                                       503, details={"id": app_id, "state": last_reason}, retryable=True,
                                        retry_after_ms=500)
-                raise CommandError("app_not_ready", f"Application '{app_id}' did not become ready ({last_reason}).",
-                                   503, details={"id": app_id, "state": last_reason}, retryable=True,
-                                   retry_after_ms=500)
-            sleep(min(0.2, max(0.0, deadline - monotonic())))
+                sleep(min(0.2, max(0.0, deadline - monotonic())))
 
     def _same_process(self, app_id, pids, stable_ms, deadline, budget):
         sleep(min(stable_ms / 1000, 0.5, max(0.0, deadline - monotonic())))
@@ -743,28 +772,30 @@ class X86Sim:
         """Terminate, verify the old process is gone, launch, verify a new process, then wait until ready (#124)."""
         deadline = monotonic() + timeout
 
-        def remaining(cap):
+        def remaining(cap, floor=0):
             time_left = deadline - monotonic()
             if time_left <= 0:
                 raise CommandError("app_transition_timeout", "x86Sim did not verify the app restart.", 504,
                                    details={"id": app_id})
-            return min(cap, time_left)
+            return max(floor, min(cap, time_left))
 
-        before = self._app_status(app_id, timeout=remaining(15))
+        before = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
         if not before["installed"]:
             raise CommandError("app_not_installed", "The app is not installed on the x86Sim phone.", 409,
                                details={"id": app_id})
         previous = set(before["process_ids"])
         if previous:
             self._run("terminate", app_id, timeout=remaining(70))
-            while self._app_status(app_id, timeout=remaining(15))["process_ids"]:
-                sleep(remaining(0.2))
+            with self._no_read_retry():
+                while self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))["process_ids"]:
+                    sleep(remaining(0.2))
         self._run("launch", app_id, timeout=remaining(30))
-        while True:
-            current = set(self._app_status(app_id, timeout=remaining(15))["process_ids"])
-            if current and not current & previous:
-                break
-            sleep(remaining(0.2))
+        with self._no_read_retry():
+            while True:
+                current = set(self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))["process_ids"])
+                if current and not current & previous:
+                    break
+                sleep(remaining(0.2))
         result = {"ok": True, "id": app_id, "restarted": True,
                   "previous_pid": min(previous) if previous else None,
                   "previous_process_ids": sorted(previous),
@@ -921,20 +952,20 @@ class X86Sim:
 
     def _wait_orientation_settled(self, expected_axis, wait_ms=4000):
         deadline = monotonic() + max(0.0, float(wait_ms)) / 1000.0
-        last = self._current_orientation()
-        while True:
-            try:
-                self._snapshot()
-            except CommandError:
-                pass
-            last = self._current_orientation()
-            width, height = self.viewport or (0, 0)
-            vp_axis = "landscape" if width > height else "portrait"
-            if self._orientation_axis(last) == expected_axis or (width > 0 and height > 0 and vp_axis == expected_axis):
-                return last, True
-            if monotonic() >= deadline:
-                return last, False
-            sleep(0.15)
+        with self._no_read_retry():
+            while True:
+                try:
+                    self._snapshot()
+                except CommandError:
+                    pass
+                last = self._current_orientation()
+                width, height = self.viewport or (0, 0)
+                vp_axis = "landscape" if width > height else "portrait"
+                if self._orientation_axis(last) == expected_axis and (width == 0 or height == 0 or vp_axis == expected_axis):
+                    return last, True
+                if monotonic() >= deadline:
+                    return last, False
+                sleep(0.15)
 
     def _rotate(self, direction, wait_settled_ms=4000):
         before = self._current_orientation()
@@ -981,6 +1012,8 @@ class X86Sim:
 
     def _pixels(self, x, y):
         self._validate_point(x, y)
+        if self.capture_size is None:
+            self.capture()
         width, height = self.viewport
         cap_w, cap_h = self.capture_size or self.viewport
         return str(int(x * cap_w / width)), str(int(y * cap_h / height))
@@ -1040,28 +1073,35 @@ class X86Sim:
         wait_budget = max(0.0, float(wait_s))
         deadline = monotonic() + wait_budget
         max_attempts = max(1, int(wait_budget / TEXT_FOCUS_POLL_S) + 1) if wait_budget > 0 else 1
-        for attempt in range(max_attempts):
-            snapshot = self._snapshot()
-            if self._native_secure_field(snapshot) is not None:
-                raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
-            front = snapshot.get("front", [])
-            saw_focused_text = False
-            if front and front[0] in self.app_ids:
-                for element in snapshot["elements"]:
-                    if element.get("app") != front[0]:
-                        continue
-                    role = element.get("role")
-                    if element.get("focused") and role in (*TEXT_ROLES, "securefield"):
-                        saw_focused_text = True
-                    if (role in TEXT_ROLES and element.get("focused")
-                            and not self._field_blocked(snapshot, element)
-                            and element.get("id") not in self.secure_field_ids):
-                        return element
-            # Fail immediately if a text/secure field IS focused (but blocked or secure) or wait expired.
-            if saw_focused_text or wait_budget <= 0 or attempt + 1 >= max_attempts or monotonic() >= deadline:
-                break
-            sleep(min(TEXT_FOCUS_POLL_S, max(0.0, deadline - monotonic())))
-        raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
+
+        def _poll_once():
+            for attempt in range(max_attempts):
+                snapshot = self._snapshot()
+                if self._native_secure_field(snapshot) is not None:
+                    raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
+                front = snapshot.get("front", [])
+                saw_focused_text = False
+                if front and front[0] in self.app_ids:
+                    for element in snapshot["elements"]:
+                        if element.get("app") != front[0]:
+                            continue
+                        role = element.get("role")
+                        if element.get("focused") and role in (*TEXT_ROLES, "securefield"):
+                            saw_focused_text = True
+                        if (role in TEXT_ROLES and element.get("focused")
+                                and not self._field_blocked(snapshot, element)
+                                and element.get("id") not in self.secure_field_ids):
+                            return element
+                # Fail immediately if a text/secure field IS focused (but blocked or secure) or wait expired.
+                if saw_focused_text or wait_budget <= 0 or attempt + 1 >= max_attempts or monotonic() >= deadline:
+                    break
+                sleep(min(TEXT_FOCUS_POLL_S, max(0.0, deadline - monotonic())))
+            raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
+
+        if wait_budget > 0:
+            with self._no_read_retry():
+                return _poll_once()
+        return _poll_once()
 
     @staticmethod
     def _check_typed_text(entry, *, allow_empty):
@@ -1120,23 +1160,41 @@ class X86Sim:
         reference = f'@{field["ref"]}'
         identity_keys = ("app", "pid", "oid", "ref")
         identity = tuple(field.get(key) for key in identity_keys)
+        oid_val = field.get("oid")
+        oid_identity = (
+            (field.get("app"), field.get("pid"), oid_val)
+            if isinstance(oid_val, str) and oid_val else None
+        )
 
         def focused_again(snapshot):
             matches = [item for item in snapshot["elements"] if item.get("focused")
                        and tuple(item.get(key) for key in identity_keys) == identity]
-            return matches[0] if len(matches) == 1 else None
+            if len(matches) == 1:
+                return matches[0]
+            if oid_identity is not None:
+                oid_matches = [
+                    item for item in snapshot["elements"]
+                    if item.get("focused")
+                    and (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
+                    and isinstance(item.get("ref"), str) and re.fullmatch(r"e[0-9]+", item["ref"])
+                ]
+                if len(oid_matches) == 1:
+                    return oid_matches[0]
+            return None
 
         if not field.get("focused"):
             self._run("tap", reference, "--after", "none", timeout=15)
             deadline = monotonic() + 5
-            while True:
-                snapshot = self._snapshot(timeout=15)
-                field = focused_again(snapshot)
-                if field is not None:
-                    break
-                if monotonic() >= deadline:
-                    raise CommandError("element_not_actionable", SECURE_DENIED, 422)
-                sleep(0.15)
+            with self._no_read_retry():
+                while True:
+                    snapshot = self._snapshot(timeout=15)
+                    field = focused_again(snapshot)
+                    if field is not None:
+                        reference = f'@{field["ref"]}'
+                        break
+                    if monotonic() >= deadline:
+                        raise CommandError("element_not_actionable", SECURE_DENIED, 422)
+                    sleep(0.15)
         if not self._is_secure_focus(self._native_focus(snapshot, field)):
             # The first responder is a plain field: typing would show the secret on screen.
             raise CommandError("element_not_actionable", SECURE_DENIED, 422)
@@ -1209,43 +1267,62 @@ class X86Sim:
         reference = f'@{field["ref"]}'
         identity_keys = ("app", "pid", "oid", "ref")
         identity = tuple(field.get(key) for key in identity_keys)
+        oid_val = field.get("oid")
+        oid_identity = (
+            (field.get("app"), field.get("pid"), oid_val)
+            if isinstance(oid_val, str) and oid_val else None
+        )
 
         def matching_focus(snapshot):
-            matches = [item for item in available(snapshot) if item.get("focused")
+            avail = available(snapshot)
+            matches = [item for item in avail if item.get("focused")
                        and tuple(item.get(key) for key in identity_keys) == identity]
-            return matches[0] if len(matches) == 1 else None
+            if len(matches) == 1:
+                return matches[0]
+            if oid_identity is not None:
+                oid_matches = [
+                    item for item in avail
+                    if item.get("focused")
+                    and (item.get("app"), item.get("pid"), item.get("oid")) == oid_identity
+                ]
+                if len(oid_matches) == 1:
+                    return oid_matches[0]
+            return None
 
         if not field.get("focused"):
             self._run("tap", reference, "--after", "none", timeout=15)
             deadline = monotonic() + 5
-            while True:
-                snapshot = self._snapshot(timeout=15)
-                field = matching_focus(snapshot)
-                if field is not None:
-                    break
-                if monotonic() >= deadline:
-                    raise CommandError("element_not_actionable", denied, 422)
-                sleep(0.15)
+            with self._no_read_retry():
+                while True:
+                    snapshot = self._snapshot(timeout=15)
+                    field = matching_focus(snapshot)
+                    if field is not None:
+                        reference = f'@{field["ref"]}'
+                        break
+                    if monotonic() >= deadline:
+                        raise CommandError("element_not_actionable", denied, 422)
+                    sleep(0.15)
 
         if self._is_secure_focus(self._native_focus(snapshot, field)):
             raise CommandError("element_not_actionable", denied, 422)
 
         self._run("type", "--into", reference, "--clear", "--after", "none", entry, timeout=25)
         deadline = monotonic() + 5
-        while True:
-            snapshot = self._snapshot(timeout=15)
-            observed = matching_focus(snapshot)
-            focus = self._native_focus(snapshot, observed) if observed is not None else None
-            if focus is None or self._is_secure_focus(focus):
-                raise CommandError("element_not_actionable", "The verified text target lost focus or changed.", 422)
-            keyinput_bound = focus.get("kind") == "keyinput" and "value" not in focus
-            if entry == "" and _reads_empty(observed, focus):
-                return {"ok": True, "verified": True, "method": "native"}
-            if observed.get("value", "") == entry and (focus.get("value", "") == entry or keyinput_bound):
-                return {"ok": True, "verified": True, "method": "native"}
-            if monotonic() >= deadline:
-                raise CommandError("text_mismatch", "The native field value did not match the replacement.", 422)
-            sleep(0.12)
+        with self._no_read_retry():
+            while True:
+                snapshot = self._snapshot(timeout=15)
+                observed = matching_focus(snapshot)
+                focus = self._native_focus(snapshot, observed) if observed is not None else None
+                if focus is None or self._is_secure_focus(focus):
+                    raise CommandError("element_not_actionable", "The verified text target lost focus or changed.", 422)
+                keyinput_bound = focus.get("kind") == "keyinput" and "value" not in focus
+                if entry == "" and _reads_empty(observed, focus):
+                    return {"ok": True, "verified": True, "method": "native"}
+                if observed.get("value", "") == entry and (focus.get("value", "") == entry or keyinput_bound):
+                    return {"ok": True, "verified": True, "method": "native"}
+                if monotonic() >= deadline:
+                    raise CommandError("text_mismatch", "The native field value did not match the replacement.", 422)
+                sleep(0.12)
 
     def try_semantic_toggle(self, node, snapshot):
         application = node.get("owner_app")
@@ -1271,16 +1348,17 @@ class X86Sim:
                                       "hold_ms": 110, "duration_ms": 450})
         expected = "1" if value == "0" else "0"
         deadline = monotonic() + 12
-        while monotonic() < deadline:
-            current = self._snapshot()
-            if current.get("phone") != self.device or current.get("front", [])[:1] != [application]:
-                raise CommandError("element_not_actionable", "The original switch app left the foreground.", 422)
-            switches = [item for item in current["elements"] if item.get("app") == application
-                        and item.get("id") == identifier and item.get("role") == "switch"
-                        and not any(item.get(flag) for flag in ("ocr", "covered", "offscreen"))]
-            if len(switches) == 1 and switches[0].get("value") == expected:
-                return {"ok": True, "source": "x86sim-switch-drag"}
-            sleep(0.15)
+        with self._no_read_retry():
+            while monotonic() < deadline:
+                current = self._snapshot()
+                if current.get("phone") != self.device or current.get("front", [])[:1] != [application]:
+                    raise CommandError("element_not_actionable", "The original switch app left the foreground.", 422)
+                switches = [item for item in current["elements"] if item.get("app") == application
+                            and item.get("id") == identifier and item.get("role") == "switch"
+                            and not any(item.get(flag) for flag in ("ocr", "covered", "offscreen"))]
+                if len(switches) == 1 and switches[0].get("value") == expected:
+                    return {"ok": True, "source": "x86sim-switch-drag"}
+                sleep(0.15)
         raise CommandError("element_not_actionable", "The native switch did not reach the requested state.", 422)
 
     def try_semantic_click(self, node, snapshot, *, force=False):

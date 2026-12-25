@@ -495,7 +495,7 @@ class WaveR2SimctlDirectHttpAndBatchTests(unittest.TestCase):
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
         srv.daemon_threads = True
         port = srv.server_port
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         with tempfile.TemporaryDirectory() as tmp:
             tok = Path(tmp) / "tok"

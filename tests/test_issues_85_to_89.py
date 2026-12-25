@@ -74,7 +74,7 @@ class TestIssue85LinuxX86SimBackend(unittest.TestCase):
         if os.name == "nt":
             self.skipTest("Unix socket & POSIX executable stub test runs on POSIX hosts")
 
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="u85-") as td:
+        with tempfile.TemporaryDirectory(prefix="u85-") as td:
             root = Path(td)
             # Create valid .app bundle + mismatched .app bundle
             app_dir = root / "Fixture.app"

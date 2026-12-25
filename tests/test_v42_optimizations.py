@@ -80,7 +80,7 @@ class TestHTTP11KeepAliveAndGzip(unittest.TestCase):
         self.server = _CountingSession(digest, _DummyBackend(), "linux", _DummyDriver())
         self.server.deadline = time.monotonic() + 120
         self.server.size = (256, 256)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
         self.conn = {
             "url": f"http://127.0.0.1:{self.server.server_port}",
@@ -307,6 +307,24 @@ class TestDiffNullTrimming(unittest.TestCase):
         self.assertNotIn("occluded", added)
 
 
+def _patch_virtual_clock(module_name: str):
+    """Advance module.time.monotonic() on each module.time.sleep() instead of real-time busy-spinning."""
+    from contextlib import ExitStack
+
+    now = [1000.0]
+
+    def _mono():
+        return now[0]
+
+    def _sleep(dt):
+        now[0] += max(0.0, float(dt)) if dt and dt > 0 else 0.05
+
+    stack = ExitStack()
+    stack.enter_context(patch(f"{module_name}.time.monotonic", side_effect=_mono))
+    stack.enter_context(patch(f"{module_name}.time.sleep", side_effect=_sleep))
+    return stack
+
+
 class TestIssue13InitialCaptureRecovery(unittest.TestCase):
     def test_initial_capture_retries_transient_timeout_and_succeeds(self):
         import subprocess
@@ -318,7 +336,7 @@ class TestIssue13InitialCaptureRecovery(unittest.TestCase):
             RuntimeError("CoreSimulator framebuffer temporarily busy"),
             b"\x89PNG\r\n\x1a\nok",
         ]
-        with patch("session.time.sleep", return_value=None):
+        with _patch_virtual_clock("session"):
             res = session_mod._initial_capture(fake_session, 120, lambda: False)
         self.assertEqual(res, b"\x89PNG\r\n\x1a\nok")
         self.assertEqual(fake_session.capture.call_count, 3)
@@ -329,7 +347,7 @@ class TestIssue13InitialCaptureRecovery(unittest.TestCase):
 
         fake_session = MagicMock()
         fake_session.capture.side_effect = subprocess.TimeoutExpired(["xcrun", "simctl"], 45)
-        with patch("session.time.sleep", return_value=None):
+        with _patch_virtual_clock("session"):
             with self.assertRaises(RuntimeError) as ctx:
                 session_mod._initial_capture(fake_session, 120, lambda: False)
         self.assertIn("Initial screenshot capture failed after 4 attempt(s)", str(ctx.exception))
@@ -382,7 +400,10 @@ class TestIssue14IosBackgroundTransition(unittest.TestCase):
 
         sim.axe = MagicMock(side_effect=fake_axe)
         sim._axe_oneshot = MagicMock(side_effect=fake_oneshot)
-        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+        with _patch_virtual_clock("ios_axe"), patch(
+            "process_metrics.simulator_metrics",
+            return_value={"id": "com.example.app", "running": True, "pid": 4242},
+        ):
             res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1500})
         self.assertTrue(res["backgrounded"])
         self.assertEqual(res["state"], "background")
@@ -399,7 +420,10 @@ class TestIssue14IosBackgroundTransition(unittest.TestCase):
         sim = self._make_sim()
         sim.axe = MagicMock(return_value=b"{}")
         sim.observe = MagicMock(side_effect=CommandError("driver_not_ready", "AXe busy", 503))
-        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+        with _patch_virtual_clock("ios_axe"), patch(
+            "process_metrics.simulator_metrics",
+            return_value={"id": "com.example.app", "running": True, "pid": 4242},
+        ):
             res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1000})
         self.assertFalse(res["backgrounded"])
         self.assertEqual(res["state"], "transition_pending")
@@ -411,7 +435,10 @@ class TestIssue14IosBackgroundTransition(unittest.TestCase):
         sim.axe = MagicMock(return_value=b"{}")
         sim.observe = MagicMock(return_value=[{"pid": 4242, "frame": {"x": 0, "y": 0, "width": 402, "height": 874}}])
         sim._last_engine = "axe_oneshot"
-        with patch("process_metrics.simulator_metrics", return_value={"id": "com.example.app", "running": True, "pid": 4242}):
+        with _patch_virtual_clock("ios_axe"), patch(
+            "process_metrics.simulator_metrics",
+            return_value={"id": "com.example.app", "running": True, "pid": 4242},
+        ):
             res = sim.execute("app.background", {"id": "com.example.app", "timeout_ms": 1000})
         self.assertFalse(res["backgrounded"])
         self.assertEqual(res["state"], "foreground")
@@ -749,7 +776,7 @@ class TestIssue20RetryableInitialCapture(unittest.TestCase):
             ),
             b"\x89PNG\r\n\x1a\nok-second-frame",
         ]
-        with patch("session.time.sleep", return_value=None):
+        with _patch_virtual_clock("session"):
             res = session_mod._initial_capture(fake_session, 45, lambda: False)
         self.assertEqual(res, b"\x89PNG\r\n\x1a\nok-second-frame")
         self.assertEqual(fake_session.capture.call_count, 2)
@@ -764,7 +791,7 @@ class TestIssue20RetryableInitialCapture(unittest.TestCase):
                 fake_session.capture.side_effect = CommandError(
                     "invalid_arguments", "Permanent viewport misconfiguration", 400, retryable=flag,
                 )
-                with patch("session.time.sleep", return_value=None):
+                with _patch_virtual_clock("session"):
                     with self.assertRaises(CommandError) as ctx:
                         session_mod._initial_capture(fake_session, 45, lambda: False)
                 self.assertEqual(ctx.exception.code, "invalid_arguments")
@@ -778,7 +805,7 @@ class TestIssue20RetryableInitialCapture(unittest.TestCase):
         fake_session.capture.side_effect = CommandError(
             "driver_not_ready", "AXe describe-ui unavailable", 503, retryable=True, retry_after_ms=500,
         )
-        with patch("session.time.sleep", return_value=None):
+        with _patch_virtual_clock("session"):
             with self.assertRaises(RuntimeError) as ctx:
                 session_mod._initial_capture(fake_session, 45, lambda: False)
         self.assertIn("Initial screenshot capture failed after 4 attempt(s)", str(ctx.exception))

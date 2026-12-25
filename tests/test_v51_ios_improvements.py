@@ -93,7 +93,7 @@ class TestV51IosImprovements(unittest.TestCase):
         _KeepAliveStubHandler.post_calls = 0
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveStubHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         t.start()
         try:
             with ios_xctest.XCTestClient(f"http://127.0.0.1:{port}", token="secret-token") as client:
@@ -428,7 +428,7 @@ class TestV51IosImprovements(unittest.TestCase):
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncatedHandler)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
             with ios_xctest.XCTestClient(f"http://127.0.0.1:{port}", token="t") as client:
                 with self.assertRaises(RuntimeError):

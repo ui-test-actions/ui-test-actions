@@ -262,10 +262,10 @@ def verify_swing_jaw(tmp: Path):
     auto = Automation(_LiveSession(), driver)
     try:
         _focus_window(driver, "UITA Swing Regression Fixture")
-        # Quick diagnostic check on --atspi-serve startup/timing with stderr captured (bounded timeout)
+        # Quick diagnostic check on standalone desktop_linux_atspi --atspi-serve worker startup/timing
         import select as _select
         probe = subprocess.Popen(
-            ["/usr/bin/python3", str(ROOT / "desktop_driver.py"), "--atspi-serve"],
+            ["/usr/bin/python3", str(ROOT / "desktop_linux_atspi.py"), "--atspi-serve"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, bufsize=1,
         )
@@ -506,6 +506,9 @@ def verify_gtk3(tmp: Path):
             time.sleep(0.2)
         else:
             raise AssertionError("GTK Dynamic Action never disappeared from persistent AT-SPI worker")
+        # Verify empty clipboard_read() returns "" cleanly (v5.8 regression check)
+        driver.clipboard_write("")
+        assert driver.clipboard_read() == "", f"Expected empty clipboard, got {driver.clipboard_read()!r}"
         print("LIVE_GTK3_REGRESSIONS_PASSED", flush=True)
     except Exception:
         try:

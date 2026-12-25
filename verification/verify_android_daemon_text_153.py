@@ -348,6 +348,41 @@ def main():
             time.sleep(0.25)
         assert seen == expected, f"Expected {expected!r}, got {seen!r}"
         print(f"LIVE_ANDROID_MULTIFIELD_153_PASSED: {seen}", flush=True)
+
+        # v5.8 live Android daemon verification:
+        # 1. Fast a11y_daemon.windows() RPC
+        wins_res = driver.a11y_daemon.windows()
+        assert isinstance(wins_res.get("windows"), list) and len(wins_res["windows"]) >= 1, wins_res
+        print(f"Daemon windows RPC verified: count={len(wins_res['windows'])} total_ms={wins_res.get('total_ms')}", flush=True)
+
+        # 2. scope="active" snapshot forwarding
+        active_snap = driver._snapshot({"scope": "active", "force_refresh": True})
+        assert len(active_snap.get("nodes") or ()) >= 1, active_snap
+
+        # 3. Fast async-ACTION_MOVE swipe timing (target 300ms should complete well under 900ms, not 1500ms+)
+        t_sw0 = time.monotonic()
+        sw_res = driver.a11y_daemon.swipe(160, 480, 160, 200, duration_ms=300, steps=12)
+        sw_ms = round((time.monotonic() - t_sw0) * 1000, 1)
+        assert sw_res.get("ok"), sw_res
+        assert sw_ms < 1200.0, f"Async ACTION_MOVE swipe unexpectedly slow: {sw_ms}ms"
+        print(f"Daemon async-MOVE swipe verified: host_ms={sw_ms} daemon_ms={sw_res.get('elapsed_ms')}", flush=True)
+
+        # 4. Concurrent thread-safety smoke test exercising AndroidAccessibilityDaemon._io_lock
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_snap = pool.submit(driver.a11y_daemon.snapshot, force_refresh=True)
+            f_wins = pool.submit(driver.a11y_daemon.windows)
+            r_s = f_snap.result(timeout=15)
+            r_w = f_wins.result(timeout=15)
+        assert r_s.get("ok") and r_w.get("ok"), (r_s, r_w)
+        print("Daemon concurrent _io_lock smoke test verified!", flush=True)
+
+        # 5. Cached screen dimensions on pointer.scroll + lightweight app.status
+        sz1 = driver._screen_dimensions()
+        assert sz1 == sess.size, (sz1, sess.size)
+        app_st = driver.execute("app.status", {"id": APP_PKG})
+        assert app_st.get("running") is True and app_st.get("pid"), app_st
+        print(f"Lightweight app.status verified: {app_st}", flush=True)
     finally:
         driver.close()
         subprocess.run(["adb", "-s", device, "uninstall", APP_PKG], check=False)
