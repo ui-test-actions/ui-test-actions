@@ -27,9 +27,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1142,7 +1140,6 @@ public final class DaemonInstrumentation extends Instrumentation {
         } catch (Throwable ignored) {
         }
         boolean hasActiveRoot = false;
-        Set<Integer> seenWindowIdsWithRoot = new HashSet<Integer>();
         if (rawWindows != null && !rawWindows.isEmpty()) {
             for (AccessibilityWindowInfo w : rawWindows) {
                 if (w == null) continue;
@@ -1173,9 +1170,6 @@ public final class DaemonInstrumentation extends Instrumentation {
                 String wtype = classifyWindowType(w.getType(), pkg);
                 boolean active = w.isActive();
                 boolean focused = w.isFocused();
-                if (root != null) {
-                    seenWindowIdsWithRoot.add(w.getId());
-                }
                 if (active && root != null) {
                     hasActiveRoot = true;
                 }
@@ -1214,15 +1208,19 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
         if (activeRoot != null) {
             int activeWinId = activeRoot.getWindowId();
-            String winKey = activeWinId > 0 ? ("android:win:" + activeWinId) : "android:win:active";
+            String winKey = activeWinId >= 0 ? ("android:win:" + activeWinId) : "android:win:active";
             WindowEntry existing = null;
             for (WindowEntry entry : result) {
-                if (winKey.equals(entry.id)) {
+                if (winKey.equals(entry.id) || (entry.root != null && activeRoot.equals(entry.root))) {
                     existing = entry;
                     break;
                 }
             }
-            if (existing != null) {
+            if (existing == null && activeWinId < 0 && hasActiveRoot) {
+                if (Build.VERSION.SDK_INT < 33) {
+                    recycleQuietly(activeRoot);
+                }
+            } else if (existing != null) {
                 existing.active = true;
                 existing.focused = true;
                 if (existing.root == null) {

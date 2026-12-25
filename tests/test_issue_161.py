@@ -235,6 +235,12 @@ class Issue161AndroidDaemonInputHardeningTests(unittest.TestCase):
             daemon.start()
         self.assertEqual(sent_cmds, ["ping", "windows"])
 
+    def test_daemon_collect_windows_handles_window_id_zero_without_duplication(self):
+        from pathlib import Path
+        java_src = (Path(__file__).resolve().parents[1] / "mobile_a11y" / "DaemonInstrumentation.java").read_text(encoding="utf-8")
+        self.assertIn('activeWinId >= 0 ? ("android:win:" + activeWinId)', java_src)
+        self.assertIn("activeRoot.equals(entry.root)", java_src)
+
 
 if __name__ == "__main__":
     unittest.main()

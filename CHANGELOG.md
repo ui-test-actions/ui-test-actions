@@ -13,6 +13,7 @@ Reliability fix for intermittent cold-boot Android `HTTP 503 action_outcome_unkn
   - Raised `tap()` (`>= 12 s`), `swipe()` (`>= 12 s`), and `key()` (`>= 10 s`) socket timeouts above Android `InputManagerService`'s synchronous `INJECTION_TIMEOUT_MILLIS` (`5 s × 2` events = `10 s`) so cold-boot Lavapipe UI stalls no longer trigger premature client-side socket timeouts.
   - Replaced opaque `action_outcome_unknown` `from None` errors with structured, secret-free diagnostic `details` (`operation`, `error_type`, `reason`, `timeout_s`, `elapsed_ms`, `daemon_alive`, `daemon_rc`) plus a stderr log line.
   - Wrapped `DaemonInstrumentation.handleClient()` command dispatch in `try / catch (Throwable)` so unexpected runtime exceptions return a clean JSON `{"ok":false,"error":"internal_<Class>"}` reply over the live socket instead of dropping the connection.
+  - Fixed `DaemonInstrumentation.collectWindows()` window deduplication when Android assigns window ID `0` (`activeWinId >= 0`, plus `activeRoot.equals(entry.root)` and `UNDEFINED_WINDOW_ID` checks) so the active window is never traversed twice.
 
 ## [v5.8.0] - 2026-12-25
 
