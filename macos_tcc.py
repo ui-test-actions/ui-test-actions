@@ -98,10 +98,29 @@ def find_alerts(windows=None):
         if platform.system() != "Darwin":
             return []
         try:
+            from contextlib import nullcontext
             import Quartz
-            windows = Quartz.CGWindowListCopyWindowInfo(
-                Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
-                Quartz.kCGNullWindowID) or ()
+            try:
+                import objc
+                pool_ctx = objc.autorelease_pool()
+            except Exception:
+                pool_ctx = nullcontext()
+            with pool_ctx:
+                raw_windows = Quartz.CGWindowListCopyWindowInfo(
+                    Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                    Quartz.kCGNullWindowID) or ()
+                # Copy plain Python fields before leaving the autorelease pool.
+                windows = [
+                    {
+                        "kCGWindowOwnerName": str(w.get("kCGWindowOwnerName") or ""),
+                        "kCGWindowOwnerPID": int(w.get("kCGWindowOwnerPID") or 0),
+                        "kCGWindowBounds": {
+                            k: float((w.get("kCGWindowBounds") or {}).get(k) or 0)
+                            for k in ("X", "Y", "Width", "Height")
+                        },
+                    }
+                    for w in raw_windows
+                ]
         except Exception:
             return []
     found = []
@@ -131,6 +150,12 @@ def alert_texts(pid, ax_module=None, limit=120):
         if ax_module is None:
             import ApplicationServices as ax_module
         app = ax_module.AXUIElementCreateApplication(int(pid))
+        set_timeout = getattr(ax_module, "AXUIElementSetMessagingTimeout", None)
+        if callable(set_timeout):
+            try:
+                set_timeout(app, 0.3)
+            except Exception:
+                pass
         err, windows = ax_module.AXUIElementCopyAttributeValue(app, "AXWindows", None)
         pending = deque(windows if err == 0 and windows else [])
         visited = 0

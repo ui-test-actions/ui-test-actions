@@ -104,14 +104,9 @@ class DesktopDriver:
         )
         self.ax = None
         self.jab = None
+        self._jab_init_attempted = False
         self._win_worker = None
         self._linux_worker = None
-        if target == "windows":
-            try:
-                from windows_jab import WindowsJavaAccessBridge
-                self.jab = WindowsJavaAccessBridge()
-            except Exception:
-                self.jab = None
         if target == "macos":
             try:
                 from ApplicationServices import AXIsProcessTrusted
@@ -119,6 +114,21 @@ class DesktopDriver:
                     self.ax = MacAccessibility()
             except (ImportError, AttributeError, OSError):
                 pass
+
+    def _get_jab(self):
+        """Lazily initialize WindowsJavaAccessBridge only when a JVM foreground window is encountered."""
+        jab = getattr(self, "jab", None)
+        if jab is not None:
+            return jab
+        if self.target != "windows" or getattr(self, "_jab_init_attempted", True):
+            return None
+        self._jab_init_attempted = True
+        try:
+            from windows_jab import WindowsJavaAccessBridge
+            self.jab = WindowsJavaAccessBridge()
+        except Exception:
+            self.jab = None
+        return self.jab
 
     def _x11(self):
         """Lazily open an in-process X11/XTest session on Linux, returning None to fall back to xdotool."""
@@ -150,21 +160,15 @@ class DesktopDriver:
         for attr in ("_win_worker", "_linux_worker"):
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
-            if proc is not None and proc.poll() is None:
-                try:
-                    if proc.stdin:
-                        proc.stdin.write("QUIT\n")
-                        proc.stdin.flush()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.terminate()
+            if proc is not None:
+                if proc.poll() is None:
                     try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                        if proc.stdin:
+                            proc.stdin.write("QUIT\n")
+                            proc.stdin.flush()
+                    except OSError:
+                        pass
+                self._reap_worker(proc)
         win_script = getattr(self, "_win_script_path", None)
         if win_script:
             self._win_script_path = None
@@ -626,7 +630,21 @@ class DesktopDriver:
         if self.win:
             return self.win.clipboard_read()
         if self.target == "linux":
-            output = os_command("xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING")
+            x11 = self._x11() if hasattr(self, "_x11_init_attempted") else None
+            if x11 is not None and callable(getattr(x11, "selection_owner", None)):
+                try:
+                    if x11.selection_owner("CLIPBOARD") == 0:
+                        return ""
+                except Exception:
+                    pass
+            try:
+                output = os_command("xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING")
+            except RuntimeError:
+                # An unowned/empty CLIPBOARD (or an app offering only STRING/TEXT) makes xclip exit 1.
+                try:
+                    output = os_command("xclip", "-selection", "clipboard", "-o")
+                except RuntimeError:
+                    return ""
         else:
             output = os_command("pbpaste", env={**os.environ, "LC_ALL": "en_US.UTF-8"})
         if len(output) > MAX_CLIPBOARD_BYTES:
@@ -744,7 +762,7 @@ class DesktopDriver:
                 ready, _, _ = select.select([fd], [], [], rem)
                 if not ready:
                     raise TimeoutError("Desktop accessibility worker timed out")
-                chunk = os.read(fd, 4096)
+                chunk = os.read(fd, 65536)
                 if not chunk:
                     if buf:
                         line_bytes = bytes(buf)
@@ -815,6 +833,11 @@ class DesktopDriver:
             setattr(self, attr, None)
             return None
 
+    @staticmethod
+    def _linux_atspi_script():
+        helper = Path(__file__).resolve().with_name("desktop_linux_atspi.py")
+        return str(helper if helper.is_file() else Path(__file__).resolve())
+
     def _linux_atspi_do_action(self, node_id, action_name="click", *, timeout=5.0):
         """Invoke an AT-SPI Action on a live node via the persistent Linux AT-SPI worker."""
         if self.win or self.ax:
@@ -824,7 +847,7 @@ class DesktopDriver:
             if proc is not None:
                 self._reap_worker(proc)
             proc = self._start_line_worker(
-                ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                ["/usr/bin/python3", self._linux_atspi_script(), "--atspi-serve"],
                 ready_timeout=10.0,
             )
             self._linux_worker = proc
@@ -962,7 +985,6 @@ class DesktopDriver:
         t0 = time.monotonic()
         if self.win:
             fg_hwnd, fg_pid, fg_class = self.win.foreground_window_info()
-            jab = getattr(self, "jab", None)
             jab_data = None
             is_jvm_fg = False
             if fg_hwnd and fg_class:
@@ -971,6 +993,7 @@ class DesktopDriver:
                     is_jvm_fg = is_jvm_window_class(fg_class)
                 except Exception:
                     is_jvm_fg = False
+            jab = self._get_jab() if is_jvm_fg else getattr(self, "jab", None)
             if is_jvm_fg and jab is not None and getattr(jab, "available", False):
                 try:
                     jab_data = jab.snapshot_hwnd(fg_hwnd, pid=fg_pid, limit=limit)
@@ -1012,7 +1035,7 @@ class DesktopDriver:
                             fh.write(WINDOWS_TREE)
                         encoded = os_command(
                             "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                            "-File", oneshot_script, timeout=14,
+                            "-File", oneshot_script, str(limit), timeout=14,
                         )
                     finally:
                         try:
@@ -1045,12 +1068,13 @@ class DesktopDriver:
             use_worker = os.environ.get("UI_TEST_LINUX_ATSPI_WORKER", "1").strip().lower() not in (
                 "0", "false", "no", "off",
             )
+            atspi_script = self._linux_atspi_script()
             data = None
             if use_worker:
                 for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
                     data = self._query_line_worker(
                         "_linux_worker",
-                        ["/usr/bin/python3", str(Path(__file__).resolve()), "--atspi-serve"],
+                        ["/usr/bin/python3", atspi_script, "--atspi-serve"],
                         limit,
                         timeout=12.0,
                     )
@@ -1061,9 +1085,13 @@ class DesktopDriver:
                 t1 = time.monotonic()
                 engine = "linux_atspi_worker"
             else:
-                encoded = os_command("/usr/bin/python3", str(Path(__file__).resolve()), "--atspi", timeout=14)
+                for attempt in range(LINUX_EMPTY_TREE_RETRIES + 1):
+                    encoded = os_command("/usr/bin/python3", atspi_script, "--atspi", str(limit), timeout=14)
+                    data = json.loads(encoded.decode("utf-8"))
+                    if (isinstance(data, dict) and data.get("nodes")) or (isinstance(data, list) and data) or attempt == LINUX_EMPTY_TREE_RETRIES:
+                        break
+                    time.sleep(LINUX_EMPTY_TREE_WAIT_S)
                 t1 = time.monotonic()
-                data = json.loads(encoded.decode("utf-8"))
                 engine = "linux_atspi"
         t2 = time.monotonic()
         if isinstance(data, list):
@@ -1677,7 +1705,7 @@ public static class UitaTreeWalker {
                                 }
                             } catch {}
                         }
-                    } else if (!isPassword && nodes.Count + queue.Count >= limit) {
+                    } else if (!isPassword && !truncated && nodes.Count + queue.Count >= limit) {
                         if (!hasChildren) {
                             try { if (walker.GetFirstChild(el) != null) truncated = true; } catch {}
                         } else {
@@ -1918,7 +1946,11 @@ WINDOWS_TREE = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 """ + WINDOWS_TREE_CORE + r"""
-Get-UitaTreeJson 300
+$lim = 300
+if ($args.Count -ge 1 -and $args[0] -match '^\d+$') {
+    $lim = [Math]::Max(1, [Math]::Min([int]$args[0], 2500))
+}
+Get-UitaTreeJson $lim
 """
 
 WINDOWS_TREE_SERVER = r"""
@@ -2861,337 +2893,17 @@ class MacAccessibility:
             return {}
 
 
-def _atspi_cache_mode(*, persistent=False):
-    """Resolve effective AT-SPI2 cache policy ('default', 'none', or 'all').
-
-    Persistent `--atspi-serve` workers run without a GLib MainLoop, so enabling
-    `Atspi.Cache.ALL` freezes stale children and states across snapshots (#155, #156),
-    while forcing `Atspi.Cache.NONE` on Java ATK Wrapper triggers synchronous D-Bus
-    flooding/timeouts. Default to 'default' (leaving libatspi's mask untouched, matching
-    proven v5.5.0 behavior) in persistent mode, keep 'all' for one-shot `--atspi`, and
-    allow explicit override via `UI_TEST_LINUX_ATSPI_CACHE` (`default`/`none`/`all`).
-    """
-    raw = os.environ.get("UI_TEST_LINUX_ATSPI_CACHE", "auto").strip().lower()
-    if raw in ("0", "none", "off", "false", "disabled"):
-        return "none"
-    if raw in ("1", "all", "on", "true", "enabled"):
-        return "all"
-    if raw == "default":
-        return "default"
-    return "default" if persistent else "all"
-
-
-def _clear_atspi_cache(*objs):
-    """Clear libatspi client-side caches on accessible roots/apps when supported."""
-    for obj in objs:
-        if obj is None:
-            continue
-        clear_fn = getattr(obj, "clear_cache", None)
-        if callable(clear_fn):
-            try:
-                clear_fn()
-            except Exception:
-                pass
-
-
-def _set_atspi_cache_mask(obj, mask):
-    if obj is None or mask is None:
-        return
-    set_mask = getattr(obj, "set_cache_mask", None)
-    if callable(set_mask):
-        try:
-            set_mask(mask)
-        except Exception:
-            pass
-
-
-def _enable_atspi_bulk_cache(desktop, pyatspi_mod, *, persistent=False):
-    """Configure AT-SPI2 client caching safely for one-shot vs persistent workers (#155, #156).
-
-    In persistent `--atspi-serve` mode (no GLib MainLoop), never enable `Atspi.Cache.ALL`
-    by default — leaving libatspi's default mask untouched avoids both stale cached trees
-    (#155/#156) and D-Bus timeout storms under `Atspi.Cache.NONE` on Java ATK Wrapper.
-    """
-    try:
-        atspi = getattr(pyatspi_mod, "Atspi", None)
-        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
-        mode = _atspi_cache_mode(persistent=persistent)
-        if mode == "default":
-            return "default"
-        if mode == "none":
-            cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
-            _set_atspi_cache_mask(desktop, cache_none)
-            return "none"
-        if persistent:
-            _clear_atspi_cache(desktop)
-        cache_all = getattr(cache_cls, "ALL", None) if cache_cls is not None else None
-        _set_atspi_cache_mask(desktop, cache_all)
-        return "all"
-    except Exception:
-        return "default"
-
-
-def _atspi_interfaces(item):
-    """Return the AT-SPI interface set for *item*, or None when unavailable (e.g. unit mocks)."""
-    getter = getattr(item, "get_interfaces", None)
-    if not callable(getter):
-        return None
-    try:
-        raw = getter()
-    except Exception:
-        return None
-    if isinstance(raw, (list, tuple, set, frozenset)) and all(isinstance(x, str) for x in raw):
-        return frozenset(raw)
-    return None
-
-
-def linux_tree(limit=300, *, ref_store=None, persistent=False):
-    from collections import deque
-
-    import pyatspi
-
-    limit = max(1, min(int(limit or 300), 2500))
-    roots = []
-    try:
-        desktop = pyatspi.Registry.getDesktop(0)
-        cache_mode = _enable_atspi_bulk_cache(desktop, pyatspi, persistent=persistent)
-        atspi = getattr(pyatspi, "Atspi", None)
-        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
-        cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
-        for app in desktop:
-            if cache_mode == "none":
-                _set_atspi_cache_mask(app, cache_none)
-            elif cache_mode == "all" and persistent:
-                _clear_atspi_cache(app)
-            app_name = ""
-            toolkit_name = ""
-            try:
-                app_name = str(getattr(app, "name", "") or "")
-            except Exception:
-                pass
-            try:
-                toolkit_name = str(getattr(app, "toolkitName", "") or "")
-            except Exception:
-                pass
-            for window in app:
-                if window.getState().contains(pyatspi.STATE_SHOWING):
-                    roots.append((window, app_name, toolkit_name))
-    except Exception:
-        raise RuntimeError("Could not query the Linux accessibility bus") from None
-    active = []
-    for entry in roots:
-        try:
-            if entry[0].getState().contains(pyatspi.STATE_ACTIVE):
-                active.append(entry)
-        except Exception:
-            continue
-    if active:
-        roots = active
-    queue = deque((str(i), item, app_name, toolkit_name) for i, (item, app_name, toolkit_name) in enumerate(roots))
-    nodes = []
-    truncated = False
-    click_action_names = {"click", "press", "activate", "toggle", "jump"}
-    # Visit the editor and sibling controls before large nested menu trees.
-    while queue and len(nodes) < limit:
-        path, item, app_name, toolkit_name = queue.popleft()
-        try:
-            state = item.getState()
-            role = item.getRoleName()
-            protected = item.getRole() == pyatspi.ROLE_PASSWORD_TEXT
-            ifaces = _atspi_interfaces(item) if cache_mode == "all" else None
-            node_id = "atspi:" + path
-            atspi_actions = []
-            # Action names (e.g. "click", "activate") contain no secret text; collect them
-            # even on ROLE_PASSWORD_TEXT so semantic focus/click works for JAW password fields (#68).
-            if ifaces is None or "Action" in ifaces:
-                try:
-                    act_iface = item.queryAction()
-                    n_act = min(int(getattr(act_iface, "nActions", 0) or 0), 16)
-                    for ai in range(n_act):
-                        aname = act_iface.getName(ai)
-                        if aname:
-                            atspi_actions.append(str(aname))
-                except Exception:
-                    pass
-            visible = state.contains(pyatspi.STATE_SHOWING)
-            values = {
-                "id": node_id, "role": role, "name": "" if protected else (item.name or "")[:512],
-                "parent_id": "atspi:" + path.rsplit(".", 1)[0] if "." in path else None,
-                "text": "", "enabled": state.contains(pyatspi.STATE_ENABLED),
-                "visible": visible, "bounds": None,
-                "properties": {
-                    "focused": state.contains(pyatspi.STATE_FOCUSED),
-                    "selected": state.contains(pyatspi.STATE_SELECTED),
-                    "checked": state.contains(pyatspi.STATE_CHECKED),
-                    "editable": state.contains(pyatspi.STATE_EDITABLE),
-                    "password": protected,
-                },
-            }
-            if app_name:
-                values["owner_app"] = app_name[:256]
-            if atspi_actions:
-                values["actions"] = atspi_actions
-                if any(a.lower() in click_action_names for a in atspi_actions):
-                    values["properties"]["clickable"] = True
-            native_meta = {}
-            if toolkit_name:
-                native_meta["toolkit"] = toolkit_name[:128]
-            if atspi_actions:
-                native_meta["atspi_actions"] = atspi_actions
-            if native_meta:
-                values["native"] = native_meta
-            if visible and (ifaces is None or "Component" in ifaces):
-                try:
-                    rect = item.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-                    if rect.width > 0 and rect.height > 0:
-                        values["bounds"] = box(rect.x, rect.y, rect.width, rect.height)
-                except Exception:
-                    pass
-            if not protected:
-                if ifaces is None or "Text" in ifaces:
-                    try:
-                        component = item.queryText()
-                        values["text"] = component.getText(0, min(component.characterCount, 2048))
-                    except Exception:
-                        pass
-                room = limit - len(nodes) - len(queue) - 1
-                count = min(max(0, room), item.childCount)
-                truncated = truncated or count < item.childCount
-                queue.extend((f"{path}.{i}", item[i], app_name, toolkit_name) for i in range(count))
-            if ref_store is not None:
-                ref_store[node_id] = item
-            nodes.append(values)
-        except Exception:
-            # A dynamic application can remove a node while the tree is being read.
-            continue
-    return {"nodes": nodes, "truncated": truncated or bool(queue)}
-
-
-def _linux_atspi_perform_action(item, action_name="click"):
-    if item is None:
-        return {"ok": False, "error": "node_not_found"}
-    want = str(action_name or "click").strip().lower()
-    if want == "focus":
-        try:
-            comp = item.queryComponent()
-            if comp is not None and bool(comp.grabFocus()):
-                return {"ok": True, "action": "focus"}
-        except Exception:
-            pass
-    try:
-        act = item.queryAction()
-        n = min(int(getattr(act, "nActions", 0) or 0), 32)
-    except Exception:
-        return {"ok": False, "error": "no_action_interface"}
-    fallback_order = ("click", "press", "activate", "toggle", "jump")
-    chosen_idx = None
-    chosen_name = None
-    names = []
-    for idx in range(n):
-        try:
-            nm = str(act.getName(idx) or "")
-        except Exception:
-            nm = ""
-        names.append((idx, nm))
-        if nm.strip().lower() == want:
-            chosen_idx, chosen_name = idx, nm
-            break
-    if chosen_idx is None:
-        for cand in fallback_order:
-            for idx, nm in names:
-                if nm.strip().lower() == cand:
-                    chosen_idx, chosen_name = idx, nm
-                    break
-            if chosen_idx is not None:
-                break
-    if chosen_idx is None:
-        return {"ok": False, "error": "action_not_found"}
-    try:
-        ok = bool(act.doAction(chosen_idx))
-        return {"ok": ok, "action": chosen_name}
-    except Exception:
-        return {"ok": False, "error": "do_action_failed"}
-
-
-def _linux_resolve_node_by_path(node_id, *, persistent=False):
-    import pyatspi
-
-    raw = str(node_id or "").removeprefix("atspi:")
-    parts = [int(p) for p in raw.split(".") if p.isdigit()]
-    if not parts:
-        return None
-    roots = []
-    try:
-        desktop = pyatspi.Registry.getDesktop(0)
-        cache_mode = _enable_atspi_bulk_cache(desktop, pyatspi, persistent=persistent)
-        atspi = getattr(pyatspi, "Atspi", None)
-        cache_cls = getattr(atspi, "Cache", None) if atspi is not None else None
-        cache_none = getattr(cache_cls, "NONE", None) if cache_cls is not None else None
-        for app in desktop:
-            if cache_mode == "none":
-                _set_atspi_cache_mask(app, cache_none)
-            elif cache_mode == "all" and persistent:
-                _clear_atspi_cache(app)
-            for window in app:
-                if window.getState().contains(pyatspi.STATE_SHOWING):
-                    roots.append(window)
-    except Exception:
-        return None
-    active = [w for w in roots if w.getState().contains(pyatspi.STATE_ACTIVE)]
-    if active:
-        roots = active
-    if parts[0] >= len(roots):
-        return None
-    cur = roots[parts[0]]
-    for idx in parts[1:]:
-        try:
-            if idx >= cur.childCount:
-                return None
-            cur = cur[idx]
-        except Exception:
-            return None
-    return cur
-
-
-def linux_tree_serve():
-    import sys
-
-    import pyatspi  # noqa: F401 - warm import once for persistent worker
-
-    last_refs = {}
-    sys.stdout.write("READY\n")
-    sys.stdout.flush()
-    for line in sys.stdin:
-        cmd = line.strip()
-        if not cmd:
-            continue
-        if cmd == "QUIT":
-            break
-        parts = cmd.split()
-        if parts[0] == "DO_ACTION" and len(parts) >= 2:
-            node_id = parts[1]
-            action_name = parts[2] if len(parts) >= 3 else "click"
-            item = last_refs.get(node_id)
-            if item is None:
-                item = _linux_resolve_node_by_path(node_id, persistent=True)
-            try:
-                payload = _linux_atspi_perform_action(item, action_name)
-                payload["node_id"] = node_id
-            except Exception:
-                payload = {"ok": False, "error": "do_action_exception", "node_id": node_id}
-            sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
-            sys.stdout.flush()
-            continue
-        limit = 300
-        if len(parts) >= 2 and parts[0] == "SNAPSHOT" and parts[1].isdigit():
-            limit = int(parts[1])
-        try:
-            last_refs.clear()
-            payload = linux_tree(limit=limit, ref_store=last_refs, persistent=True)
-        except Exception:
-            payload = {"nodes": [], "truncated": False}
-        sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
-        sys.stdout.flush()
+from desktop_linux_atspi import (  # noqa: E402
+    _atspi_cache_mode,
+    _atspi_interfaces,
+    _clear_atspi_cache,
+    _enable_atspi_bulk_cache,
+    _linux_atspi_perform_action,
+    _linux_resolve_node_by_path,
+    _set_atspi_cache_mask,
+    linux_tree,
+    linux_tree_serve,
+)
 
 
 def _unwrap_desktop_driver(driver):
@@ -3369,9 +3081,10 @@ def dismiss_macos_host_network_prompt(*, ax=None, driver=None, click_fn=None, no
 if __name__ == "__main__":
     import sys
 
-    if sys.argv[1:] == ["--atspi"]:
-        print(json.dumps(linux_tree(), ensure_ascii=True))
+    if sys.argv[1:2] == ["--atspi"]:
+        lim = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].isdigit() else 300
+        print(json.dumps(linux_tree(limit=lim), ensure_ascii=True))
     elif sys.argv[1:] == ["--atspi-serve"]:
         linux_tree_serve()
     else:
-        sys.exit("Expected --atspi or --atspi-serve")
+        sys.exit("Expected --atspi [limit] or --atspi-serve")

@@ -95,8 +95,56 @@ class _XShmSegmentInfo(ctypes.Structure):
     ]
 
 
+class _XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+_X_ERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_XErrorEvent))
+_X_ERROR_LOCK = threading.Lock()
+_X_ERROR_CODES: dict[int, int] = {}
+_X_ERROR_HANDLER_INSTALLED = False
+
+
+def _x11_error_callback(display_ptr, err_ptr):
+    """Non-fatal Xlib error handler preventing _XDefaultError from calling exit(1)."""
+    try:
+        dpy_key = int(display_ptr or 0)
+        code = int(err_ptr.contents.error_code) if err_ptr else -1
+        with _X_ERROR_LOCK:
+            _X_ERROR_CODES[dpy_key] = code
+    except Exception:
+        pass
+    return 0
+
+
+# Keep a module-level strong reference so GC can never collect the C callback trampoline.
+_X_ERROR_HANDLER = _X_ERROR_HANDLER_TYPE(_x11_error_callback)
+
+
+def _clear_x11_error(display_ptr) -> None:
+    dpy_key = int(display_ptr or 0)
+    with _X_ERROR_LOCK:
+        _X_ERROR_CODES.pop(dpy_key, None)
+
+
+def _pop_x11_error(display_ptr) -> int | None:
+    dpy_key = int(display_ptr or 0)
+    with _X_ERROR_LOCK:
+        return _X_ERROR_CODES.pop(dpy_key, None)
+
+
 def _load_cdll(*names: str):
     for name in names:
+        if not name:
+            continue
         try:
             return ctypes.CDLL(name)
         except OSError:
@@ -145,6 +193,15 @@ class X11Session:
             x11.XInitThreads()
         except Exception:
             pass
+        # Install non-fatal Xlib error handler once so async BadAccess/BadMatch/BadWindow never calls exit(1).
+        global _X_ERROR_HANDLER_INSTALLED
+        with _X_ERROR_LOCK:
+            if not _X_ERROR_HANDLER_INSTALLED and hasattr(x11, "XSetErrorHandler"):
+                try:
+                    x11.XSetErrorHandler(_X_ERROR_HANDLER)
+                    _X_ERROR_HANDLER_INSTALLED = True
+                except Exception:
+                    pass
         dpy = x11.XOpenDisplay(disp.encode("utf-8"))
         if not dpy:
             return None
@@ -187,6 +244,9 @@ class X11Session:
         x11.XFlush.argtypes = [ctypes.c_void_p]
         x11.XSync.restype = ctypes.c_int
         x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if hasattr(x11, "XSetErrorHandler"):
+            x11.XSetErrorHandler.restype = ctypes.c_void_p
+            x11.XSetErrorHandler.argtypes = [_X_ERROR_HANDLER_TYPE]
         x11.XFree.restype = ctypes.c_int
         x11.XFree.argtypes = [ctypes.c_void_p]
         x11.XInternAtom.restype = ctypes.c_ulong
@@ -512,6 +572,7 @@ class X11Session:
         info.shmaddr = addr
         info.readOnly = 0
         raw_img.data = addr
+        _clear_x11_error(self._display)
         if not self._xext.XShmAttach(self._display, ctypes.byref(info)):
             self._libc.shmdt(addr)
             raw_img.data = None
@@ -519,6 +580,16 @@ class X11Session:
             self._shm_available = False
             return False
         self._x11.XSync(self._display, 0)
+        if _pop_x11_error(self._display) is not None:
+            try:
+                self._xext.XShmDetach(self._display, ctypes.byref(info))
+            except Exception:
+                pass
+            self._libc.shmdt(addr)
+            raw_img.data = None
+            self._x11.XFree(img)
+            self._shm_available = False
+            return False
         self._shm_image = img
         self._shm_info = info
         self._shm_size = (width, height)
@@ -544,8 +615,10 @@ class X11Session:
                 return None
             if not self._ensure_shm_locked(w, h, int(attrs.depth), attrs.visual):
                 return None
+            _clear_x11_error(self._display)
             ok = self._xext.XShmGetImage(self._display, self._root, self._shm_image, 0, 0, 0xFFFFFFFF)
-            if not ok:
+            err = _pop_x11_error(self._display)
+            if not ok or err is not None:
                 self._release_shm_locked()
                 self._shm_available = False
                 return None

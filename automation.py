@@ -2299,7 +2299,11 @@ class Automation:
                 insert_params["_target_bounds"] = dict(node["bounds"])
             if is_password:
                 insert_params["_sensitive"] = True
-            elif self._desktop_text_mode("text.insert", insert_params) and _is_editable_node(node):
+            elif (
+                self._desktop_text_mode("text.insert", insert_params)
+                and _is_editable_node(node)
+                and (node.get("properties") or {}).get("focused") is True
+            ):
                 bv = self._field_value(node)
                 if bv is not None and len(bv) < self.TEXT_READBACK_LIMIT:
                     insert_params["_before_field"] = (node["id"], bv)

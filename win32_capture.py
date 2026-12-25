@@ -66,8 +66,9 @@ class Win32ScreenCapture:
         if os.name != "nt" or os.environ.get("UI_TEST_WIN32_NATIVE_CAPTURE", "1") == "0":
             return None
         try:
-            user32 = ctypes.windll.user32
-            gdi32 = ctypes.windll.gdi32
+            # Use private WinDLL instances rather than mutating process-wide ctypes.windll singletons.
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
             cls._configure(user32, gdi32)
             return cls(user32, gdi32)
         except Exception:
