@@ -416,10 +416,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404, {"error": "Unknown endpoint"})
 
     def _drain_small_body(self, limit=4096):
+        if self.headers.get_all("Transfer-Encoding"):
+            return False
         lengths = self.headers.get_all("Content-Length", [])
         if not lengths:
             return True
-        if self.headers.get_all("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
             return False
         size = int(lengths[0])
         if size > limit:
@@ -501,11 +503,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/input":
             self.reply(404, {"error": "Unknown endpoint"}, close=True)
             return
+        body_read = False
         try:
             size = self.body_size()
             if not 1 <= size <= 4096:
                 raise ValueError("Expected a JSON request of 1–4096 bytes")
             data = self.read_json(size)
+            body_read = True
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
             if not self.server.acquire_command_lock():
@@ -519,15 +523,15 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 self.server.release_command_lock()
         except CommandError as error:
-            self.reply(error.status, {"error": error_result(error)})
+            self.reply(error.status, {"error": error_result(error)}, close=not body_read)
             return
         except (ValueError, KeyError, TypeError) as error:
             message = str(error) if type(error) is ValueError else "Malformed input"
-            self.reply(400, {"error": message})
+            self.reply(400, {"error": message}, close=not body_read)
             return
         except (OSError, RuntimeError, sess.subprocess.SubprocessError) as error:
             print(f"Input backend error: {type(error).__name__}", flush=True)
-            self.reply(502, {"error": "Input failed"})
+            self.reply(502, {"error": "Input failed"}, close=not body_read)
             return
         self.reply(200, {"ok": True})
 
@@ -633,10 +637,22 @@ class Handler(BaseHTTPRequestHandler):
                 authed = sess.hmac.compare_digest(candidate, self.server.digest)
         upgraded = False
         try:
+            # Verify caller auth (Bearer or valid ticket existence without consuming) BEFORE
+            # validating query parameters (400), session_id match (409), or session liveness (410) (#179).
+            if not authed:
+                raw_ticket = ""
+                try:
+                    raw_pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=16)
+                    ticket_vals = [v for k, v in raw_pairs if k == "ticket"]
+                    if len(ticket_vals) == 1:
+                        raw_ticket = ticket_vals[0]
+                except ValueError:
+                    raw_ticket = ""
+                if not live.has_ws_ticket(raw_ticket):
+                    self.reply(401, {"error": "Unauthorized"}, close=True)
+                    return
             viewer, numbers = self.live_query(parsed.query, allow_ticket=True)
             ticket = numbers.get("ticket", "")
-            # Verify caller auth (Bearer or valid ticket existence without consuming) BEFORE
-            # disclosing session_id match (409) or session liveness (410).
             if not authed and not live.has_ws_ticket(ticket):
                 self.reply(401, {"error": "Unauthorized"}, close=True)
                 return
@@ -688,11 +704,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def live_post(self):
         if self.path == "/v2/live/ws-ticket":
-            self._drain_small_body()
+            drained = self._drain_small_body()
             try:
-                self.reply(200, self.server.live.issue_ws_ticket())
+                self.reply(200, self.server.live.issue_ws_ticket(), close=not drained)
             except CommandError as error:
-                self.reply(error.status, {"ok": False, "error": error_result(error)})
+                self.reply(error.status, {"ok": False, "error": error_result(error)}, close=not drained)
             return
         body_read = False
         try:
