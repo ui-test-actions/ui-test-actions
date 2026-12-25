@@ -8,9 +8,11 @@ import math
 import os
 from pathlib import Path
 import platform
+import queue
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from semantics import parse_checked_value
@@ -120,7 +122,7 @@ class DesktopDriver:
         jab = getattr(self, "jab", None)
         if jab is not None:
             return jab
-        if self.target != "windows" or getattr(self, "_jab_init_attempted", True):
+        if getattr(self, "target", None) != "windows" or getattr(self, "_jab_init_attempted", True):
             return None
         self._jab_init_attempted = True
         try:
@@ -717,12 +719,12 @@ class DesktopDriver:
     def _reap_worker(proc):
         if proc is None:
             return
-        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except (OSError, ValueError):
+                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -738,6 +740,43 @@ class DesktopDriver:
                 proc.wait(timeout=1)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        reader = getattr(proc, "_uita_win_reader_thread", None)
+        if isinstance(reader, threading.Thread) and reader.is_alive():
+            reader.join(timeout=0.25)
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            try:
+                stdout.close()
+            except (OSError, ValueError):
+                pass
+
+    @staticmethod
+    def _ensure_windows_line_queue(proc):
+        """Lazily attach a single persistent daemon stdout reader thread and queue to *proc*."""
+        q = getattr(proc, "_uita_win_line_queue", None)
+        if isinstance(q, queue.Queue):
+            return q
+        q = queue.Queue()
+        stdout = proc.stdout
+
+        def _reader():
+            try:
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        q.put(("eof", None))
+                        return
+                    if isinstance(line, (bytes, bytearray)):
+                        line = line.decode("utf-8", errors="replace")
+                    q.put(("line", line))
+            except Exception as exc:
+                q.put(("err", exc))
+
+        t = threading.Thread(target=_reader, name="uita-win-worker-stdout", daemon=True)
+        setattr(proc, "_uita_win_line_queue", q)
+        setattr(proc, "_uita_win_reader_thread", t)
+        t.start()
+        return q
 
     @staticmethod
     def _read_line_with_deadline(proc, timeout):
@@ -771,27 +810,20 @@ class DesktopDriver:
                     raise ConnectionResetError("Desktop accessibility worker closed stdout")
                 buf.extend(chunk)
         else:
-            import threading
-            result = []
-            err = []
-
-            def _reader():
-                try:
-                    result.append(proc.stdout.readline())
-                except Exception as exc:
-                    err.append(exc)
-
-            t = threading.Thread(target=_reader, daemon=True)
-            t.start()
-            t.join(max(0.05, deadline - time.monotonic()))
-            if t.is_alive():
+            q = DesktopDriver._ensure_windows_line_queue(proc)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise TimeoutError("Desktop accessibility worker timed out")
-            if err:
-                raise err[0]
-            line = result[0] if result else ""
-            if not line:
+            try:
+                kind, payload = q.get(timeout=rem)
+            except queue.Empty:
+                raise TimeoutError("Desktop accessibility worker timed out") from None
+            if kind == "err":
+                raise payload
+            if kind == "eof":
+                q.put(("eof", None))
                 raise ConnectionResetError("Desktop accessibility worker closed stdout")
-            return line
+            return payload
 
     def _start_line_worker(self, argv, *, ready_timeout=12.0):
         proc = subprocess.Popen(
@@ -956,8 +988,68 @@ class DesktopDriver:
             return (int(sz[0]), int(sz[1]))
         return None
 
+    _JAB_CLICK_ACTIONS = ("click", "press", "toggle", "activate")
+    _JAB_CLICKABLE_ROLES = ("button", "checkbox", "radio", "radiobutton", "switch", "tab", "menuitem", "link")
+
+    def _try_windows_jab_click(self, node, snapshot=None, *, force=False):
+        """Invoke a native Windows Java Access Bridge action on clickable JAB nodes."""
+        if not isinstance(node, dict):
+            return None
+        node_id = str(node.get("id") or "")
+        if not node_id.startswith("jab:"):
+            return None
+        actions = node.get("actions") or ()
+        role = str(node.get("role") or "").strip().lower()
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        if not force and (role == "textbox" or bool(props.get("editable")) or bool(props.get("password"))):
+            return None
+        action_name = None
+        if actions:
+            by_low = {str(a).strip().lower(): str(a).strip() for a in actions if a and str(a).strip()}
+            for preferred in self._JAB_CLICK_ACTIONS:
+                if preferred in by_low:
+                    action_name = by_low[preferred]
+                    break
+            if action_name is None:
+                if force and (role in self._JAB_CLICKABLE_ROLES or bool(props.get("clickable"))):
+                    action_name = "click"
+                else:
+                    return None
+        else:
+            if role in self._JAB_CLICKABLE_ROLES or bool(props.get("clickable")) or force:
+                action_name = "click"
+            else:
+                return None
+        try:
+            from windows_jab import parse_jab_node_target
+        except Exception:
+            return None
+        target = parse_jab_node_target(node, snapshot)
+        if target is None:
+            return None
+        hwnd, child_path = target
+        jab = self._get_jab()
+        if jab is None or not getattr(jab, "available", False):
+            return None
+        perform = getattr(jab, "perform_action", None)
+        if not callable(perform):
+            return None
+        try:
+            ok = bool(perform(hwnd, child_path, action_name))
+        except Exception:
+            return None
+        if not ok:
+            return None
+        return {
+            "ok": True,
+            "method": "jab_action",
+            "action": action_name,
+            "node_id": node_id,
+        }
+
     def try_semantic_click(self, node, snapshot=None, *, force=False):
-        """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper).
+        """Perform a toolkit-native semantic click when coordinates are unreliable (e.g. Linux Java ATK Wrapper,
+        Windows Java Access Bridge).
 
         On macOS a checkbox or radio button is pressed through AXPress: WebKit may report a checkbox frame
         that spans its label, so the centre of that frame can miss the control (#49).
@@ -967,6 +1059,8 @@ class DesktopDriver:
             if callable(press):
                 return press(node)
             return None
+        if self.win or getattr(self, "target", None) == "windows":
+            return self._try_windows_jab_click(node, snapshot, force=force)
         if not self.win and not self.ax:
             if self._should_use_linux_atspi_action_click(node, snapshot, force=force, viewport=self._driver_viewport()):
                 return self._linux_atspi_do_action(node["id"], "click")
@@ -2207,7 +2301,7 @@ class MacAccessibility:
                     match = re.fullmatch(r"mac:(\d+):[0-9a-f]+", str(window_id))
                     pid = int(match.group(1)) if match else None
             if pid is None:
-                readings = self._frontmost_readings()
+                readings = self._frontmost_readings_fast()
                 pid = readings["pid"]
                 if pid is None:
                     return {"nodes": [], "truncated": False}
@@ -2508,6 +2602,7 @@ class MacAccessibility:
             )
             win_list = fn(opts, getattr(cg, "kCGNullWindowID", 0)) or ()
             out = []
+            regular_cache = {}
             for w in win_list:
                 layer = w.get("kCGWindowLayer", -1)
                 if layer != 0:
@@ -2519,13 +2614,39 @@ class MacAccessibility:
                 if float(b.get("Width", 0) or 0) <= 1 or float(b.get("Height", 0) or 0) <= 1:
                     continue
                 owner_pid = w.get("kCGWindowOwnerPID")
-                if isinstance(owner_pid, int) and owner_pid > 0 and self._is_regular_app_pid(owner_pid):
-                    out.append((owner_pid, str(w.get("kCGWindowOwnerName") or "")))
+                if isinstance(owner_pid, int) and owner_pid > 0:
+                    is_reg = regular_cache.get(owner_pid)
+                    if is_reg is None:
+                        is_reg = self._is_regular_app_pid(owner_pid)
+                        regular_cache[owner_pid] = is_reg
+                    if is_reg:
+                        out.append((owner_pid, str(w.get("kCGWindowOwnerName") or "")))
             return out
         except Exception:
             return []
 
-    def windows(self):
+    _WINDOW_SHEET_CHILD_SCAN_LIMIT = 64
+
+    def _window_has_child_sheet(self, window, wchildren=None):
+        """Fallback D11 check: scan direct AXChildren for an AXSheet, stopping on the first match."""
+        if wchildren is None:
+            wchildren = self.value(window, "AXChildren") or ()
+        if not wchildren:
+            return False
+        if not isinstance(wchildren, (list, tuple)):
+            wchildren = tuple(wchildren)
+        limit = self._WINDOW_SHEET_CHILD_SCAN_LIMIT
+        if len(wchildren) > limit:
+            half = limit // 2
+            candidates = (*wchildren[:half], *wchildren[-half:])
+        else:
+            candidates = wchildren
+        for child in candidates:
+            if self.value(child, "AXRole") == "AXSheet":
+                return True
+        return False
+
+    def windows(self, *, target_pids=None):
         result = []
         self.known_windows.clear()
         deadline = time.monotonic() + 8
@@ -2534,7 +2655,8 @@ class MacAccessibility:
             seen_pids = set()
             # Include live WindowServer regular-app PIDs first so newly launched apps are never
             # missed when NSWorkspace.runningApplications() has not pumped an NSRunLoop.
-            for cg_pid, _ in self._cg_normal_window_pids():
+            cg_wins = self._cg_normal_window_pids()
+            for cg_pid, _ in cg_wins:
                 if cg_pid not in seen_pids:
                     seen_pids.add(cg_pid)
                     candidate_pids.append(cg_pid)
@@ -2548,13 +2670,42 @@ class MacAccessibility:
                         candidate_pids.append(pid)
             except Exception:
                 pass
+            front_pid = None
+            if self._frontmost_readings_overridden():
+                try:
+                    front_pid = (self._frontmost_readings() or {}).get("pid")
+                except Exception:
+                    front_pid = None
+            else:
+                front_pid, _ = self._ax_focused_app_probe()
+                if front_pid is None and cg_wins:
+                    front_pid = cg_wins[0][0]
+                if front_pid is None:
+                    try:
+                        ws = self.appkit.NSWorkspace.sharedWorkspace()
+                        front = ws.frontmostApplication() if ws is not None else None
+                        if front is not None:
+                            front_pid = int(front.processIdentifier())
+                    except Exception:
+                        pass
+            scan_pids = set()
+            if front_pid is not None:
+                scan_pids.add(int(front_pid))
+            if target_pids:
+                for tpid in target_pids:
+                    if tpid is not None:
+                        scan_pids.add(int(tpid))
+            recent = getattr(self, "_recent_window_action_pid", None)
+            if isinstance(recent, tuple) and len(recent) == 2 and time.monotonic() < recent[1]:
+                scan_pids.add(int(recent[0]))
             use_batch = self._can_batch_values()
             use_batch_bounds = use_batch and type(self).bounds is MacAccessibility.bounds and "bounds" not in self.__dict__
-            win_attrs = ("AXRole", "AXTitle", "AXPosition", "AXSize", "AXModal", "AXSheets", "AXChildren")
+            win_attrs = ("AXRole", "AXTitle", "AXPosition", "AXSize", "AXModal", "AXSheets")
             for pid in candidate_pids:
                 if time.monotonic() >= deadline or len(result) >= 100:
                     break
                 owner = None
+                can_scan_children_for_pid = front_pid is None or pid in scan_pids
                 for window in self.value(self.app(pid), "AXWindows") or ():
                     if time.monotonic() >= deadline or len(result) >= 100:
                         break
@@ -2564,7 +2715,6 @@ class MacAccessibility:
                         if role is not None and role != "AXWindow":
                             continue
                         sheets = wvals["AXSheets"] or ()
-                        wchildren = wvals["AXChildren"] or ()
                         title = self._string_from_value(wvals["AXTitle"], "AXTitle", 512)
                         wbounds = (
                             self._bounds_from_values(wvals["AXPosition"], wvals["AXSize"])
@@ -2576,14 +2726,17 @@ class MacAccessibility:
                         if role is not None and role != "AXWindow":
                             continue
                         sheets = self.value(window, "AXSheets") or ()
-                        wchildren = self.value(window, "AXChildren") or ()
                         title = self.string(window, "AXTitle", 512)
                         wbounds = self.bounds(window)
                         modal = bool(self.value(window, "AXModal"))
                     identifier = f"mac:{pid}:{hash(window) & 0xffffffffffffffff:x}"
                     self.known_windows[identifier] = (pid, window)
-                    has_sheet = len(sheets) > 0 or any(
-                        self.value(child, "AXRole") == "AXSheet" for child in wchildren)
+                    if len(sheets) > 0:
+                        has_sheet = True
+                    elif not modal and can_scan_children_for_pid:
+                        has_sheet = self._window_has_child_sheet(window)
+                    else:
+                        has_sheet = False
                     if owner is None:
                         owner = self.process_name(pid)
                     result.append({
@@ -2607,7 +2760,7 @@ class MacAccessibility:
     def foreground(self):
         """The frontmost app's focused window, with the id `windows()` gives it."""
         with self.objc.autorelease_pool():
-            pid = self._frontmost_readings().get("pid")
+            pid = self._frontmost_pid_fast()
             if pid is None:
                 return None, None
             window = self.value(self.app(pid), "AXFocusedWindow")
@@ -2632,30 +2785,20 @@ class MacAccessibility:
         if code != 0:
             raise OSError("macOS refused the window geometry")
 
-    def _frontmost_readings(self):
-        """Read foreground process from live AX & WindowServer Mach IPC first, then AppKit NSWorkspace.
+    def _frontmost_readings_overridden(self):
+        return (
+            "_frontmost_readings" in self.__dict__
+            or type(self)._frontmost_readings is not MacAccessibility._frontmost_readings
+        )
 
-        In non-RunLoop Python server threads, NSWorkspace.sharedWorkspace().frontmostApplication()
-        can remain frozen on an earlier process. Live AXFocusedApplication and CGWindowListCopyWindowInfo
-        query WindowServer directly without depending on main-thread NSRunLoop delivery.
-        """
-        pool_fn = getattr(getattr(self, "objc", None), "autorelease_pool", None)
-        ctx = pool_fn() if callable(pool_fn) else nullcontext()
-        with ctx:
-            return self._frontmost_readings_inner()
-
-    def _frontmost_readings_inner(self):
+    def _ax_focused_app_probe(self):
+        """Probe 1: read (pid, name) of AXFocusedApplication via live Accessibility Mach IPC."""
         ax_pid = None
         ax_name = ""
-        cg_pid = None
-        cg_name = ""
-        ws_pid = None
-        ws_name = ""
-
-        # 1. Live Accessibility server IPC (AXUIElementCreateSystemWide -> AXFocusedApplication)
         try:
-            sys_fn = getattr(self.ax, "AXUIElementCreateSystemWide", None)
-            pid_fn = getattr(self.ax, "AXUIElementGetPid", None)
+            ax_api = getattr(self, "ax", None)
+            sys_fn = getattr(ax_api, "AXUIElementCreateSystemWide", None)
+            pid_fn = getattr(ax_api, "AXUIElementGetPid", None)
             if sys_fn is not None and pid_fn is not None:
                 sys_wide = sys_fn()
                 focused_app = self.value(sys_wide, "AXFocusedApplication")
@@ -2671,6 +2814,67 @@ class MacAccessibility:
                         ax_name = self.string(focused_app, "AXTitle", 256)
         except Exception:
             pass
+        return ax_pid, ax_name
+
+    def _frontmost_readings_fast(self):
+        """Fast foreground probe: try live AXFocusedApplication first, skipping CGWindowList and NSWorkspace.
+
+        Falls back to the full 3-probe `_frontmost_readings_inner()` only when Probe 1 returns None.
+        If `_frontmost_readings` is overridden or monkeypatched on the instance or subclass, delegates
+        directly to `self._frontmost_readings()` with zero arguments.
+        """
+        if self._frontmost_readings_overridden():
+            return self._frontmost_readings()
+        pool_fn = getattr(getattr(self, "objc", None), "autorelease_pool", None)
+        ctx = pool_fn() if callable(pool_fn) else nullcontext()
+        with ctx:
+            ax_pid, ax_name = self._ax_focused_app_probe()
+            if ax_pid is not None:
+                return {
+                    "pid": ax_pid,
+                    "name": ax_name,
+                    "source": "ax_focused_app",
+                    "ax_focused_pid": ax_pid,
+                    "ax_focused_name": ax_name,
+                    "cg_top_window_pid": None,
+                    "cg_top_window_name": "",
+                    "nsworkspace_pid": None,
+                    "nsworkspace_name": "",
+                }
+            if (
+                "_frontmost_readings_inner" in self.__dict__
+                or type(self)._frontmost_readings_inner is not MacAccessibility._frontmost_readings_inner
+            ):
+                return self._frontmost_readings_inner()
+            return self._frontmost_readings_inner(_ax_probe=(ax_pid, ax_name))
+
+    def _frontmost_pid_fast(self):
+        readings = self._frontmost_readings_fast()
+        return readings.get("pid") if isinstance(readings, dict) else None
+
+    def _frontmost_readings(self):
+        """Read foreground process from live AX & WindowServer Mach IPC first, then AppKit NSWorkspace.
+
+        In non-RunLoop Python server threads, NSWorkspace.sharedWorkspace().frontmostApplication()
+        can remain frozen on an earlier process. Live AXFocusedApplication and CGWindowListCopyWindowInfo
+        query WindowServer directly without depending on main-thread NSRunLoop delivery.
+        """
+        pool_fn = getattr(getattr(self, "objc", None), "autorelease_pool", None)
+        ctx = pool_fn() if callable(pool_fn) else nullcontext()
+        with ctx:
+            return self._frontmost_readings_inner()
+
+    def _frontmost_readings_inner(self, *, _ax_probe=None):
+        cg_pid = None
+        cg_name = ""
+        ws_pid = None
+        ws_name = ""
+
+        # 1. Live Accessibility server IPC (AXUIElementCreateSystemWide -> AXFocusedApplication)
+        if _ax_probe is not None:
+            ax_pid, ax_name = _ax_probe
+        else:
+            ax_pid, ax_name = self._ax_focused_app_probe()
 
         # 2. Live WindowServer IPC (top visible normal-layer window)
         cg_wins = self._cg_normal_window_pids()
@@ -2886,6 +3090,7 @@ class MacAccessibility:
                 if button is None:
                     raise OSError("Window has no accessibility close button")
                 code = self.ax.AXUIElementPerformAction(button, "AXPress")
+                self._recent_window_action_pid = (pid, time.monotonic() + 5.0)
             else:
                 self.set_dimensions(window, "AXSize", 2, _Size(params["width"], params["height"]))
                 self.set_dimensions(window, "AXPosition", 1, _Point(params["x"], params["y"]))
@@ -2947,9 +3152,14 @@ def _find_macos_host_network_prompt_deny_button(nodes):
 def _probe_macos_usernotificationcenter_pid(ax=None):
     """Fast (<1ms) check returning (pid_or_None, quartz_probed_bool) for on-screen macOS system prompt windows."""
     prompt_owners = ("usernotificationcenter", "coreservicesuiagent", "securityagent")
-    if ax is not None and hasattr(ax, "_frontmost_readings"):
+    if ax is not None:
         try:
-            readings = ax._frontmost_readings()
+            if isinstance(ax, MacAccessibility):
+                readings = ax._frontmost_readings_fast()
+            elif hasattr(ax, "_frontmost_readings"):
+                readings = ax._frontmost_readings()
+            else:
+                readings = None
             name = str((readings or {}).get("name") or "").lower()
             if any(tok in name for tok in prompt_owners) and readings.get("pid"):
                 return int(readings["pid"]), True
