@@ -747,7 +747,7 @@ class DesktopDriver:
         if stdout is not None:
             try:
                 stdout.close()
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 pass
 
     @staticmethod

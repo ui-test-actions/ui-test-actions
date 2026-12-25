@@ -11,12 +11,13 @@ test("computeRequestTimeoutMs scales ui_batch, ui_settle, ui_inspect, and ui_res
   assert.equal(computeRequestTimeoutMs(10_000, "ui_settle", { timeout_ms: 30_000 }), 60_000)
   assert.equal(computeRequestTimeoutMs(10_000, "ui_inspect", { wait_idle_ms: 5_000 }), 35_000)
   assert.equal(computeRequestTimeoutMs(10_000, "ui_reserve_device", { wait_ms: 60_000 }), 90_000)
+  assert.equal(computeRequestTimeoutMs(10_000, "ui_assert", { expect: { timeout_ms: 45_000 } }), 75_000)
 })
 
 test("computeRequestTimeoutMs scales ui_action commands and clamps to [100, 1_860_000]", () => {
   assert.equal(
     computeRequestTimeoutMs(120_000, "ui_action", { command: "app.install", params: { id: "dev.app", timeout_s: 1200 } }),
-    1_230_000,
+    1_260_000,
   )
   assert.equal(
     computeRequestTimeoutMs(120_000, "ui_action", { command: "app.install", params: { id: "dev.app", timeout_s: 2000 } }),
@@ -29,6 +30,10 @@ test("computeRequestTimeoutMs scales ui_action commands and clamps to [100, 1_86
   assert.equal(
     computeRequestTimeoutMs(10_000, "ui_action", { command: "app.install", params: { id: "dev.app" } }),
     75_000,
+  )
+  assert.equal(
+    computeRequestTimeoutMs(10_000, "ui_action", { command: "app.restart", params: { id: "dev.app", timeout_ms: 60_000 } }),
+    120_000,
   )
   assert.equal(
     computeRequestTimeoutMs(10_000, "ui_action", { command: "app.wait_ready", params: { id: "dev.app", timeout_ms: 60_000 } }),
@@ -113,7 +118,7 @@ rl.on("line", (line) => {
   }
   if (msg.method === "tools/call") {
     const name = msg.params?.name
-    const delayMs = name === "ui_batch" ? 180 : 250
+    const delayMs = name === "ui_batch" ? 550 : 750
     setTimeout(() => {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
@@ -135,14 +140,14 @@ rl.on("line", (line) => {
     python: process.execPath,
     server: mockServer,
     sessions: join(dir, "sessions.json"),
-    timeoutMs: 120,
+    timeoutMs: 400,
   })
   try {
-    // batch with timeoutMs=250 scales timer past 180 ms server delay -> succeeds
-    const batchResult = await client.batch("phone1", [{ command: "device.info" }], undefined, undefined, 250)
+    // batch with timeoutMs=600 scales timer past 550 ms server delay -> succeeds
+    const batchResult = await client.batch("phone1", [{ command: "device.info" }], undefined, undefined, 600)
     assert.deepEqual(batchResult, { ok: true, tool: "ui_batch" })
 
-    // normal action without declared wait keeps baseTimeoutMs=120 -> times out before 250 ms reply
+    // normal action without declared wait keeps baseTimeoutMs=400 -> times out before 750 ms reply
     await assert.rejects(
       () => client.action("phone1", "pointer.click", { x: 1, y: 2 }),
       (err: unknown) => err instanceof UiError && err.details.code === "timeout",

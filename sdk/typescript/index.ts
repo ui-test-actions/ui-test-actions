@@ -71,6 +71,12 @@ export function computeRequestTimeoutMs(
   } else if (toolName === "ui_reserve_device") {
     const waitMs = positiveFinite(args.wait_ms)
     if (waitMs !== null) target = Math.max(target, waitMs + TIMEOUT_HEADROOM_MS)
+  } else if (toolName === "ui_assert") {
+    const rawExpect = args.expect
+    if (rawExpect !== null && typeof rawExpect === "object" && !Array.isArray(rawExpect)) {
+      const expectTimeout = positiveFinite((rawExpect as Record<string, unknown>).timeout_ms)
+      if (expectTimeout !== null) target = Math.max(target, expectTimeout + TIMEOUT_HEADROOM_MS)
+    }
   } else if (toolName === "ui_action") {
     const command = typeof args.command === "string" ? args.command : ""
     const rawParams = args.params
@@ -90,11 +96,10 @@ export function computeRequestTimeoutMs(
     }
     const settleMs = params ? (positiveFinite(params.settle_timeout_ms) ?? 0) : 0
     const totalWaitMs = waitMs + settleMs
-    if (totalWaitMs > 0) {
-      target = Math.max(target, totalWaitMs + TIMEOUT_HEADROOM_MS)
-    }
     if (LIFECYCLE_COMMANDS.has(command)) {
-      target = Math.max(target, LIFECYCLE_DEFAULT_TIMEOUT_MS)
+      target = Math.max(target, LIFECYCLE_DEFAULT_TIMEOUT_MS, totalWaitMs + 60_000)
+    } else if (totalWaitMs > 0) {
+      target = Math.max(target, totalWaitMs + TIMEOUT_HEADROOM_MS)
     }
   }
 

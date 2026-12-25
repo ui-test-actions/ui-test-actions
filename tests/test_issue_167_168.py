@@ -192,7 +192,9 @@ class Issue167DaemonJavaSourceTests(unittest.TestCase):
 
     def test_duplicate_rid_bounds_policy_disambiguates_columns_and_rows_while_allowing_adjust_pan(self):
         """Mirror matchesSetTextTarget duplicate-rid geometry logic across key Compose/RecyclerView cases."""
-        def matches_same_rid(cand, target):
+        src = (ROOT / "mobile_a11y" / "DaemonInstrumentation.java").read_text(encoding="utf-8")
+
+        def matches_same_rid(cand, target, *, ime_visible=True, other_at_target=False):
             cx1, cy1, cx2, cy2 = cand
             tx1, ty1, tx2, ty2 = target
             cw, ch = cx2 - cx1, cy2 - cy1
@@ -211,23 +213,31 @@ class Issue167DaemonJavaSourceTests(unittest.TestCase):
                 return False
             if (tcy - ccy) > max(1200, th * 6):
                 return False
-            return True
+            return bool(ime_visible and not other_at_target)
+
+        self.assertIn("isImeVisible(ua)", src)
+        self.assertIn("hasOtherRidNodeAtTarget(ua, node, targetRid, targetBounds)", src)
+        self.assertIn("AccessibilityWindowInfo.TYPE_INPUT_METHOD", src)
 
         target = (40, 1600, 840, 1720)
         # Same exact field
-        self.assertTrue(matches_same_rid((40, 1600, 840, 1720), target))
-        # Compose adjustPan upward shift by 850px when soft keyboard opens -> MUST accept
-        self.assertTrue(matches_same_rid((40, 750, 840, 870), target))
+        self.assertTrue(matches_same_rid((40, 1600, 840, 1720), target, ime_visible=False, other_at_target=False))
+        # Compose adjustPan upward shift by 850px when soft keyboard opens and target moved -> MUST accept
+        self.assertTrue(matches_same_rid((40, 750, 840, 870), target, ime_visible=True, other_at_target=False))
+        # Upper duplicate-rid row still focused while IME closed -> MUST reject (prevents silent upper-row overwrite!)
+        self.assertFalse(matches_same_rid((40, 1300, 840, 1420), target, ime_visible=False, other_at_target=False))
+        # Upper duplicate-rid row still focused while lower row still at targetBounds -> MUST reject!
+        self.assertFalse(matches_same_rid((40, 1300, 840, 1420), target, ime_visible=True, other_at_target=True))
         # Multiline EditText growing downward with same top -> MUST accept
-        self.assertTrue(matches_same_rid((40, 1600, 840, 1960), target))
+        self.assertTrue(matches_same_rid((40, 1600, 840, 1960), target, ime_visible=False, other_at_target=False))
         # Side-by-side column sharing resource_id -> MUST reject
-        self.assertFalse(matches_same_rid((520, 400, 960, 520), (40, 400, 480, 520)))
+        self.assertFalse(matches_same_rid((520, 400, 960, 520), (40, 400, 480, 520), ime_visible=True, other_at_target=False))
         # Partially overlapping shifted column -> MUST reject
-        self.assertFalse(matches_same_rid((420, 400, 900, 520), (40, 400, 480, 520)))
+        self.assertFalse(matches_same_rid((420, 400, 900, 520), (40, 400, 480, 520), ime_visible=True, other_at_target=False))
         # Lower RecyclerView row sharing resource_id -> MUST reject
-        self.assertFalse(matches_same_rid((40, 1740, 840, 1860), target))
+        self.assertFalse(matches_same_rid((40, 1740, 840, 1860), target, ime_visible=True, other_at_target=False))
         # Far-above unrelated field (beyond pan band) -> MUST reject
-        self.assertFalse(matches_same_rid((40, 120, 840, 240), target))
+        self.assertFalse(matches_same_rid((40, 120, 840, 240), target, ime_visible=True, other_at_target=False))
 
 
 class Issue167DaemonPathAndMultiTests(unittest.TestCase):
@@ -773,7 +783,9 @@ class Issue174DuplicateRidImeReadbackTests(unittest.TestCase):
     """Issue #174: duplicate resource_id editable nodes must disambiguate via _target_bounds."""
 
     def test_duplicate_resource_id_ime_readback_disambiguates_row_via_bounds(self):
-        drv = _make_android_driver(daemon=None)
+        drv = object.__new__(mobile_driver.MobileDriver)
+        drv.target = "android"
+        drv.a11y_daemon = None
         state = {"row1": "old1", "row2": "other2"}
 
         class FakeIme:

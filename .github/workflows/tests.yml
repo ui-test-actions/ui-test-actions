@@ -48,7 +48,7 @@ jobs:
         run: |
           ANDROID_JAR=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/platforms/android-*/android.jar | sort -V | tail -n 1)
           mkdir -p "$RUNNER_TEMP/a11y-classes"
-          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d "$RUNNER_TEMP/a11y-classes" mobile_a11y/DaemonInstrumentation.java
+          javac --release 8 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$RUNNER_TEMP/a11y-classes" mobile_a11y/DaemonInstrumentation.java
       - name: Verify live Windows Java Access Bridge provider on Swing JVM window
         if: matrix.runner == 'windows-2025'
         shell: pwsh

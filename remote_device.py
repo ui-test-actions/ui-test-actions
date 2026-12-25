@@ -1012,6 +1012,20 @@ class RemoteAdbRelayBroker:
             )
             await writer.drain()
 
+            async def _send_unauth_deny(deny_payload: bytes) -> None:
+                # Never acquire self._peer_write_lock for an unauthenticated connection so a stalled
+                # or malicious client cannot block active peer streams or broker.revoke().
+                with suppress(OSError, ConnectionError, asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        _ws_write_frame(
+                            writer,
+                            0x02,
+                            encode_relay_frame(FRAME_AUTH_DENY, 0, deny_payload),
+                            mask=False,
+                        ),
+                        timeout=2.0,
+                    )
+
             # Require FRAME_AUTH as the very first message within 10s.
             locked_out = time.monotonic() < self._auth_lockout_until
             try:
@@ -1023,13 +1037,9 @@ class RemoteAdbRelayBroker:
                     rem = max(0.0, self._auth_lockout_until - time.monotonic())
                     self._stats["auth_failures"] += 1
                     self._stats["auth_rate_limited"] += 1
-                    with suppress(OSError, ConnectionError):
-                        await self._send_frame(
-                            writer,
-                            FRAME_AUTH_DENY,
-                            0,
-                            json.dumps({"error": "auth_rate_limited", "retry_after_s": round(rem, 2)}).encode("utf-8"),
-                        )
+                    await _send_unauth_deny(
+                        json.dumps({"error": "auth_rate_limited", "retry_after_s": round(rem, 2)}).encode("utf-8")
+                    )
                     return
                 if opcode != 0x02:
                     raise ValueError("Expected binary AUTH frame.")
@@ -1039,21 +1049,18 @@ class RemoteAdbRelayBroker:
                 auth_doc = json.loads(payload.decode("utf-8"))
             except Exception:
                 await self._record_auth_failure()
-                with suppress(OSError, ConnectionError):
-                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"invalid_auth_frame"}')
+                await _send_unauth_deny(b'{"error":"invalid_auth_frame"}')
                 return
 
             if self._revoked:
                 await self._record_auth_failure()
-                with suppress(OSError, ConnectionError):
-                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, b'{"error":"session_revoked"}')
+                await _send_unauth_deny(b'{"error":"session_revoked"}')
                 return
 
             ok, reason = self.policy.verify_auth(auth_doc if isinstance(auth_doc, dict) else {})
             if not ok:
                 await self._record_auth_failure()
-                with suppress(OSError, ConnectionError):
-                    await self._send_frame(writer, FRAME_AUTH_DENY, 0, json.dumps({"error": reason}).encode("utf-8"))
+                await _send_unauth_deny(json.dumps({"error": reason}).encode("utf-8"))
                 return
 
             # Valid auth resets failure tracking and releases the pending-auth slot.
@@ -1064,13 +1071,14 @@ class RemoteAdbRelayBroker:
             pending_slot_held = False
             authenticated = True
 
-            # Replace any stale prior peer connection cleanly (supports phone Wi-Fi/5G reconnect).
-            if self._peer_writer is not None and not self._peer_writer.is_closing():
-                self._stats["reconnects"] += 1
-                self._peer_writer.close()
-                await self._close_all_streams()
-
+            # Swap _peer_writer atomically before awaiting stream cleanup so the evicted peer's
+            # finally block never clears _peer_connected_evt or fires a spurious disconnect.
+            old_peer = self._peer_writer
             self._peer_writer = writer
+            if old_peer is not None and not old_peer.is_closing():
+                self._stats["reconnects"] += 1
+                old_peer.close()
+                await self._close_all_streams()
             self._stats["connections_accepted"] += 1
             self._peer_meta = {
                 "device_id": str(auth_doc.get("device_id") or ""),

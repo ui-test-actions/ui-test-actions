@@ -558,7 +558,7 @@ def parse_jab_node_target(node: dict, snapshot: dict | None = None) -> tuple[int
 class WindowsJavaAccessBridge:
     """Dedicated Win32 message-pumping thread owning `WindowsAccessBridge-64.dll` IPC."""
 
-    _STARTUP_PUMP_S = 0.08
+    _STARTUP_PUMP_S = 0.15
     _IDLE_POLL_S = 0.25
     _MAX_DRAIN_MESSAGES = 256
 

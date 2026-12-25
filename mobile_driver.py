@@ -1875,7 +1875,7 @@ class MobileDriver:
             return False, None
         return True, str(matched.get("text") or "")
 
-    def _verify_android_text(self, target, before, text, replace, *, target_bounds=None):
+    def _verify_android_text(self, target, before, text, replace, *, target_bounds=None, method="ime"):
         """Reads the targeted field back after the IME commit (#63, #174). The commit answers success even when
         the text reached no field, so the field decides. The text is never committed again, which could double it."""
         deadline = time.monotonic() + ANDROID_TYPED_READBACK_S
@@ -1907,7 +1907,7 @@ class MobileDriver:
         raise CommandError(
             "text_mismatch", message, 409,
             details={"requested": text[:256], "field_value": value[:256], "field": str(target)[:256],
-                     "method": "ime", "reason": reason},
+                     "method": method, "reason": reason},
             retryable=False,
         )
 
@@ -2066,7 +2066,7 @@ class MobileDriver:
                 if target_rid:
                     return {
                         "text_verification": self._verify_android_text(
-                            target_rid, before_rids, entry, replace, target_bounds=target_bounds
+                            target_rid, before_rids, entry, replace, target_bounds=target_bounds, method=method
                         )
                     }
                 return {

@@ -243,11 +243,11 @@ jobs:
                           btn = next((n for n in nodes if (n.get('label') or n.get('name')) == 'Kira Action'), None)
                           assert btn is not None
                           click_res = drv.try_semantic_click(btn, tree)
-                          if not click_res:
-                              b = btn.get('bounds') or {}
-                              cx = int(b.get('x', 0) + b.get('width', 0) / 2)
-                              cy = int(b.get('y', 0) + b.get('height', 0) / 2)
-                              drv.win.click({'x': cx, 'y': cy})
+                          assert (
+                              isinstance(click_res, dict)
+                              and click_res.get('ok') is True
+                              and click_res.get('method') == 'jab_action'
+                          ), f'Expected Windows JAB semantic click, got: {click_res}'
                           click_deadline = time.monotonic() + 8
                           while time.monotonic() < click_deadline:
                               time.sleep(0.2)

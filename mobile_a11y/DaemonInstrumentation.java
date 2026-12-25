@@ -416,7 +416,90 @@ public final class DaemonInstrumentation extends Instrumentation {
         return false;
     }
 
+    private static boolean isImeVisible(UiAutomation ua) {
+        if (ua == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            return false;
+        }
+        List<AccessibilityWindowInfo> windows;
+        try {
+            windows = ua.getWindows();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (windows == null) {
+            return false;
+        }
+        boolean visible = false;
+        try {
+            for (AccessibilityWindowInfo w : windows) {
+                if (w == null) {
+                    continue;
+                }
+                if (!visible && w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    Rect r = new Rect();
+                    w.getBoundsInScreen(r);
+                    if (r.width() > 0 && r.height() > 0) {
+                        visible = true;
+                    }
+                }
+                if (Build.VERSION.SDK_INT < 33) {
+                    try {
+                        w.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return visible;
+    }
+
+    private static boolean hasOtherRidNodeAtTarget(
+            UiAutomation ua, AccessibilityNodeInfo cand, String targetRid, Rect targetBounds) {
+        if (ua == null || targetRid == null || targetRid.isEmpty() || targetBounds == null) {
+            return false;
+        }
+        AccessibilityNodeInfo root = null;
+        try {
+            root = ua.getRootInActiveWindow();
+            if (root == null) {
+                return false;
+            }
+            List<AccessibilityNodeInfo> matches = root.findAccessibilityNodeInfosByViewId(targetRid);
+            if (matches == null || matches.isEmpty()) {
+                return false;
+            }
+            int tcx = targetBounds.centerX();
+            int tcy = targetBounds.centerY();
+            boolean foundOther = false;
+            for (AccessibilityNodeInfo other : matches) {
+                if (other == null) {
+                    continue;
+                }
+                if (!foundOther && other.isEditable() && !other.equals(cand)) {
+                    Rect r = new Rect();
+                    other.getBoundsInScreen(r);
+                    if (r.width() > 0 && r.height() > 0
+                            && (r.contains(tcx, tcy) || targetBounds.contains(r.centerX(), r.centerY()))) {
+                        foundOther = true;
+                    }
+                }
+                recycleQuietly(other);
+            }
+            return foundOther;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            recycleQuietly(root);
+        }
+    }
+
     private static boolean matchesSetTextTarget(AccessibilityNodeInfo node, String targetRid, Rect targetBounds) {
+        return matchesSetTextTarget(null, node, targetRid, targetBounds);
+    }
+
+    private static boolean matchesSetTextTarget(
+            UiAutomation ua, AccessibilityNodeInfo node, String targetRid, Rect targetBounds) {
         if (node == null) {
             return false;
         }
@@ -448,6 +531,12 @@ public final class DaemonInstrumentation extends Instrumentation {
                         int upwardShift = targetBounds.centerY() - candBounds.centerY();
                         int maxPanBand = Math.max(1200, targetBounds.height() * 6);
                         if (upwardShift > maxPanBand) {
+                            return false;
+                        }
+                        // Only allow an upward shift when an IME window is actually visible AND no other
+                        // editable node with the same resource_id still occupies targetBounds (prevents
+                        // overwriting an upper RecyclerView/Column row while focus transfer lags).
+                        if (!isImeVisible(ua) || hasOtherRidNodeAtTarget(ua, node, targetRid, targetBounds)) {
                             return false;
                         }
                     }
@@ -534,7 +623,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                     if (!cand.isEditable()) {
                         lastError = "not_editable";
                         recycleQuietly(cand);
-                    } else if (hasTarget && !matchesSetTextTarget(cand, targetRid, targetBounds)) {
+                    } else if (hasTarget && !matchesSetTextTarget(ua, cand, targetRid, targetBounds)) {
                         lastError = "focus_target_mismatch";
                         recycleQuietly(cand);
                     } else {
@@ -924,6 +1013,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                 SystemClock.sleep(endHoldMs);
             }
             if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, xs[nPts - 1], ys[nPts - 1]), true)) {
+                injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xs[nPts - 1], ys[nPts - 1]), true);
                 return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
             }
             markMutated();
@@ -1051,10 +1141,12 @@ public final class DaemonInstrumentation extends Instrumentation {
             for (int f = fingers - 1; f >= 1; f--) {
                 int action = MotionEvent.ACTION_POINTER_UP | (f << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
                 if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), action, props, coords, f + 1), true)) {
+                    injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, props, coords, f + 1), true);
                     return "{\"ok\":false,\"error\":\"inject_pointer_up_failed\"}";
                 }
             }
             if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, props, coords, 1), true)) {
+                injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, props, coords, 1), true);
                 return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
             }
             markMutated();
