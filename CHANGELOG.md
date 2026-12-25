@@ -2,6 +2,50 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.8.0] - 2026-12-25
+
+Cross-platform architecture, concurrency, reliability, and performance wave across the core snapshot/settling engine, transport/live-view/MCP control plane, Linux/Windows/macOS desktop drivers, Android daemon/ADB/IME/remote-relay stack, and iOS (`x86Sim`, `ios_native_driver`, `ios_xctest`, `ios_physical_driver`, `ios_axe`) — preserving 100% golden snapshot determinism (`semantic_sha256`).
+
+### Core Engine, Snapshots & Settling
+- **Isolated internal live-tree probes & fast ref/diff paths (`automation.py`, `snapshot_engine.py`, `semantics.py`):**
+  - Added `Automation.observe_live_tree()` (`_record_history=False`) across internal probes (`_settle_ui`, `_resolve_target_node`, `find_element`, `toggle_element`, `adjust_element`, `scroll_into_view`, `scroll_to_boundary`, `capture_stable_screenshot`, etc.) so internal polling never churns `SnapshotHistory` or clears `expired_ref_frame`, while keeping full/compact/summary `tree.snapshot` history and `drag_element` dual-resolution consistent.
+  - Added `refs_only=True` on `build_compact_snapshot()` (1.16× faster on 3,000 nodes) and opt-in `include_compact=False` on `diff_snapshots()` (1.20× faster on 3,000 nodes), iterative O(N) memoized Compose label folding, non-negative `counts["unchanged"]`, and cheap-predicate-first ordering in `semantics.match_node()`.
+  - Cut `scroll_to_boundary()` from 2× to 1× tree walks per step, cached `_snapshot_index()` on `Automation`, and hardened `Automation._state_lock` (`RLock`) + `SnapshotHistory._lock` around ledger/step-ledger/status concurrency, ledger payload pruning past `CACHE_SIZE=64`, and batch `stop_on_error` `"skipped"` step states.
+- **Deterministic settling (`settling.py`):**
+  - Fixed `mode="target"` to skip Phase 1 `native_idle` and never fall through to general `"quiet"` before the target stabilizes, added `"has_child"` to `_RELATIONAL_SELECTOR_KEYS`, capped stale `native_idle` `quiet_ms` via `after_action_at`, and removed global `idx` from `_node_identity_key()` so dynamic toasts/banners no longer defeat volatile-widget quarantine.
+
+### Transport, Live View, MCP & Tooling
+- **Live View WebSocket & HTTP security/reliability (`live.py`, `session.py`):**
+  - Added `decode_frame_header()` (zero payload copy), lazy JPEG delta encoding in `Frame.delta_for()`, direct `ImageChops.difference().getbbox()` comparison, exact `unacked_seqs` deque tracking, separate 5s write / 1s read timeouts, and `SSLSocket.pending() > 0` check before `select()` (fixing `wss://` TLS stalls).
+  - Hardened `/v2/live/ws` to authenticate (or peek ticket validity via `has_ws_ticket()`) before disclosing session mismatch (`409`) or expiry (`410`), validate headers and `live.validate()` before consuming single-use tickets, and never write raw HTTP error payloads after `101 Switching Protocols`.
+- **Client, MCP, SDK, Workflow & Tunnel (`agent.py`, `mcp_server.py`, `ui_sdk.py`, `diagnose.py`, `workflow.py`, `session_group.py`, `tunnel.py`):**
+  - Added 20s `IDLE_TTL_S` eviction to `_KeepAlivePool`, accounted for settle/stable wait params in `Client.command_timeout()`, and honored `timeout_ms` in `Client.batch()`.
+  - Upgraded `MCP.serve()` to a bounded, starvation-free per-device sequential drain queue (`ThreadPoolExecutor` across independent devices, strict FIFO per device, drained serialization for global `ui_coordinate` calls) and added `_safe_mcp_client_error()` exposing only allowlisted safe recovery metadata.
+  - Added `ref`/`index`/`id`/`snapshot_id` parity to `LiveUI.wait()` and `assert_element()`, cached per-seat `LiveUI` instances, added fast `busy_wait=0` reads and `health`/`windows`/`alert` artifacts in `diagnose.py`, cached PNG display dimensions across `workflow.py` steps, made `session_group._write_private_file()` atomic (`0o600`), and added SHA-256-verified `cloudflared` binary caching in `tunnel.py`.
+
+### Desktop (Linux, Windows, macOS)
+- **Standalone Linux AT-SPI2 worker & X11 safety (`desktop_linux_atspi.py`, `desktop_driver.py`, `x11_native.py`):**
+  - Extracted standalone `desktop_linux_atspi.py` (~8× smaller worker parse footprint, full backwards-compatible re-exports in `desktop_driver.py`), deduplicated D-Bus RPCs (`getRole` + `Atspi.role_get_name`, skip empty `getText`, single root `getState`), added per-app/per-window exception isolation, preserved same-app `STATE_SHOWING` popups after active windows, fixed empty `clipboard_read()`, and hardened worker pipe cleanup.
+  - Installed a strongly-referenced non-fatal `XSetErrorHandler` in `x11_native.py` preventing `_XDefaultError -> exit(1)` on XShm failures and guarded empty library names in `_load_cdll()`.
+- **Windows & macOS desktop hardening (`desktop_driver.py`, `win32_capture.py`, `macos_tcc.py`):**
+  - Fixed Windows `UitaTreeWalker` `ChildCache` update so `Toggle`/`SelectionItem`/`ExpandCollapse`/`Window` patterns are never clobbered, switched `win32_capture.py` to private `WinDLL` handles, made Windows JAB initialization lazy, and wrapped `macos_tcc.find_alerts()` in `objc.autorelease_pool()` with bounded `AXUIElementSetMessagingTimeout`.
+
+### Android, ADB Wire, Remote Relay & Isolation
+- **Android daemon & driver (`mobile_a11y/DaemonInstrumentation.java`, `mobile_driver.py`, `mobile.py`, `adb_wire.py`, `mobile_ime/SessionIme.java`, `mobile_touch/TouchInjector.java`):**
+  - Serialized `AndroidAccessibilityDaemon` socket I/O with `_io_lock`, raised frame cap to 32 MiB, eliminated `am instrument` stdout pipe deadlocks, preserved healthy sockets on clean `{"ok":false}` JSON rejections, added bounded 1× dead-daemon recovery for read-only ops, and added fast `windows` RPC, `scope=active` filtering, and multi-key `mods=` chords.
+  - Switched `handleSwipe` intermediate `ACTION_MOVE` events to `sync=false`, deduplicated `collectWindows()` in-place (with Compose `AlertDialog` visibility recovery even under `hidden=0`), eliminated 100 KB `.replace()` cache copies and 8-thread `readPool` contention, guarded non-finite `RangeInfo` floats, cached screen dimensions across `pointer.scroll`, and replaced heavy `android_metrics()` in `_android_app_status()` with lightweight PID lookup.
+  - Enforced total wall-clock deadlines and required `shell,v2` exit packets (`pkt_id == 3`) in `adb_wire.py`, prevented `Android.pointer()` from replaying timed-out or failed wire taps via CLI while keeping `UI_TEST_ADB_WIRE=0` CLI fallback intact, hardened `SessionIme` clipboard/composing text handling, and set `TOOL_TYPE_FINGER` + 2-point guard in `TouchInjector`.
+- **Remote relay & device isolation (`remote_device.py`, `device_isolation.py`):**
+  - Accelerated `_xor_mask()` by **15.3×** on 1 MiB payloads (`89.2 ms → 5.85 ms`), fixed RFC 6455 §5.4 control frames inside fragmented messages, added WS Ping keepalives and `Sec-WebSocket-Accept` validation, scrubbed JSON-quoted secrets in `redact_remote_secrets()`, short-circuited own-PID liveness checks, and eliminated redundant `fsync` writes during read-only `DeviceLockStore.inspect()`.
+
+### iOS (`x86Sim`, Physical RSD/XCTest, AXe) & Test Suite
+- **Linux `x86Sim` (`ios_x86sim.py`):**
+  - Fixed deterministic post-rotation `503` while preserving `capture_size = None` (clicks work immediately via `self.viewport`; pixel-scaled gestures lazily call `capture()`), required both orientation axis and viewport aspect in `_wait_orientation_settled()`, suppressed nested 3× retry amplification inside deadline poll loops, applied `#124` timeout floors in `_move_app()`/`_restart()`, and added `(app, pid, oid)` ref-shift fallback in `replace_text()` and `secure_entry()`.
+- **Physical iOS, XCTest & AXe (`ios_native_driver.py`, `ios_xctest.py`, `ios_physical_driver.py`, `ios_axe.py`):**
+  - Fixed `RsdLoopbackForwarder._handle_client` `finally:` so `local_writer.close()` always runs synchronously even when cancelled (`close()` `2,003 ms → < 2 ms` with **0 `ResourceWarning`s**), closed `XCTestClient` on `IosXCTestDriver.close()`, replaced `XCTestRunnerProcess` undrained stdout pipe with a temp file, cancelled timed-out futures and self-healed broken `_hid` sessions in `RemotePhysicalIosDriver`, reused `DeviceInfo` during terminate exit polling, and ported `#158` keyboard-scoped case-insensitive `dismiss_keyboard()` + redundant-`observe()` elimination to `ios_axe.py`.
+- **Unit suite & CI (`tests/test_v58_improvements.py`, `.github/workflows/linux-android-regressions.yml`):**
+  - Replaced real-time busy-spins with virtual clocks and tightened test HTTP server `poll_interval`, cutting full unit suite runtime by ~37% (`~115 s → 72.4 s`, 890 tests, 0 `ResourceWarning`s), and expanded strictly-Linux CI verification across unit suite, Android Java compilation, synthetic `x86Sim`, live Linux Desktop (Swing JAW + GTK3), and live Android API 35 emulator.
+
 ## [v5.7.4] - 2026-12-24
 
 Reliability fixes for Android `DaemonInstrumentation` text entry (#153), Linux X11 keyboard chord/clipboard synchronization (#154), Linux persistent AT-SPI2 `--atspi-serve` tree freshness (#155, #156), and Linux `x86sim` iOS keyboard dismissal and focus polling (#158, #159).
