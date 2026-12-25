@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import time
 import unittest
+from unittest.mock import patch
 
 import remote_device
 
@@ -373,6 +374,8 @@ class TestIssue170RelayHardening(unittest.TestCase):
                 await mock_adbd.wait_closed()
 
             # 3. Exhausting max_reconnect_attempts on unreachable server stops cleanly with OSError.
+            # Patch open_connection to fail immediately so Windows TCP's 2s loopback SYN-retry timer
+            # does not skew the deterministic backoff / stop-event timing assertions.
             dead_port = broker.ws_port
             unreachable = remote_device.RemoteAdbRelayClient(
                 f"ws://127.0.0.1:{dead_port}/uita-relay",
@@ -382,24 +385,33 @@ class TestIssue170RelayHardening(unittest.TestCase):
                 max_reconnect_attempts=2,
                 reconnect_backoff_s=0.01,
             )
-            with self.assertRaises(OSError):
-                await unreachable.run()
+            attempts = 0
 
-            # 4. Setting _stop_evt during backoff exits immediately without waiting full backoff.
-            stopper = remote_device.RemoteAdbRelayClient(
-                f"ws://127.0.0.1:{dead_port}/uita-relay",
-                token=policy.token,
-                target_port=5555,
-                auto_reconnect=True,
-                max_reconnect_attempts=5,
-                reconnect_backoff_s=10.0,
-            )
-            t0 = time.monotonic()
-            stop_task = asyncio.create_task(stopper.run())
-            await asyncio.sleep(0.05)
-            stopper._stop_evt.set()
-            await asyncio.wait_for(stop_task, timeout=2.0)
-            self.assertLess(time.monotonic() - t0, 2.0)
+            async def _refused_open_connection(*_args, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                raise ConnectionRefusedError("unreachable relay")
+
+            with patch.object(remote_device.asyncio, "open_connection", side_effect=_refused_open_connection):
+                with self.assertRaises(OSError):
+                    await unreachable.run()
+                self.assertEqual(attempts, 3)  # 1 initial + 2 reconnect attempts
+
+                # 4. Setting _stop_evt during backoff exits immediately without waiting full 10s backoff.
+                stopper = remote_device.RemoteAdbRelayClient(
+                    f"ws://127.0.0.1:{dead_port}/uita-relay",
+                    token=policy.token,
+                    target_port=5555,
+                    auto_reconnect=True,
+                    max_reconnect_attempts=5,
+                    reconnect_backoff_s=10.0,
+                )
+                t0 = time.monotonic()
+                stop_task = asyncio.create_task(stopper.run())
+                await asyncio.sleep(0.05)
+                stopper._stop_evt.set()
+                await asyncio.wait_for(stop_task, timeout=2.0)
+                self.assertLess(time.monotonic() - t0, 2.0)
 
         asyncio.run(_scenario())
 

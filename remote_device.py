@@ -1290,6 +1290,7 @@ class RemoteAdbRelayClient:
         self._streams: dict[int, tuple[asyncio.StreamWriter, asyncio.Task[None]]] = {}
         self._stop_evt = asyncio.Event()
         self.authenticated = False
+        self._authed_current_attempt = False
         self.revoked_reason: str | None = None
         self.reconnect_count = 0
 
