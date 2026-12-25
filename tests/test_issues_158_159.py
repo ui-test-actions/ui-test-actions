@@ -190,7 +190,7 @@ class Issue159X86SimFocusedPlainTextPollTests(unittest.TestCase):
         res = drv.execute("text.insert", {"text": "Hello Kira"})
         self.assertEqual(res, {"ok": True})
         self.assertEqual(reads["n"], 3)
-        self.assertEqual(calls, [("type", "--into", "@e18", "Hello Kira")])
+        self.assertEqual(calls, [("type", "--into", "@e18", "--after", "none", "Hello Kira")])
 
     @patch("ios_x86sim.sleep", lambda _s: None)
     def test_text_insert_fails_immediately_when_focused_field_is_secure(self):

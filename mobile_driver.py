@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1017,7 +1018,7 @@ class AndroidAccessibilityDaemon:
 
     def _send(self, command_line: str, timeout: float = 10.0) -> dict:
         op = command_line.partition(" ")[0]
-        mutates_input = op in ("tap", "swipe", "key")
+        mutates_input = op in ("tap", "swipe", "path", "multi", "key")
         non_idempotent = mutates_input or op == "set_text"
         last_err = None
         with self._get_io_lock():
@@ -1159,8 +1160,60 @@ class AndroidAccessibilityDaemon:
             parts.append(f"end_hold={int(end_hold_ms)}")
         return self._send(" ".join(parts), timeout=max(12.0, (duration_ms + hold_ms + end_hold_ms) / 1000.0 + 10.0))
 
+    def path(self, points, *, duration_ms=450, steps=24, hold_ms=0, end_hold_ms=0):
+        coords = []
+        for pt in points:
+            if isinstance(pt, dict):
+                coords.append(f"{int(pt['x'])},{int(pt['y'])}")
+            else:
+                coords.append(f"{int(pt[0])},{int(pt[1])}")
+        if len(coords) < 2:
+            raise ValueError("path requires at least 2 points")
+        parts = [
+            "path",
+            f"points={';'.join(coords)}",
+            f"duration_ms={int(duration_ms)}",
+            f"steps={int(steps)}",
+        ]
+        if hold_ms:
+            parts.append(f"hold_ms={int(hold_ms)}")
+        if end_hold_ms:
+            parts.append(f"end_hold_ms={int(end_hold_ms)}")
+        return self._send(
+            " ".join(parts),
+            timeout=max(12.0, (int(duration_ms) + int(hold_ms) + int(end_hold_ms)) / 1000.0 + 10.0),
+        )
+
+    def multi(self, tracks, *, duration_ms=350, steps=20):
+        if not tracks:
+            raise ValueError("multi requires at least 1 track")
+        encoded_tracks = []
+        for track in tracks:
+            pts = []
+            for pt in track:
+                if isinstance(pt, dict):
+                    pts.append(f"{int(pt['x'])},{int(pt['y'])}")
+                else:
+                    pts.append(f"{int(pt[0])},{int(pt[1])}")
+            if len(pts) < 2:
+                raise ValueError("Each multi track requires at least 2 points")
+            encoded_tracks.append(";".join(pts))
+        parts = [
+            "multi",
+            f"tracks={'|'.join(encoded_tracks)}",
+            f"duration_ms={int(duration_ms)}",
+            f"steps={int(steps)}",
+        ]
+        return self._send(
+            " ".join(parts),
+            timeout=max(12.0, int(duration_ms) / 1000.0 + 10.0),
+        )
+
     def key(self, key_name, *, meta=0, mods=None):
-        parts = ["key", f"name={key_name}"]
+        normalized = str(key_name)
+        if normalized and not normalized.startswith("KEYCODE_"):
+            normalized = "KEYCODE_" + normalized.upper()
+        parts = ["key", f"name={normalized}"]
         if meta:
             parts.append(f"meta={int(meta)}")
         if mods:
@@ -1284,7 +1337,7 @@ class AndroidTouch:
         cmd = f"CLASSPATH={quote(self.remote_path)} app_process / dev.uitest.touch.TouchInjector " + " ".join(
             quote(str(a)) for a in args
         )
-        return self.driver.adb("shell", cmd, timeout=timeout)
+        return self.driver.shell("sh", "-c", cmd, timeout=timeout)
 
     def tap(self, x, y, count=1, interval_ms=80, hold_ms=40):
         self.run("tap", x, y, count, interval_ms, hold_ms)
@@ -1452,6 +1505,14 @@ class MobileDriver:
         self.environment = MobileEnvironment(self, os.environ.get("UI_TEST_APP_ENVIRONMENT") or "{}")
         self.ime = None
         self.touch = None
+        self._touch_init_attempted = False
+        self._touch_fallback_allowed = bool(
+            target == "android"
+            and os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0"
+            and (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
+            and legacy
+            and getattr(legacy, "adb", None)
+        )
         self.a11y_daemon = None
         self.is_physical_ios = False
         self.previous_rotation = None
@@ -1472,15 +1533,6 @@ class MobileDriver:
                     print(f"Android Unicode and clipboard are unavailable: {error}", flush=True)
                 else:
                     self.ime = ime
-            if os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0" and (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")):
-                if legacy and getattr(legacy, "adb", None):
-                    touch = AndroidTouch(self)
-                    try:
-                        touch.install()
-                    except (OSError, RuntimeError, subprocess.SubprocessError):
-                        pass
-                    else:
-                        self.touch = touch
             if os.environ.get("UI_TEST_ANDROID_A11Y_DAEMON", "1") != "0" and legacy and getattr(legacy, "adb", None):
                 if os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"):
                     daemon = AndroidAccessibilityDaemon(self)
@@ -1527,6 +1579,35 @@ class MobileDriver:
                 else:
                     self.device = select_device(requested, available, "booted iOS simulator")
 
+    def _can_use_touch_fallback(self):
+        if "_touch_fallback_allowed" in self.__dict__:
+            return bool(self._touch_fallback_allowed)
+        return bool(
+            getattr(self, "target", None) == "android"
+            and os.environ.get("UI_TEST_ANDROID_TOUCH", "1") != "0"
+            and (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
+            and getattr(self, "legacy", None)
+            and getattr(self.legacy, "adb", None)
+        )
+
+    def _ensure_touch(self):
+        touch = getattr(self, "touch", None)
+        if touch is not None:
+            return touch
+        if getattr(self, "_touch_init_attempted", False):
+            return None
+        if not self._can_use_touch_fallback():
+            return None
+        self._touch_init_attempted = True
+        candidate = AndroidTouch(self)
+        try:
+            candidate.install()
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            self._touch_fallback_allowed = False
+            return None
+        self.touch = candidate
+        return candidate
+
     def capabilities(self):
         commands = list(self.environment.capabilities())
         commands.extend(("device.list", "device.readiness"))
@@ -1541,7 +1622,7 @@ class MobileDriver:
                 "ui.windows", "ui.target", "ui.active_window", "ui.active_application",
                 "alert.present", "alert.accept", "alert.deny", "alert.dismiss",
             ))
-            if self.touch:
+            if self.a11y_daemon is not None or self.touch is not None or self._can_use_touch_fallback():
                 commands.extend(("pointer.pinch", "pointer.gesture"))
         if self.ime or (self.target == "ios" and not self.is_physical_ios):
             commands.extend(("clipboard.get", "clipboard.set"))
@@ -2023,12 +2104,14 @@ class MobileDriver:
                 raise
             except (OSError, RuntimeError, ValueError):
                 pass
-        if self.touch and (count > 1 or hold > 0):
-            try:
-                self.touch.tap(x, y, count=count, interval_ms=interval, hold_ms=hold if hold else 40)
-                return {"method": "touch_injector"}
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
+        if count > 1 or hold > 0:
+            touch = self._ensure_touch()
+            if touch:
+                try:
+                    touch.tap(x, y, count=count, interval_ms=interval, hold_ms=hold if hold else 40)
+                    return {"method": "touch_injector"}
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
         sx, sy = str(x), str(y)
         if hold:
             self.shell("input", "swipe", sx, sy, sx, sy, str(hold))
@@ -2036,7 +2119,7 @@ class MobileDriver:
             self.shell("input", "tap", sx, sy)
         else:
             tap = f"input tap {quote(sx)} {quote(sy)}"
-            self.adb("shell", " && ".join([tap] * count))
+            self.shell("sh", "-c", " && ".join([tap] * count))
         return {}
 
     def _drag(self, params):
@@ -2046,24 +2129,33 @@ class MobileDriver:
         steps = params.get("steps", max(12, min(60, duration_ms // 12)))
         hold_ms = params.get("hold_ms", 0)
         end_hold_ms = params.get("end_hold_ms", 0)
-        if self.a11y_daemon is not None and not params.get("points"):
+        if self.a11y_daemon is not None:
             try:
-                return self.a11y_daemon.swipe(
-                    params["x"], params["y"], params["end_x"], params["end_y"],
-                    duration_ms=duration_ms, steps=steps, hold_ms=hold_ms, end_hold_ms=end_hold_ms,
-                )
+                if params.get("points"):
+                    if callable(getattr(self.a11y_daemon, "path", None)):
+                        pts = [(p["x"], p["y"]) for p in params["points"]]
+                        return self.a11y_daemon.path(
+                            pts, duration_ms=duration_ms, steps=steps,
+                            hold_ms=hold_ms, end_hold_ms=end_hold_ms,
+                        )
+                else:
+                    return self.a11y_daemon.swipe(
+                        params["x"], params["y"], params["end_x"], params["end_y"],
+                        duration_ms=duration_ms, steps=steps, hold_ms=hold_ms, end_hold_ms=end_hold_ms,
+                    )
             except CommandError:
                 raise
             except (OSError, RuntimeError, ValueError):
                 pass
-        if self.touch:
+        touch = self._ensure_touch()
+        if touch:
             try:
                 if params.get("points"):
                     pts = [(p["x"], p["y"]) for p in params["points"]]
                 else:
                     pts = [(params["x"], params["y"]), (params["end_x"], params["end_y"])]
-                self.touch.path(pts, duration_ms=duration_ms, steps=steps,
-                                hold_ms=hold_ms, end_hold_ms=end_hold_ms)
+                touch.path(pts, duration_ms=duration_ms, steps=steps,
+                           hold_ms=hold_ms, end_hold_ms=end_hold_ms)
                 return {"method": "touch_injector"}
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 pass
@@ -2083,9 +2175,10 @@ class MobileDriver:
                 raise
             except (OSError, RuntimeError, ValueError):
                 pass
-        if self.touch:
+        touch = self._ensure_touch()
+        if touch:
             try:
-                self.touch.path(
+                touch.path(
                     [(params["x"], params["y"]), (params["end_x"], params["end_y"])],
                     duration_ms=duration_ms, steps=params.get("steps", 24),
                 )
@@ -2184,6 +2277,19 @@ class MobileDriver:
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return {"visible": False, "bounds": None}
 
+    def _android_press_keycode(self, keycode):
+        """Inject an Android keyevent via the warm Accessibility daemon first, falling back to adb shell."""
+        if getattr(self, "a11y_daemon", None) is not None:
+            try:
+                self.a11y_daemon.key(keycode)
+                return "daemon_inject"
+            except CommandError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                pass
+        self.shell("input", "keyevent", keycode)
+        return "adb_shell"
+
     def _android_keyboard_dismiss(self):
         kb = self._android_keyboard_visible()
         if not kb["visible"]:
@@ -2201,18 +2307,18 @@ class MobileDriver:
             time.sleep(0.2)
             after = self._android_keyboard_visible()
             return {"dismissed": not after["visible"], "was_visible": True, "method": "session_ime"}
-        self.shell("input", "keyevent", "KEYCODE_BACK")
+        self._android_press_keycode("KEYCODE_BACK")
         time.sleep(0.2)
         after = self._android_keyboard_visible()
         return {"dismissed": not after["visible"], "was_visible": True, "method": "back_key"}
 
-    def _snapshot(self, params=None):
+    def _snapshot(self, params=None, *, force_refresh=False):
         params = params or {}
         scope = params.get("scope") or self.target_scope.get("scope", "active")
         window_filter = params.get("window_id") or self.target_scope.get("window_id") or self.target_scope.get("owner_app")
         include_hidden = params.get("include_hidden", True)
         max_depth = params.get("max_depth", 48)
-        force_refresh = bool(params.get("force_refresh", False))
+        force_refresh = bool(force_refresh or params.get("force_refresh", False))
         wait_idle_ms = int(params.get("wait_idle_ms", 0))
 
         # Fast path: persistent on-device Android Accessibility daemon (direct JSON over Unix/TCP socket)
@@ -2394,7 +2500,7 @@ class MobileDriver:
                 "ro.boot.qemu.avd_name", "persist.sys.avd_name",
             )
             script = "; ".join(f'echo "{k}=$(getprop {k})"' for k in keys)
-            raw = self.adb("shell", script, timeout=6).decode("utf-8", errors="replace")
+            raw = self.shell("sh", "-c", script, timeout=6).decode("utf-8", errors="replace")
             for line in raw.splitlines():
                 if "=" in line:
                     k, v = line.split("=", 1)
@@ -2582,6 +2688,26 @@ class MobileDriver:
         return {"id": identifier, "running": running, "pid": pid,
                 "foreground": foreground, "state": state}
 
+    def _snapshot_force_refresh(self):
+        """Invoke self._snapshot with force_refresh=True while tolerating 0/1-arg test stubs."""
+        fn = self._snapshot
+        try:
+            sig = inspect.signature(fn)
+        except (ValueError, TypeError):
+            try:
+                return fn(force_refresh=True)
+            except TypeError:
+                return fn()
+        try:
+            sig.bind(force_refresh=True)
+        except TypeError:
+            try:
+                sig.bind({"force_refresh": True})
+            except TypeError:
+                return fn()
+            return fn({"force_refresh": True})
+        return fn(force_refresh=True)
+
     def _android_wait_ready(self, identifier, timeout_ms=15000, require_tree=True, stable_ms=200):
         deadline = time.monotonic() + timeout_ms / 1000.0
         started = time.monotonic()
@@ -2593,14 +2719,26 @@ class MobileDriver:
                     return {"id": identifier, "ready": True, "pid": status["pid"],
                             "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
                 try:
-                    tree = self._snapshot()
-                    if tree.get("nodes"):
-                        if stable_ms > 0:
-                            time.sleep(min(stable_ms / 1000.0, 0.5))
-                        return {"id": identifier, "ready": True, "pid": status["pid"],
-                                "nodes": len(tree["nodes"]),
-                                "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
-                    last_reason = "empty_tree"
+                    tree = self._snapshot_force_refresh()
+                    nodes = tree.get("nodes") if isinstance(tree, dict) else None
+                    if nodes:
+                        has_owner_metadata = any(
+                            isinstance(node, dict) and bool(node.get("owner_app"))
+                            for node in nodes
+                        )
+                        if has_owner_metadata and not any(
+                            isinstance(node, dict) and node.get("owner_app") == identifier
+                            for node in nodes
+                        ):
+                            last_reason = "wrong_app_tree"
+                        else:
+                            if stable_ms > 0:
+                                time.sleep(min(stable_ms / 1000.0, 0.5))
+                            return {"id": identifier, "ready": True, "pid": status["pid"],
+                                    "nodes": len(nodes),
+                                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+                    else:
+                        last_reason = "empty_tree"
                 except (CommandError, RuntimeError) as err:
                     last_reason = str(err)
             else:
@@ -2633,7 +2771,7 @@ class MobileDriver:
             )
         if command in ("app.background", "app.suspend"):
             before = self._android_app_status(identifier)
-            self.shell("input", "keyevent", "KEYCODE_HOME")
+            self._android_press_keycode("KEYCODE_HOME")
             timeout_s = max(0.5, min(15.0, float(params.get("timeout_ms", 3000)) / 1000.0))
             deadline = time.monotonic() + timeout_s
             time.sleep(0.15)
@@ -2666,7 +2804,7 @@ class MobileDriver:
             preserve = bool(params.get("preserve_state", False))
             before = self._android_app_status(identifier)
             if preserve:
-                self.shell("input", "keyevent", "KEYCODE_HOME")
+                self._android_press_keycode("KEYCODE_HOME")
                 time.sleep(0.45)
                 self.shell("am", "kill", identifier)
                 time.sleep(0.25)
@@ -2831,9 +2969,9 @@ class MobileDriver:
             and command in (
                 "pointer.click", "pointer.double_tap", "pointer.long_press",
                 "pointer.drag", "pointer.swipe", "pointer.scroll",
+                "pointer.pinch", "pointer.gesture",
                 "keyboard.press", "text.insert", "text.replace", "text.clear",
             )
-            and not (command == "pointer.drag" and params.get("points"))
             and not (command in ("text.insert", "text.replace", "text.clear") and params.get("_sensitive") and self.ime is not None)
         )
         if self.target == "android" and not daemon_self_invalidating and not read_only_cmd:
@@ -2855,21 +2993,43 @@ class MobileDriver:
             return self._click({"x": params["x"], "y": params["y"], "count": 1,
                                 "hold_ms": params.get("duration_ms", 800)})
         if command == "pointer.pinch":
-            if self.target == "android" and self.touch:
+            if self.target == "android":
                 cx, cy = (params["x"] + params["end_x"]) // 2, (params["y"] + params["end_y"]) // 2
                 tracks = [
                     [{"x": params["x"], "y": params["y"]}, {"x": cx, "y": cy}],
                     [{"x": params["end_x"], "y": params["end_y"]}, {"x": cx, "y": cy}],
                 ]
-                self.touch.multi(tracks, duration_ms=params.get("duration_ms", 400))
-                return {"fingers": 2}
+                duration_ms = params.get("duration_ms", 400)
+                if self.a11y_daemon is not None and callable(getattr(self.a11y_daemon, "multi", None)):
+                    try:
+                        self.a11y_daemon.multi(tracks, duration_ms=duration_ms)
+                        return {"fingers": 2, "method": "daemon_inject"}
+                    except CommandError:
+                        raise
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                touch = self._ensure_touch()
+                if touch:
+                    touch.multi(tracks, duration_ms=duration_ms)
+                    return {"fingers": 2}
+                raise NotImplementedError("pointer.pinch requires a11y_daemon or TouchInjector on Android")
             return self._ios_pinch(params)
         if command == "pointer.gesture":
-            if self.target == "android" and self.touch:
+            if self.target == "android":
                 tracks = params["tracks"]
-                duration = max(100, sum(p["duration_ms"] for p in tracks[0]))
-                self.touch.multi(tracks, duration_ms=duration)
-                return {"fingers": len(tracks)}
+                duration = max(100, sum(p.get("duration_ms", 0) for p in tracks[0]))
+                if self.a11y_daemon is not None and callable(getattr(self.a11y_daemon, "multi", None)):
+                    try:
+                        self.a11y_daemon.multi(tracks, duration_ms=duration)
+                        return {"fingers": len(tracks), "method": "daemon_inject"}
+                    except CommandError:
+                        raise
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                touch = self._ensure_touch()
+                if touch:
+                    touch.multi(tracks, duration_ms=duration)
+                    return {"fingers": len(tracks)}
             raise NotImplementedError("pointer.gesture requires TouchInjector or Appium")
         if command == "device.rotate":
             if self.target == "android":

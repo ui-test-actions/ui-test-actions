@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -241,7 +242,7 @@ public final class DaemonInstrumentation extends Instrumentation {
 
     /**
      * Line protocol: `<token> <cmd> [key=val ...]`
-     * Commands: ping, status, invalidate, snapshot, quit
+     * Commands: ping, status, invalidate, windows, tap, swipe, path, multi, key, set_text, screenshot, snapshot, quit
      */
     private String dispatchLine(String line) {
         String[] parts = line.split("\\s+");
@@ -284,6 +285,12 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
         if ("swipe".equals(cmd)) {
             return handleSwipe(parts);
+        }
+        if ("path".equals(cmd)) {
+            return handlePath(parts);
+        }
+        if ("multi".equals(cmd)) {
+            return handleMulti(parts);
         }
         if ("key".equals(cmd)) {
             return handleKey(parts);
@@ -416,7 +423,36 @@ public final class DaemonInstrumentation extends Instrumentation {
         if (targetRid != null && !targetRid.isEmpty()) {
             String candRid = safeStr(node.getViewIdResourceName(), 512);
             if (!candRid.isEmpty()) {
-                return candRid.equals(targetRid);
+                if (!candRid.equals(targetRid)) {
+                    return false;
+                }
+                if (targetBounds != null) {
+                    Rect candBounds = new Rect();
+                    node.getBoundsInScreen(candBounds);
+                    if (candBounds.width() > 0 && candBounds.height() > 0) {
+                        if (candBounds.contains(targetBounds.centerX(), targetBounds.centerY())
+                                || targetBounds.contains(candBounds.centerX(), candBounds.centerY())) {
+                            return true;
+                        }
+                        if (candBounds.right <= targetBounds.left || candBounds.left >= targetBounds.right) {
+                            return false;
+                        }
+                        int dx = Math.abs(candBounds.centerX() - targetBounds.centerX());
+                        if (dx > Math.max(64, targetBounds.width() / 2)) {
+                            return false;
+                        }
+                        // adjustPan shifts fields upward when the IME opens, never significantly downward.
+                        if (candBounds.top > targetBounds.top + 80) {
+                            return false;
+                        }
+                        int upwardShift = targetBounds.centerY() - candBounds.centerY();
+                        int maxPanBand = Math.max(1200, targetBounds.height() * 6);
+                        if (upwardShift > maxPanBand) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
             }
             if (targetBounds == null) {
                 return false;
@@ -784,6 +820,262 @@ public final class DaemonInstrumentation extends Instrumentation {
         }
     }
 
+    private static boolean injectMotion(UiAutomation ua, MotionEvent event, boolean sync) {
+        if (event == null) {
+            return false;
+        }
+        try {
+            if (ua == null) {
+                return false;
+            }
+            return ua.injectInputEvent(event, sync);
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private String handlePath(String[] parts) {
+        String pointsRaw = null;
+        int durationMs = 450;
+        int steps = 24;
+        int holdMs = 0;
+        int endHoldMs = 0;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("points=")) {
+                pointsRaw = arg.substring(7);
+            } else if (arg.startsWith("duration_ms=")) {
+                durationMs = Math.max(20, Math.min(10000, parseInt(arg.substring(12), 450)));
+            } else if (arg.startsWith("duration=")) {
+                durationMs = Math.max(20, Math.min(10000, parseInt(arg.substring(9), 450)));
+            } else if (arg.startsWith("steps=")) {
+                steps = Math.max(2, Math.min(120, parseInt(arg.substring(6), 24)));
+            } else if (arg.startsWith("hold_ms=")) {
+                holdMs = Math.max(0, Math.min(5000, parseInt(arg.substring(8), 0)));
+            } else if (arg.startsWith("hold=")) {
+                holdMs = Math.max(0, Math.min(5000, parseInt(arg.substring(5), 0)));
+            } else if (arg.startsWith("end_hold_ms=")) {
+                endHoldMs = Math.max(0, Math.min(5000, parseInt(arg.substring(12), 0)));
+            } else if (arg.startsWith("end_hold=")) {
+                endHoldMs = Math.max(0, Math.min(5000, parseInt(arg.substring(9), 0)));
+            }
+        }
+        if (pointsRaw == null || pointsRaw.isEmpty()) {
+            return "{\"ok\":false,\"error\":\"invalid_points\"}";
+        }
+        String[] ptSpecs = pointsRaw.split(";", -1);
+        if (ptSpecs.length < 2 || ptSpecs.length > 256) {
+            return "{\"ok\":false,\"error\":\"invalid_points\"}";
+        }
+        int nPts = ptSpecs.length;
+        float[] xs = new float[nPts];
+        float[] ys = new float[nPts];
+        for (int i = 0; i < nPts; i++) {
+            String[] pair = ptSpecs[i].split(",", -1);
+            if (pair.length != 2) {
+                return "{\"ok\":false,\"error\":\"invalid_points\"}";
+            }
+            try {
+                float px = Float.parseFloat(pair[0]);
+                float py = Float.parseFloat(pair[1]);
+                if (!Float.isFinite(px) || !Float.isFinite(py) || px < 0f || py < 0f) {
+                    return "{\"ok\":false,\"error\":\"invalid_points\"}";
+                }
+                xs[i] = px;
+                ys[i] = py;
+            } catch (NumberFormatException e) {
+                return "{\"ok\":false,\"error\":\"invalid_points\"}";
+            }
+        }
+        UiAutomation ua = this.automation;
+        if (ua == null) {
+            return "{\"ok\":false,\"error\":\"no_automation\"}";
+        }
+        long t0 = SystemClock.uptimeMillis();
+        try {
+            long downTime = SystemClock.uptimeMillis();
+            if (!injectMotion(ua, fingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, xs[0], ys[0]), true)) {
+                return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
+            }
+            if (holdMs > 0) {
+                SystemClock.sleep(holdMs);
+            }
+            int segments = nPts - 1;
+            int totalSteps = Math.max(segments, steps);
+            long moveStart = SystemClock.uptimeMillis();
+            for (int step = 1; step <= totalSteps; step++) {
+                double progress = (double) step / (double) totalSteps;
+                double segPos = progress * segments;
+                int idx = Math.min(segments - 1, (int) Math.floor(segPos));
+                double local = segPos - idx;
+                float cx = (float) (xs[idx] + (xs[idx + 1] - xs[idx]) * local);
+                float cy = (float) (ys[idx] + (ys[idx + 1] - ys[idx]) * local);
+                long target = moveStart + Math.round(durationMs * progress);
+                long now = SystemClock.uptimeMillis();
+                if (target > now) {
+                    SystemClock.sleep(target - now);
+                }
+                if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy), false)) {
+                    injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cx, cy), true);
+                    return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
+                }
+            }
+            if (endHoldMs > 0) {
+                SystemClock.sleep(endHoldMs);
+            }
+            if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, xs[nPts - 1], ys[nPts - 1]), true)) {
+                return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
+            }
+            markMutated();
+            return "{\"ok\":true,\"method\":\"daemon_inject\",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"inject_exception\"}";
+        }
+    }
+
+    private String handleMulti(String[] parts) {
+        String tracksRaw = null;
+        int durationMs = 350;
+        int steps = 20;
+        for (int i = 2; i < parts.length; i++) {
+            String arg = parts[i];
+            if (arg.startsWith("tracks=")) {
+                tracksRaw = arg.substring(7);
+            } else if (arg.startsWith("duration_ms=")) {
+                durationMs = Math.max(20, Math.min(10000, parseInt(arg.substring(12), 350)));
+            } else if (arg.startsWith("duration=")) {
+                durationMs = Math.max(20, Math.min(10000, parseInt(arg.substring(9), 350)));
+            } else if (arg.startsWith("steps=")) {
+                steps = Math.max(2, Math.min(120, parseInt(arg.substring(6), 20)));
+            }
+        }
+        if (tracksRaw == null || tracksRaw.isEmpty()) {
+            return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+        }
+        String[] trackSpecs = tracksRaw.split("\\|", -1);
+        int fingers = trackSpecs.length;
+        if (fingers < 1 || fingers > 10) {
+            return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+        }
+        float[][] xs = new float[fingers][];
+        float[][] ys = new float[fingers][];
+        int maxSegments = 1;
+        for (int f = 0; f < fingers; f++) {
+            if (trackSpecs[f].isEmpty()) {
+                return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+            }
+            String[] ptSpecs = trackSpecs[f].split(";", -1);
+            if (ptSpecs.length < 2 || ptSpecs.length > 64) {
+                return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+            }
+            if (ptSpecs.length - 1 > maxSegments) {
+                maxSegments = ptSpecs.length - 1;
+            }
+            xs[f] = new float[ptSpecs.length];
+            ys[f] = new float[ptSpecs.length];
+            for (int p = 0; p < ptSpecs.length; p++) {
+                String[] pair = ptSpecs[p].split(",", -1);
+                if (pair.length != 2) {
+                    return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+                }
+                try {
+                    float px = Float.parseFloat(pair[0]);
+                    float py = Float.parseFloat(pair[1]);
+                    if (!Float.isFinite(px) || !Float.isFinite(py) || px < 0f || py < 0f) {
+                        return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+                    }
+                    xs[f][p] = px;
+                    ys[f][p] = py;
+                } catch (NumberFormatException e) {
+                    return "{\"ok\":false,\"error\":\"invalid_tracks\"}";
+                }
+            }
+        }
+        UiAutomation ua = this.automation;
+        if (ua == null) {
+            return "{\"ok\":false,\"error\":\"no_automation\"}";
+        }
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[fingers];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[fingers];
+        for (int f = 0; f < fingers; f++) {
+            props[f] = new MotionEvent.PointerProperties();
+            props[f].id = f;
+            props[f].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[f] = new MotionEvent.PointerCoords();
+            coords[f].pressure = 1.0f;
+            coords[f].size = 1.0f;
+            coords[f].x = xs[f][0];
+            coords[f].y = ys[f][0];
+        }
+        long t0 = SystemClock.uptimeMillis();
+        try {
+            long downTime = SystemClock.uptimeMillis();
+            if (!injectMotion(ua, multiFingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, props, coords, 1), true)) {
+                return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
+            }
+            int activePointers = 1;
+            for (int f = 1; f < fingers; f++) {
+                int action = MotionEvent.ACTION_POINTER_DOWN | (f << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), action, props, coords, f + 1), true)) {
+                    injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, props, coords, activePointers), true);
+                    return "{\"ok\":false,\"error\":\"inject_pointer_down_failed\"}";
+                }
+                activePointers = f + 1;
+            }
+            int totalSteps = Math.max(maxSegments, steps);
+            long moveStart = SystemClock.uptimeMillis();
+            for (int step = 1; step <= totalSteps; step++) {
+                double progress = (double) step / (double) totalSteps;
+                for (int f = 0; f < fingers; f++) {
+                    int segs = xs[f].length - 1;
+                    double segPos = progress * segs;
+                    int idx = Math.min(segs - 1, (int) Math.floor(segPos));
+                    double local = segPos - idx;
+                    coords[f].x = (float) (xs[f][idx] + (xs[f][idx + 1] - xs[f][idx]) * local);
+                    coords[f].y = (float) (ys[f][idx] + (ys[f][idx + 1] - ys[f][idx]) * local);
+                }
+                long target = moveStart + Math.round(durationMs * progress);
+                long now = SystemClock.uptimeMillis();
+                if (target > now) {
+                    SystemClock.sleep(target - now);
+                }
+                if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, props, coords, fingers), false)) {
+                    injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, props, coords, fingers), true);
+                    return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
+                }
+            }
+            for (int f = 0; f < fingers; f++) {
+                coords[f].x = xs[f][xs[f].length - 1];
+                coords[f].y = ys[f][ys[f].length - 1];
+            }
+            for (int f = fingers - 1; f >= 1; f--) {
+                int action = MotionEvent.ACTION_POINTER_UP | (f << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), action, props, coords, f + 1), true)) {
+                    return "{\"ok\":false,\"error\":\"inject_pointer_up_failed\"}";
+                }
+            }
+            if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, props, coords, 1), true)) {
+                return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
+            }
+            markMutated();
+            return "{\"ok\":true,\"method\":\"daemon_inject\",\"fingers\":" + fingers
+                    + ",\"elapsed_ms\":" + (SystemClock.uptimeMillis() - t0) + "}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"inject_exception\"}";
+        }
+    }
+
+    static MotionEvent multiFingerEvent(
+            long downTime,
+            long eventTime,
+            int action,
+            MotionEvent.PointerProperties[] props,
+            MotionEvent.PointerCoords[] coords,
+            int pointerCount) {
+        return MotionEvent.obtain(downTime, eventTime, action, pointerCount, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
     /**
      * A single-finger touchscreen event. The short MotionEvent.obtain(downTime, eventTime, action, x, y, meta) leaves the
      * pointer's tool type as TOOL_TYPE_UNKNOWN; views that route input by tool type (DocumentsUI and other apps using
@@ -836,6 +1128,9 @@ public final class DaemonInstrumentation extends Instrumentation {
             return "{\"ok\":false,\"error\":\"invalid_key\"}";
         }
         int code = KeyEvent.keyCodeFromString(keyName);
+        if (code == KeyEvent.KEYCODE_UNKNOWN && !keyName.startsWith("KEYCODE_")) {
+            code = KeyEvent.keyCodeFromString("KEYCODE_" + keyName.toUpperCase(Locale.US));
+        }
         if (code == KeyEvent.KEYCODE_UNKNOWN) {
             return "{\"ok\":false,\"error\":\"unknown_key\"}";
         }

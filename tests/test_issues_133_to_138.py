@@ -537,7 +537,7 @@ class Issue136X86SimTextEntryTests(unittest.TestCase):
         drv = self._make_x86sim(elements=elements, native_focus_fn=native_focus, run_fn=run)
         self.assertEqual(drv.execute("text.insert", {"text": "coffee"}), {"ok": True})
         self.assertEqual(drv.execute("keyboard.press", {"keys": ["return"]}), {"ok": True})
-        self.assertIn(("type", "--into", "@e7", "coffee"), calls)
+        self.assertIn(("type", "--into", "@e7", "--after", "none", "coffee"), calls)
         self.assertIn(("key", "40"), calls)
 
 
