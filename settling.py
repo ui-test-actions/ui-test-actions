@@ -24,7 +24,7 @@ SETTLE_PRESETS = {
 
 
 _RELATIONAL_SELECTOR_KEYS = frozenset({
-    "ancestor", "within", "has_descendant", "near", "left_of", "right_of", "above", "below",
+    "ancestor", "within", "has_child", "has_descendant", "near", "left_of", "right_of", "above", "below",
 })
 
 
@@ -90,12 +90,15 @@ def _node_stability_fp(node: dict, _label: str | None = None) -> tuple:
     )
 
 
-def _node_identity_key(node: dict, idx: int) -> str:
+def _node_identity_key(node: dict, idx: int = 0) -> str:
     aid = clean_text(node.get("accessibility_id") or node.get("resource_id") or "")
     role = node.get("role") or "view"
     if aid:
         return f"aid:{role}:{aid}"
-    return f"pos:{node.get('window_id', '')}:{role}:{node.get('parent_id', '')}:{idx}"
+    # Omit global list index so inserting/removing an unrelated dynamic toast or banner
+    # does not shift every downstream key and defeat volatile-widget quarantine;
+    # `_tree_map` disambiguates same-(window, parent, role) siblings via `#occurrence`.
+    return f"pos:{node.get('window_id', '')}:{role}:{node.get('parent_id', '')}"
 
 
 def _tree_map(snapshot: dict, ignore_keys: set[str]) -> dict[str, tuple]:
@@ -133,6 +136,7 @@ def settle_ui(
     visual_sample_fn=None,
     check_live_fn=None,
     baseline_snapshot: dict | None = None,
+    after_action_at: float | None = None,
 ) -> dict:
     """Wait until UI stabilizes using native event idle + adaptive tree stability + volatile-widget quarantine."""
     preset = SETTLE_PRESETS.get(mode, SETTLE_PRESETS["normal"])
@@ -154,9 +158,11 @@ def settle_ui(
 
     started = time.monotonic()
     deadline = started + max(0.05, req_timeout / 1000.0)
+    target_mode = (mode == "target" and bool(target_selector))
 
-    # Phase 1: Fast native event-sequence idle wait (e.g. Android AccessibilityDaemon event_seq)
-    if native_status_fn is not None:
+    # Phase 1: Fast native event-sequence idle wait (e.g. Android AccessibilityDaemon event_seq).
+    # Skip Phase 1 in target mode so target_selector is always evaluated.
+    if native_status_fn is not None and not target_mode:
         native_cap = min(deadline, started + min(req_quiet * 2.5, 1200) / 1000.0)
 
         def read_status():
@@ -175,11 +181,19 @@ def settle_ui(
                 st = read_status()
                 if not isinstance(st, dict) or "event_seq" not in st:
                     break
+                now_p1 = time.monotonic()
                 if st["event_seq"] != last_seq:
                     last_seq = st["event_seq"]
-                    quiet_since = time.monotonic()
+                    quiet_since = now_p1
                 else:
-                    if st.get("quiet_ms", 0) >= req_quiet or (time.monotonic() - quiet_since) * 1000 >= req_quiet:
+                    native_quiet_ms = st.get("quiet_ms", 0)
+                    if after_action_at is not None:
+                        # Cap daemon's reported quiet_ms by wall time elapsed since the mutating
+                        # action finished so stale pre-click quiet_ms cannot short-circuit settling
+                        # before the action's AccessibilityEvent arrives.
+                        elapsed_action_ms = max(0.0, (now_p1 - after_action_at) * 1000.0)
+                        native_quiet_ms = min(native_quiet_ms, elapsed_action_ms)
+                    if native_quiet_ms >= req_quiet or (now_p1 - quiet_since) * 1000 >= req_quiet:
                         snap = capture_fn()
                         if time.monotonic() >= deadline:
                             return {"settled": False, "mode": mode, "reason": "timeout",
@@ -220,7 +234,7 @@ def settle_ui(
             break
 
         # Target-scoped fast settling
-        if mode == "target" and target_selector:
+        if target_mode:
             nodes = snap.get("nodes") or []
             if _selector_needs_index(target_selector):
                 by_id, children_by_id = build_index(nodes)
@@ -231,7 +245,7 @@ def settle_ui(
             if not actionable:
                 target_prev_bounds = None
                 target_stable_hits = 0
-            if actionable:
+            else:
                 b = actionable[0].get("bounds")
                 if target_prev_bounds is not None and b == target_prev_bounds:
                     target_stable_hits += 1
@@ -248,6 +262,14 @@ def settle_ui(
                 else:
                     target_prev_bounds = b
                     target_stable_hits = 0
+            # In target mode with an explicit target_selector, never fall through to general screen
+            # quiet while the requested target has not yet appeared and stabilized.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            poll_cap = max(0.025, min(0.25, req_quiet / 1000.0))
+            time.sleep(min(poll_cap, remaining))
+            continue
 
         # Sparse / canvas screen optional visual-stability fallback (<5 visible nodes)
         cur_map = _tree_map(snap, quarantined)
