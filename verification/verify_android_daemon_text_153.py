@@ -383,6 +383,16 @@ def main():
         app_st = driver.execute("app.status", {"id": APP_PKG})
         assert app_st.get("running") is True and app_st.get("pid"), app_st
         print(f"Lightweight app.status verified: {app_st}", flush=True)
+
+        # 6. Issue #161 live cold/idle socket recovery before mutating tap (zero action_outcome_unknown)
+        driver.a11y_daemon._last_ok_at = time.monotonic() - (driver.a11y_daemon.IDLE_PING_S + 5.0)
+        tap_ok = driver.a11y_daemon.tap(160, 320)
+        assert tap_ok.get("ok") is True, tap_ok
+        # Simulate a stale disconnected socket before tap -> must reconnect cleanly without 503!
+        driver.a11y_daemon._disconnect()
+        tap_ok2 = driver.a11y_daemon.tap(160, 320)
+        assert tap_ok2.get("ok") is True, tap_ok2
+        print("Issue #161 idle pre-flight ping + reconnect before mutating tap verified live!", flush=True)
     finally:
         driver.close()
         subprocess.run(["adb", "-s", device, "uninstall", APP_PKG], check=False)
