@@ -352,10 +352,14 @@ class LiveSessionV4Tests(unittest.TestCase):
         self.ui = LiveUI.open(self.conn_file, self.token_file)
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
-        self.tmp.cleanup()
+        try:
+            if getattr(self, "ui", None) is not None:
+                self.ui.close()
+        finally:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join()
+            self.tmp.cleanup()
 
     def test_l3_l6_l7_switch_toggle_slider_adjust_disabled_and_scoped_assertions(self):
         # Select Wi-Fi by semantic checked:false, toggle, assert checked:true without Bluetooth interfering

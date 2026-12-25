@@ -11,6 +11,17 @@ on:
       - 'verification/fake_x86sim.py'
       - 'tests/test_live_view_x86sim.py'
       - '.github/workflows/live-view-x86sim.yml'
+  pull_request:
+    paths:
+      - 'live.py'
+      - 'session.py'
+      - 'agent.py'
+      - 'contract.py'
+      - 'ios_x86sim.py'
+      - 'verification/live_view_x86sim.py'
+      - 'verification/fake_x86sim.py'
+      - 'tests/test_live_view_x86sim.py'
+      - '.github/workflows/live-view-x86sim.yml'
   workflow_dispatch:
 permissions:
   contents: read

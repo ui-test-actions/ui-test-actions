@@ -1889,7 +1889,9 @@ class X86Sim:
                     reference = field.get("ref", "")
                     if not isinstance(reference, str) or not re.fullmatch(r"e[0-9]+", reference):
                         raise CommandError("element_not_actionable", "The focused field has no native reference.", 422)
-                    cmd_args = ("type", "--into", f"@{reference}", entry)
+                    cmd_args = ("type", "--into", f"@{reference}", "--after", "none", entry)
+                elif self.text_command == "type":
+                    cmd_args = ("type", "--after", "none", entry)
                 else:
                     cmd_args = (self.text_command, entry)
                 try:
@@ -1898,7 +1900,7 @@ class X86Sim:
                 except CommandError as err:
                     if (self.text_command != "type"
                             or attempt >= TYPE_PRE_DELIVERY_RETRIES
-                            or not self._is_retryable_type_error(err, has_after_snapshot=True)):
+                            or not self._is_retryable_type_error(err, has_after_snapshot=False)):
                         raise
                     reason = (err.details or {}).get("backend_reason")
                     sleep(TYPE_RETRY_BASE_S * (attempt + 1))

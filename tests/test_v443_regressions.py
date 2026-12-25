@@ -35,7 +35,10 @@ class TestAndroidDaemonTouchesReportAFinger(unittest.TestCase):
     def test_tap_and_swipe_use_finger_events(self):
         for action in ("ACTION_DOWN", "ACTION_MOVE", "ACTION_UP"):
             self.assertRegex(self.src, rf"fingerEvent\([^;]*MotionEvent\.{action}")
-        self.assertEqual(self.src.count("fingerEvent(downTime"), 5, "tap down/up and swipe down/move/up")
+        self.assertGreaterEqual(
+            self.src.count("fingerEvent(downTime"), 5, "tap down/up, swipe down/move/up, and path gestures"
+        )
+        self.assertIn("toolType = MotionEvent.TOOL_TYPE_FINGER", self.src)
 
     def test_daemon_matches_the_touch_injector(self):
         self.assertIn("toolType = MotionEvent.TOOL_TYPE_FINGER", INJECTOR.read_text(encoding="utf-8"))

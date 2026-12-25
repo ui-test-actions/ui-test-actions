@@ -23,17 +23,20 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install Pillow==12.2.0
-      - run: python -m unittest discover -s tests -v
+      - env:
+          PYTHONPATH: tests
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         if: matrix.runner == 'ubuntu-24.04'
         with:
           node-version: 24.15.0
-      - name: Check browser and TypeScript client syntax
+      - name: Check browser and TypeScript client syntax and tests
         if: matrix.runner == 'ubuntu-24.04'
         run: |
           node --check dashboard_assets/dashboard.js
           node --check dashboard_assets/live.js
           node --check sdk/typescript/index.ts
+          node --test sdk/typescript/index.test.ts
       - name: Test mobile LAN relay and packet filtering
         if: matrix.runner == 'ubuntu-24.04'
         run: |
@@ -45,7 +48,7 @@ jobs:
         run: |
           ANDROID_JAR=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/platforms/android-*/android.jar | sort -V | tail -n 1)
           mkdir -p "$RUNNER_TEMP/a11y-classes"
-          javac -source 11 -target 11 -cp "$ANDROID_JAR" -d "$RUNNER_TEMP/a11y-classes" mobile_a11y/DaemonInstrumentation.java
+          javac --release 8 -encoding UTF-8 -cp "$ANDROID_JAR" -d "$RUNNER_TEMP/a11y-classes" mobile_a11y/DaemonInstrumentation.java
       - name: Verify live Windows Java Access Bridge provider on Swing JVM window
         if: matrix.runner == 'windows-2025'
         shell: pwsh
@@ -90,7 +93,7 @@ jobs:
           print('Found JAB DLL:', dll, flush=True)
           drv = DesktopDriver(None, 'windows')
           try:
-              assert drv.jab is not None and drv.jab.available, f'JAB unavailable: {getattr(drv.jab, "error", None)}'
+              assert drv.jab is None, 'Expected lazy JAB init before inspecting a JVM window'
               found_ok = False
               last_tree = None
               window_seen = False
@@ -107,6 +110,7 @@ jobs:
                       tree = drv.tree({'limit': 200})
                       last_tree = tree
                       if tree.get('performance', {}).get('engine') == 'windows_jab' and len(tree.get('nodes', [])) >= 4:
+                          assert drv.jab is not None and drv.jab.available, f'JAB unavailable: {getattr(drv.jab, "error", None)}'
                           labels = {n.get('label') or n.get('name') for n in tree['nodes']}
                           texts = {n.get('text') for n in tree['nodes']}
                           pwds = [n for n in tree['nodes'] if n.get('properties', {}).get('password')]
@@ -118,7 +122,7 @@ jobs:
                           break
                   time.sleep(0.3)
               assert window_seen, 'The Swing window never appeared within 60 s'
-              assert found_ok, f'Live JAB tree verification failed: {last_tree}'
+              assert found_ok, f'Live JAB tree verification failed (jab_error={getattr(drv.jab, "error", None)}): {last_tree}'
               print('LIVE_WINDOWS_JAB_SMOKE_PASSED', flush=True)
           finally:
               drv.close()

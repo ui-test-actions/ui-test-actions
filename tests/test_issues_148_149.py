@@ -205,7 +205,7 @@ class X86SimKeyboardCoveredFieldsTest(unittest.TestCase):
         drv = _make_driver(phone)
         res = drv.execute("text.insert", {"text": "127.0.0.1"})
         self.assertEqual(res, {"ok": True})
-        self.assertEqual(phone.calls, [("type", "--into", "@e5", "127.0.0.1")])
+        self.assertEqual(phone.calls, [("type", "--into", "@e5", "--after", "none", "127.0.0.1")])
 
     def test_text_insert_succeeds_when_covered_by_quicktype_bar_above_keys(self):
         # Field at y=518..562 sits right in the QuickType/accessory bar above keys starting at y=565.

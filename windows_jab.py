@@ -506,8 +506,61 @@ def perform_jab_action(dll, hwnd: int, child_path: list[int], action_name: str) 
                 pass
 
 
+def parse_jab_node_target(node: dict, snapshot: dict | None = None) -> tuple[int, list[int]] | None:
+    """Extract (hwnd, child_path) from a canonical JAB tree node and optional snapshot."""
+    if not isinstance(node, dict):
+        return None
+    node_id = str(node.get("id") or "")
+    if not node_id.startswith("jab:"):
+        return None
+
+    hwnd: int | None = None
+    raw_hwnd = node.get("hwnd")
+    if raw_hwnd is None:
+        raw_hwnd = node.get("window_id")
+    if raw_hwnd is None and isinstance(snapshot, dict):
+        jab_meta = snapshot.get("jab")
+        if isinstance(jab_meta, dict):
+            raw_hwnd = jab_meta.get("hwnd")
+    if isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool) and raw_hwnd > 0:
+        hwnd = raw_hwnd
+    elif isinstance(raw_hwnd, str):
+        raw_s = raw_hwnd.strip()
+        try:
+            if raw_s.lower().startswith("0x"):
+                val = int(raw_s, 16)
+            elif raw_s.isdigit():
+                val = int(raw_s, 10)
+            else:
+                val = 0
+            if val > 0:
+                hwnd = val
+        except ValueError:
+            hwnd = None
+    if hwnd is None:
+        return None
+
+    explicit_path = node.get("child_path")
+    if isinstance(explicit_path, (list, tuple)):
+        if all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in explicit_path):
+            return hwnd, list(explicit_path)
+        return None
+
+    parts = node_id.split(":")
+    if len(parts) != 3 or parts[0] != "jab" or not parts[2]:
+        return None
+    segs = parts[2].split(".")
+    if not segs or segs[0] != "0" or not all(seg.isdigit() for seg in segs):
+        return None
+    return hwnd, [int(seg) for seg in segs[1:]]
+
+
 class WindowsJavaAccessBridge:
     """Dedicated Win32 message-pumping thread owning `WindowsAccessBridge-64.dll` IPC."""
+
+    _STARTUP_PUMP_S = 0.15
+    _IDLE_POLL_S = 0.25
+    _MAX_DRAIN_MESSAGES = 256
 
     def __init__(self, dll_path: Path | None = None):
         self.dll_path = dll_path if dll_path is not None else (find_jab_dll() if platform.system() == "Windows" else None)
@@ -533,32 +586,40 @@ class WindowsJavaAccessBridge:
                 _bind_jab_functions(dll)
                 dll.Windows_run()
 
-                def pump(duration_s: float = 0.03):
-                    end = time.monotonic() + duration_s
-                    while time.monotonic() < end:
-                        pumped = False
-                        while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
-                            user32.TranslateMessage(ctypes.byref(msg))
-                            user32.DispatchMessageW(ctypes.byref(msg))
-                            pumped = True
-                        if not pumped:
-                            time.sleep(0.005)
+                def _drain_messages() -> int:
+                    drained = 0
+                    while drained < self._MAX_DRAIN_MESSAGES and user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                        user32.TranslateMessage(ctypes.byref(msg))
+                        user32.DispatchMessageW(ctypes.byref(msg))
+                        drained += 1
+                    return drained
 
-                pump(0.15)
+                # Bounded startup pump so asynchronous JAB Hello handshakes from running JVMs
+                # are dispatched before the first snapshot/action request.
+                startup_end = time.monotonic() + max(0.0, float(self._STARTUP_PUMP_S))
+                while not self._stop.is_set():
+                    if _drain_messages() == 0:
+                        rem = startup_end - time.monotonic()
+                        if rem <= 0:
+                            break
+                        time.sleep(min(0.005, rem))
+                    elif time.monotonic() >= startup_end:
+                        break
+
                 self.available = True
                 ready.set()
 
                 while not self._stop.is_set():
-                    pump(0.02)
                     try:
-                        req = self._req_q.get(timeout=0.05)
+                        req = self._req_q.get(timeout=self._IDLE_POLL_S)
                     except queue.Empty:
+                        _drain_messages()
                         continue
                     if req is None:
                         break
                     kind, args, reply_q = req
                     try:
-                        pump(0.03)
+                        _drain_messages()
                         if kind == "snapshot":
                             hwnd, pid, limit, max_depth = args
                             res = walk_jab_tree(dll, hwnd, pid=pid, limit=limit, max_depth=max_depth)
@@ -571,6 +632,11 @@ class WindowsJavaAccessBridge:
                             reply_q.put(("ok", None))
                     except Exception as exc:
                         reply_q.put(("err", exc))
+                    finally:
+                        try:
+                            _drain_messages()
+                        except Exception:
+                            pass
             except Exception as exc:
                 self.error = str(exc)
                 self.available = False
@@ -592,6 +658,27 @@ class WindowsJavaAccessBridge:
         if kind == "err":
             raise payload
         return payload
+
+    def perform_action(
+        self,
+        hwnd: int,
+        child_path: list[int] | tuple[int, ...],
+        action_name: str = "click",
+        timeout: float = 3.0,
+    ) -> bool:
+        """Invoke a named JAB AccessibleAction on the JAB message-pumping thread."""
+        if not self.available or self._req_q is None or not action_name:
+            return False
+        path = [int(idx) for idx in child_path]
+        reply_q: queue.Queue = queue.Queue(maxsize=1)
+        self._req_q.put(("action", (int(hwnd), path, str(action_name)), reply_q))
+        try:
+            kind, payload = reply_q.get(timeout=timeout)
+        except queue.Empty:
+            return False
+        if kind == "err":
+            raise payload
+        return bool(payload)
 
     def close(self) -> None:
         self._stop.set()

@@ -6,6 +6,21 @@ on:
     paths:
       - 'live.py'
       - 'mobile.py'
+      - 'mobile_driver.py'
+      - 'adb_wire.py'
+      - 'mobile_a11y/**'
+      - 'dashboard.py'
+      - 'session_group.py'
+      - 'verification/live_view_android.py'
+      - 'tests/test_live_view_android.py'
+      - '.github/workflows/live-view-android.yml'
+  pull_request:
+    paths:
+      - 'live.py'
+      - 'mobile.py'
+      - 'mobile_driver.py'
+      - 'adb_wire.py'
+      - 'mobile_a11y/**'
       - 'dashboard.py'
       - 'session_group.py'
       - 'verification/live_view_android.py'

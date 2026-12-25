@@ -80,6 +80,7 @@ def default_state(app_id: str, phone: str) -> dict:
         "text_value": "",
         "secure_value": "Synthetic-Secret-1!",
         "orientation": "portrait",
+        "keyboard_visible": False,
         "biometric": {"enrolled": False, "last": None},
     }
 
@@ -193,16 +194,31 @@ def snapshot_elements(state: dict, app_id: str) -> list[dict]:
                                  (20, 500, 350, 60), pid=900, layer="sheet", remote=True))
         elements.append(_element(bundle, "e11", "button", "Cancel", "", "picker-cancel",
                                  (270, 440, 90, 40), pid=900, layer="sheet", remote=True))
+    elif state.get("keyboard_visible"):
+        orient = str(state.get("orientation") or "portrait")
+        landscape = "landscape" in orient.lower()
+        sw, sh = (SCREEN[1], SCREEN[0]) if landscape else SCREEN
+        kb_top = sh - 200 if landscape else 560
+        elements.append(_element(
+            "com.apple.inputui", "e20", "keyboard", "Keyboard", "", "synthetic-keyboard",
+            (0, kb_top, sw, sh - kb_top), pid=910, layer="keyboard",
+        ))
+        elements.append(_element(
+            "com.apple.inputui", "e21", "key", "Done", "", "kb-done",
+            (sw - 86, kb_top + 4, 78, 36), pid=910, layer="keyboard",
+        ))
     return elements
 
 
 def render(state: dict, now: float) -> "object":
     from PIL import Image, ImageDraw
 
-    width, height = SCREEN
+    orient = str(state.get("orientation") or "portrait")
+    size = (SCREEN[1], SCREEN[0]) if "landscape" in orient.lower() else SCREEN
+    width, height = size
     mode = state.get("app_state") or "main"
     if mode == "home":
-        image = Image.new("RGB", SCREEN, (10, 10, 16))
+        image = Image.new("RGB", size, (10, 10, 16))
         draw = ImageDraw.Draw(image)
         for row in range(4):
             for column in range(4):
@@ -211,7 +227,7 @@ def render(state: dict, now: float) -> "object":
         _draw_text(draw, (120, 40), "Springboard", (230, 230, 240))
         return image
     if mode == "secure":
-        image = Image.new("RGB", SCREEN, (64, 14, 24))
+        image = Image.new("RGB", size, (64, 14, 24))
         draw = ImageDraw.Draw(image)
         draw.rectangle((0, 0, width, 92), fill=(110, 24, 38))
         _draw_text(draw, (24, 36), "Secure entry", (255, 220, 220))
@@ -220,7 +236,7 @@ def render(state: dict, now: float) -> "object":
         draw.rounded_rectangle((290, 670, 370, 710), radius=8, fill=(200, 60, 70))
         _draw_text(draw, (306, 682), "Back", (255, 255, 255))
         return image
-    image = Image.new("RGB", SCREEN, (24, 32, 48))
+    image = Image.new("RGB", size, (24, 32, 48))
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, width, 92), fill=(40, 70, 120))
     _draw_text(draw, (24, 36), "Synthetic x86sim app", (235, 240, 250))
@@ -270,12 +286,21 @@ def _finish_tap(state: dict, point: tuple[float, float]) -> None:
         return
     for kind, (left, top) in PICKER_BUTTONS.items():
         if left <= x <= left + 110 and top <= y <= top + 50:
-            state.update(app_state=f"picker-{kind}", front=[app_id])
+            state.update(app_state=f"picker-{kind}", front=[app_id], keyboard_visible=False)
             return
     if SECURE_BUTTON[0] <= x <= SECURE_BUTTON[0] + 110 and SECURE_BUTTON[1] <= y <= SECURE_BUTTON[1] + 40:
-        state.update(app_state="secure")
+        state.update(app_state="secure", keyboard_visible=False)
         return
-    # A tap on the text field only focuses it; focus is already modelled.
+    if 40 <= x <= 340 and 270 <= y <= 330:
+        state["keyboard_visible"] = True
+        return
+    if state.get("keyboard_visible"):
+        orient = str(state.get("orientation") or "portrait")
+        landscape = "landscape" in orient.lower()
+        sw, sh = (SCREEN[1], SCREEN[0]) if landscape else SCREEN
+        kb_top = sh - 200 if landscape else 560
+        if (sw - 86) <= x <= (sw - 8) and (kb_top + 4) <= y <= (kb_top + 40):
+            state["keyboard_visible"] = False
 
 
 def _tap_ref(state: dict, reference: str, app_id: str) -> None:
@@ -284,9 +309,11 @@ def _tap_ref(state: dict, reference: str, app_id: str) -> None:
             continue
         identifier = element.get("id")
         if identifier in ("open-files", "open-photos", "open-contacts"):
-            state.update(app_state="picker-" + identifier.split("-", 1)[1], front=[app_id])
+            state.update(app_state="picker-" + identifier.split("-", 1)[1], front=[app_id], keyboard_visible=False)
         elif identifier == "secure-entry":
-            state.update(app_state="secure")
+            state.update(app_state="secure", keyboard_visible=False)
+        elif identifier == "kb-done":
+            state["keyboard_visible"] = False
         elif identifier in ("secure-back", "picker-cancel"):
             state.update(app_state="main", front=[app_id])
         elif element.get("remote"):
@@ -538,6 +565,9 @@ def main(argv: list[str]) -> int:
         return 0
 
     if command == "key":
+        if state.get("keyboard_visible"):
+            state["keyboard_visible"] = False
+            save_state(state)
         return 0
 
     if command == "pbcopy":
@@ -550,7 +580,8 @@ def main(argv: list[str]) -> int:
         return 0
 
     if command == "rotate":
-        direction = rest[0] if rest else "left"
+        _, positional = _parse_options(rest, {"--after"})
+        direction = positional[0] if positional else "left"
         order = ("portrait", "landscapeLeft", "portraitUpsideDown", "landscapeRight")
         cur = str(state.get("orientation") or "portrait")
         idx = order.index(cur) if cur in order else 0
@@ -560,8 +591,9 @@ def main(argv: list[str]) -> int:
         return 0
 
     if command == "orientation":
-        if rest:
-            state["orientation"] = rest[0]
+        _, positional = _parse_options(rest, {"--after"})
+        if positional:
+            state["orientation"] = positional[0]
             save_state(state)
         print(str(state.get("orientation") or "portrait"))
         return 0

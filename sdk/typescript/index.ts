@@ -29,6 +29,83 @@ export type Options = {
   timeoutMs?: number
 }
 
+const MIN_TIMEOUT_MS = 100
+const MAX_TIMEOUT_MS = 1_860_000
+const TIMEOUT_HEADROOM_MS = 30_000
+const LIFECYCLE_DEFAULT_TIMEOUT_MS = 75_000
+const LIFECYCLE_COMMANDS = new Set([
+  "app.launch",
+  "app.restart",
+  "app.reset",
+  "app.install",
+  "app.foreground",
+  "app.resume",
+])
+
+function positiveFinite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null
+}
+
+function clampTimeoutMs(ms: number): number {
+  return Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, Math.ceil(ms)))
+}
+
+/**
+ * Compute the per-request MCP timeout in milliseconds, mirroring `agent.py:Client.command_timeout()`
+ * and `Client.batch()` so long-running batches, installs, settles, and waits do not prematurely time out.
+ */
+export function computeRequestTimeoutMs(
+  baseTimeoutMs: number,
+  toolName: string,
+  args: Record<string, unknown> = {},
+): number {
+  const base = clampTimeoutMs(typeof baseTimeoutMs === "number" && Number.isFinite(baseTimeoutMs) ? baseTimeoutMs : 120_000)
+  let target = base
+
+  if (toolName === "ui_batch" || toolName === "ui_settle") {
+    const declared = positiveFinite(args.timeout_ms)
+    if (declared !== null) target = Math.max(target, declared + TIMEOUT_HEADROOM_MS)
+  } else if (toolName === "ui_inspect") {
+    const waitIdle = positiveFinite(args.wait_idle_ms)
+    if (waitIdle !== null) target = Math.max(target, waitIdle + TIMEOUT_HEADROOM_MS)
+  } else if (toolName === "ui_reserve_device") {
+    const waitMs = positiveFinite(args.wait_ms)
+    if (waitMs !== null) target = Math.max(target, waitMs + TIMEOUT_HEADROOM_MS)
+  } else if (toolName === "ui_assert") {
+    const rawExpect = args.expect
+    if (rawExpect !== null && typeof rawExpect === "object" && !Array.isArray(rawExpect)) {
+      const expectTimeout = positiveFinite((rawExpect as Record<string, unknown>).timeout_ms)
+      if (expectTimeout !== null) target = Math.max(target, expectTimeout + TIMEOUT_HEADROOM_MS)
+    }
+  } else if (toolName === "ui_action") {
+    const command = typeof args.command === "string" ? args.command : ""
+    const rawParams = args.params
+    const params =
+      rawParams !== null && typeof rawParams === "object" && !Array.isArray(rawParams)
+        ? (rawParams as Record<string, unknown>)
+        : null
+
+    let waitMs = 0
+    if (params) {
+      for (const key of ["timeout_ms", "wait_settled_ms", "wait_stable_ms", "wait_idle_ms", "wait_ms", "drain_timeout_ms"]) {
+        const val = positiveFinite(params[key])
+        if (val !== null) waitMs = Math.max(waitMs, val)
+      }
+      const timeoutS = positiveFinite(params.timeout_s)
+      if (timeoutS !== null) waitMs = Math.max(waitMs, timeoutS * 1000)
+    }
+    const settleMs = params ? (positiveFinite(params.settle_timeout_ms) ?? 0) : 0
+    const totalWaitMs = waitMs + settleMs
+    if (LIFECYCLE_COMMANDS.has(command)) {
+      target = Math.max(target, LIFECYCLE_DEFAULT_TIMEOUT_MS, totalWaitMs + 60_000)
+    } else if (totalWaitMs > 0) {
+      target = Math.max(target, totalWaitMs + TIMEOUT_HEADROOM_MS)
+    }
+  }
+
+  return clampTimeoutMs(target)
+}
+
 type ToolResponse = {
   content: { type: string; data?: string; mimeType?: string }[]
   structuredContent: Params
@@ -117,7 +194,7 @@ export class UiTestClient {
     if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill()
   }
 
-  private request(method: string, params: object): Promise<unknown> {
+  private request(method: string, params: object, timeoutMs = this.timeout): Promise<unknown> {
     if (this.ended) return Promise.reject(new UiError("The UI MCP client is closed", { code: "connection_closed" }))
     if (this.calls.size >= 32) {
       return Promise.reject(new UiError("Too many pending UI requests", { code: "queue_full" }))
@@ -131,14 +208,15 @@ export class UiTestClient {
       const timer = setTimeout(() => {
         this.calls.delete(id)
         reject(new UiError("The UI command timed out", { code: "timeout" }))
-      }, this.timeout)
+      }, timeoutMs)
       this.calls.set(id, { resolve, reject, timer })
       this.child.stdin.write(message)
     })
   }
 
-  private async tool(name: string, args: object = {}): Promise<ToolResponse> {
-    const response = await this.request("tools/call", { name, arguments: args }) as ToolResponse
+  private async tool(name: string, args: Record<string, unknown> = {}): Promise<ToolResponse> {
+    const timeoutMs = computeRequestTimeoutMs(this.timeout, name, args)
+    const response = await this.request("tools/call", { name, arguments: args }, timeoutMs) as ToolResponse
     if (response.isError) {
       const details = response.structuredContent
       throw new UiError(typeof details.message === "string" ? details.message : "UI command failed", details)

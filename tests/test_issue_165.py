@@ -163,7 +163,7 @@ class Issue165ClassifyTypeErrorTests(unittest.TestCase):
         self.assertEqual(with_after_none.exception.details["backend_reason"], "foreground_snapshot_unavailable")
         self.assertTrue(with_after_none.exception.details["pre_delivery"])
 
-        # Without --after none (e.g. text.insert) -> could be post-delivery snapshot, fail-closed
+        # Without --after none (direct/legacy call) -> could be post-delivery snapshot, fail-closed
         with patch("ios_x86sim.subprocess.run", side_effect=err):
             with self.assertRaises(CommandError) as without_after_none:
                 drv._run("type", "--into", "@e5", "Alice")
@@ -340,7 +340,13 @@ class Issue165PreDeliveryRecoveryTests(unittest.TestCase):
             res = drv.execute("text.insert", {"text": "Bob"})
 
         self.assertEqual(res, {"ok": True})
-        self.assertEqual(state["calls"], [("type", "--into", "@e5", "Bob"), ("type", "--into", "@e9", "Bob")])
+        self.assertEqual(
+            state["calls"],
+            [
+                ("type", "--into", "@e5", "--after", "none", "Bob"),
+                ("type", "--into", "@e9", "--after", "none", "Bob"),
+            ],
+        )
 
         # If a different oid takes focus before retry, text.insert must abort rather than type into the wrong field
         state2 = {"attempt": 0, "calls": []}
@@ -365,26 +371,43 @@ class Issue165PreDeliveryRecoveryTests(unittest.TestCase):
         self.assertEqual(len(state2["calls"]), 1)
         self.assertEqual(raised.exception.details["backend_reason"], "target_changed")
 
-        # Never retry post-delivery outcome-unknown or foreground_snapshot_unavailable in text.insert
-        for stderr, expected_reason in (
-            ("Error: input delivery outcome unknown\n", "delivery_outcome_unknown"),
-            ("Error: foreground snapshot unavailable\n", "foreground_snapshot_unavailable"),
-        ):
-            with self.subTest(stderr=stderr):
-                calls_blocked = []
-                drv._snapshot = lambda *, native_details=False, timeout=30, retry=True: {
-                    "schema": 1, "phone": "ci-phone", "front": ["me.parlor.ios.debug"],
-                    "locked": False, "screen": [402, 874], "elements": [_plain_element()],
-                }
-                with patch("ios_x86sim.subprocess.run", side_effect=lambda cmd, _s=stderr, **_kw: (
-                    calls_blocked.append(tuple(cmd[3:])),
-                    (_ for _ in ()).throw(subprocess.CalledProcessError(1, cmd, stderr=_s)),
-                )):
-                    with self.assertRaises(CommandError) as raised_blocked:
-                        drv.execute("text.insert", {"text": "Bob"})
-                self.assertEqual(len(calls_blocked), 1)
-                self.assertEqual(raised_blocked.exception.details["backend_reason"], expected_reason)
-                self.assertFalse(raised_blocked.exception.retryable)
+        # Never retry post-delivery outcome-unknown in text.insert
+        calls_blocked = []
+        drv._snapshot = lambda *, native_details=False, timeout=30, retry=True: {
+            "schema": 1, "phone": "ci-phone", "front": ["me.parlor.ios.debug"],
+            "locked": False, "screen": [402, 874], "elements": [_plain_element()],
+        }
+        with patch("ios_x86sim.subprocess.run", side_effect=lambda cmd, **_kw: (
+            calls_blocked.append(tuple(cmd[3:])),
+            (_ for _ in ()).throw(subprocess.CalledProcessError(
+                1, cmd, stderr="Error: input delivery outcome unknown\n"
+            )),
+        )):
+            with self.assertRaises(CommandError) as raised_blocked:
+                drv.execute("text.insert", {"text": "Bob"})
+        self.assertEqual(len(calls_blocked), 1)
+        self.assertEqual(raised_blocked.exception.details["backend_reason"], "delivery_outcome_unknown")
+        self.assertFalse(raised_blocked.exception.retryable)
+
+        # Since text.insert now passes --after none (#168), foreground_snapshot_unavailable is
+        # strictly pre-delivery and recovers on retry.
+        snap_retry = {"calls": []}
+
+        def recover_fg_snap(cmd, **_kw):
+            snap_retry["calls"].append(tuple(cmd[3:]))
+            if len(snap_retry["calls"]) == 1:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Error: foreground snapshot unavailable\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("ios_x86sim.subprocess.run", side_effect=recover_fg_snap):
+            self.assertEqual(drv.execute("text.insert", {"text": "Bob"}), {"ok": True})
+        self.assertEqual(
+            snap_retry["calls"],
+            [
+                ("type", "--into", "@e5", "--after", "none", "Bob"),
+                ("type", "--into", "@e5", "--after", "none", "Bob"),
+            ],
+        )
 
     @patch("ios_x86sim.sleep", lambda _s: None)
     def test_text_insert_keyboard_scroll_recovery_focus_loss_and_modes(self):
@@ -422,7 +445,13 @@ class Issue165PreDeliveryRecoveryTests(unittest.TestCase):
         with patch("ios_x86sim.subprocess.run", side_effect=run_scroll):
             self.assertEqual(drv.execute("text.insert", {"text": "Bob"}), {"ok": True})
         self.assertEqual(state["swipes"], 1)
-        self.assertEqual(state["calls"], [("type", "--into", "@e5", "Bob"), ("type", "--into", "@e12", "Bob")])
+        self.assertEqual(
+            state["calls"],
+            [
+                ("type", "--into", "@e5", "--after", "none", "Bob"),
+                ("type", "--into", "@e12", "--after", "none", "Bob"),
+            ],
+        )
 
         # 2. If focus is lost after scroll, preserve original 503 (do not mask with 422).
         lost_state = {"attempt": 0}
@@ -522,7 +551,10 @@ class Issue165PreDeliveryRecoveryTests(unittest.TestCase):
 
         with patch("ios_x86sim.subprocess.run", side_effect=run_sw):
             self.assertEqual(sw_drv.execute("text.insert", {"text": "Bob"}), {"ok": True})
-        self.assertEqual(sw_state["calls"], [("type", "Bob"), ("type", "Bob")])
+        self.assertEqual(
+            sw_state["calls"],
+            [("type", "--after", "none", "Bob"), ("type", "--after", "none", "Bob")],
+        )
 
         hw_drv = _make_driver(target_text=False, text_command="text")
         hw_calls = []
