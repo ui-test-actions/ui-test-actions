@@ -324,6 +324,8 @@ class AndroidAccessibilityDaemon:
     def _connect(self, timeout=5.0):
         if self._sock is not None:
             return
+        if self.local_port is None:
+            raise RuntimeError("Accessibility daemon is not running")
         sock = _md().socket.create_connection(("127.0.0.1", self.local_port), timeout=timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._sock = sock
@@ -454,8 +456,10 @@ class AndroidAccessibilityDaemon:
             return False
         md = _md()
         self._restarting = True
+        restarted_ok = False
         try:
             self._disconnect()
+            self.proc = None
             if self.local_port is not None:
                 try:
                     self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
@@ -487,7 +491,10 @@ class AndroidAccessibilityDaemon:
                         data = json.loads(raw.decode("utf-8"))
                         if isinstance(data, dict) and data.get("ok"):
                             self._last_ok_at = md.time.monotonic()
+                            restarted_ok = True
                             return True
+                    self._disconnect()
+                    md.time.sleep(0.15)
                 except (OSError, ValueError, RuntimeError):
                     self._disconnect()
                     md.time.sleep(0.15)
@@ -495,6 +502,36 @@ class AndroidAccessibilityDaemon:
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return False
         finally:
+            if not restarted_ok:
+                # Reap failed child process and remove leaked adb forward (#177).
+                self._disconnect()
+                proc = self.__dict__.get("proc")
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=2.0)
+                            except (OSError, subprocess.SubprocessError):
+                                proc.kill()
+                                try:
+                                    proc.wait(timeout=1.0)
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
+                        else:
+                            try:
+                                proc.wait(timeout=0.5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    self.proc = None
+                if self.local_port is not None:
+                    try:
+                        self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
+                    self.local_port = None
             self._restarting = False
 
     def _send(self, command_line: str, timeout: float = 10.0) -> dict:

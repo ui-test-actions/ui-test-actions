@@ -664,20 +664,30 @@ class AutomationTargetingMixin:
         self.trace.click(node, current["nodes"], x, y)
         if native_source:
             auto.time.sleep(0.03)
-            identity = {key: node[key] for key in ("accessibility_id", "owner_app", "role")}
-            expected = want if want is not None else not before
+            owner_app = node.get("owner_app")
+            has_ident = bool(node.get("accessibility_id"))
+            identity = {key: node.get(key) for key in ("accessibility_id", "owner_app", "role")}
+            expected = want if want is not None else (not before if before is not None else None)
             deadline = auto.time.monotonic() + 5
             after_node = None
             poll_s = 0.05
             while True:
                 self.check_live()
                 after_tree = self.observe_live_tree(scope="active", force_refresh=True)
-                matches = [candidate for candidate in after_tree["nodes"]
-                           if all(candidate.get(key) == value for key, value in identity.items())
-                           and candidate.get("visible") and candidate.get("enabled", True)]
-                if after_tree.get("foreground_app") == identity["owner_app"] and len(matches) == 1:
+                if has_ident:
+                    matches = [candidate for candidate in after_tree["nodes"]
+                               if all(candidate.get(key) == value for key, value in identity.items())
+                               and candidate.get("visible") and candidate.get("enabled", True)]
+                else:
+                    matches = [candidate for candidate in after_tree["nodes"]
+                               if candidate.get("id") == node.get("id")
+                               and candidate.get("visible") and candidate.get("enabled", True)]
+                fg_ok = (not owner_app) or (after_tree.get("foreground_app") == owner_app)
+                if fg_ok and len(matches) == 1:
                     after_node = matches[0]
-                    if after_node.get("properties", {}).get("checked") is expected:
+                    ap = after_node.get("properties") or {}
+                    cur_val = ap.get("checked") if ap.get("checked") is not None else ap.get("selected")
+                    if expected is None or cur_val is expected:
                         break
                 else:
                     after_node = None

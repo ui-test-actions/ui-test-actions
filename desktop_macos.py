@@ -225,13 +225,8 @@ class MacAccessibility:
         except Exception:
             pass
         key = id(item)
-        bucket = seen_buckets.setdefault(0, {})
-        if isinstance(bucket, list):
-            bucket = {(e[0] if isinstance(e, tuple) else e): (e[1] if isinstance(e, tuple) else None) for e in bucket}
-            seen_buckets[0] = bucket
-        elif isinstance(bucket, set):
-            bucket = {e: None for e in bucket}
-            seen_buckets[0] = bucket
+        # Use sentinel None so fallback id() tracking never collides with CFHash(ptr) == 0 (#180).
+        bucket = seen_buckets.setdefault(None, {})
         if key in bucket:
             return True
         bucket[key] = item

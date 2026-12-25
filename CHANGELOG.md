@@ -2,6 +2,44 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.9.0] - 2026-12-25
+
+Major reliability, performance, and architecture release resolving 13 issues across Android, iOS `x86Sim`, Linux/Windows/macOS desktop, Remote ADB Relay, TypeScript SDK, HTTP control plane, and core modularization (`#167`–`#174`, `#176`–`#180`).
+
+### Architecture & Modularization
+- **Core monolith decomposition behind backwards-compatible facades (`#173`):**
+  - Decomposed `mobile_driver.py` (`3,179 → 1,887` lines) via `android_tree.py` and `android_daemon.py`; `desktop_driver.py` (`3,302 → 1,123` lines) via `desktop_windows.py` and `desktop_macos.py`; `automation.py` (`3,588 → 1,423` lines) via `automation_targeting.py`, `automation_scroll.py`, `automation_alerts.py`, and `automation_visual.py`; and `session.py` (`1,728 → 532` lines) via `session_desktop.py` and `session_http.py`.
+  - Reduced facade footprint by **57.9%** (`11,797 → 4,965` lines) while preserving 100% public import/patch parity and bit-for-bit identical golden `semantic_sha256` snapshot determinism (`active_fd_delta = 0`).
+
+### Android (`mobile_driver.py`, `android_daemon.py`, `mobile_a11y/DaemonInstrumentation.java`, `mobile_touch/TouchInjector.java`)
+- **Daemon gestures, lazy TouchInjector & `wait_ready`/`resource_id` hardening (`#167`):**
+  - Added smooth `pointer.path` gesture dispatch (`TOOL_TYPE_FINGER`) inside `DaemonInstrumentation.java` / `TouchInjector.java`, multi-key modifier chord support, lazy `TouchInjector` startup, and hardened `app.wait_ready` and `resource_id` targeting.
+- **Duplicate-`resource_id` IME `adjustPan` disambiguation (`#174`):**
+  - Gated upward `adjustPan` bounds-shift tolerance in `DaemonInstrumentation.handleSetText()` on `isImeVisible(ua) && !hasOtherRidNodeAtTarget(...)` across both focus acquisition and post-write verification so stacked sibling inputs sharing a `resource_id` never overwrite an adjacent field.
+- **Dead-daemon restart cleanup (`#177`):**
+  - Hardened `AndroidAccessibilityDaemon._restart_dead_daemon_locked()` to disconnect, terminate/wait/kill failed `am instrument` subprocesses, clear `self.proc = None`, and remove leaked `adb forward` tunnels whenever a restart times out or exits early.
+
+### iOS `x86Sim` (`ios_x86sim.py`)
+- **Faster `text.insert` via `--after none` (`#168`):**
+  - Eliminated redundant post-type accessibility snapshot round-trips during `x86sim` `text.insert` by passing `--after none` consistently.
+- **Safe `tap` pre-delivery error classification & recovery (`#176`):**
+  - Added `_classify_tap_error()` (secret-safe, quoted-label spoof-resistant mapping of `darwinkit v1.2.1` `ax.rs` diagnostics, requiring `--after none` for `tap_snapshot_unavailable`) and bounded `_tap_ref_with_recovery()` (`TAP_PRE_DELIVERY_RETRIES = 2`) in `try_semantic_click()`.
+  - Recovers transient `@ref` shifts immediately after `text.replace` by re-snapshotting and uniquely re-resolving `(owner_app, accessibility_id)`, cleanly translating vanished/ambiguous elements to `409 stale_snapshot` and covered/offscreen/disabled/locked/backgrounded targets to `422 element_not_actionable` instead of opaque `HTTP 503 backend_failed`, while staying strictly fail-closed on non-pre-delivery errors.
+
+### Desktop — Linux, Windows & macOS (`desktop_driver.py`, `desktop_macos.py`, `desktop_windows.py`)
+- **macOS AX IPC reduction, Windows JAB pumping/semantic clicks & persistent reader (`#169`):**
+  - Eliminated N+1 `AXSheet` Mach IPC scans in `MacAccessibility.windows()` and foreground probing, hardened Windows Java Access Bridge (`JAB`) message pumping and semantic `jab_action` clicks (live-verified on `windows-2025` Swing JVM), and optimized persistent worker line reading.
+- **Worker teardown, X11 paste FD cleanup & macOS `CFHash==0` collision fix (`#180`):**
+  - Hardened `DesktopDriver.close()` to catch `(OSError, ValueError)` on closed `proc.stdin` and guarantee `_reap_worker(proc)` in `finally:`, closed `proc.stdin` in `finally:` of `_linux_x11_paste_once()`, and moved `MacAccessibility._element_seen()` fallback `id()` tracking to sentinel `None` so it never collides with `CFHash(ptr) == 0`.
+
+### Automation, HTTP Control Plane, Relay, TypeScript SDK & CI
+- **Alert polling, disabled-button validation & toggle safety (`automation_alerts.py`, `automation_targeting.py`, `#178`):**
+  - Honored `timeout_ms` polling in `Automation.handle_alert()`, checked `enabled` on explicit `label` matches (returning `422 element_not_actionable` if only disabled matches exist), and replaced unchecked `node[key]` with `node.get(key)` in `toggle_element()` `native_source` verification.
+- **HTTP/1.1 keep-alive & WebSocket auth ordering (`session_http.py`, `#179`):**
+  - Prevented HTTP/1.1 keep-alive stream desync by closing connections whenever `POST /v1/input` or `POST /v2/live/ws-ticket` leaves request bytes unread, and enforced authentication checks on `GET /v2/live/ws` before query validation (`401 Unauthorized` before `400 invalid_arguments`).
+- **Remote ADB Relay, TypeScript SDK & CI hygiene (`remote_device.py`, `sdk/typescript/index.ts`, `#170`, `#171`, `#172`):**
+  - Hardened `RemoteAdbRelayServer` / `RemoteAdbRelayClient` (non-blocking unauthenticated `FRAME_AUTH_DENY` outside `_peer_write_lock`, safe reconnect `_peer_writer` promotion after `FRAME_AUTH_OK`), scaled TypeScript SDK command timeouts for wait/settle/stable params, and enforced zero `ResourceWarning` / `Exception ignored` gates across Linux + Windows CI.
+
 ## [v5.8.3] - 2026-12-25
 
 Reliability and diagnostics fix for intermittent `HTTP 503 backend_failed: x86Sim type failed (CalledProcessError)` on Linux iOS `x86Sim` with `darwinkit v1.2.0` (#165).

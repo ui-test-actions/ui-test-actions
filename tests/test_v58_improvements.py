@@ -666,7 +666,7 @@ class Commit4AndroidAndRemoteTests(unittest.TestCase):
         daemon.token = "tok"
         daemon.enabled = True
         daemon.device = "emu-5554"
-        daemon._proc = Mock(poll=lambda: None)
+        daemon.proc = Mock(poll=lambda: None)
         disconnected = [False]
         daemon._disconnect = lambda: disconnected.__setitem__(0, True)
         daemon._sock = Mock()
@@ -684,7 +684,7 @@ class Commit4AndroidAndRemoteTests(unittest.TestCase):
         daemon.token = "tok"
         daemon.enabled = True
         daemon.device = "emu-5554"
-        daemon._proc = Mock(poll=lambda: None)
+        daemon.proc = Mock(poll=lambda: None)
         in_flight = [0]
         overlap_detected = [False]
 

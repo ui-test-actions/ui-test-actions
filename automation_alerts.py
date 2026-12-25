@@ -371,6 +371,16 @@ class AutomationAlertsMixin:
         info = self._inspect_alert()
         if name == "alert.present":
             return info
+        timeout_ms = int(params.get("timeout_ms") or 0)
+        if not info["present"] and timeout_ms > 0:
+            deadline = auto.time.monotonic() + (timeout_ms / 1000.0)
+            while not info["present"] and auto.time.monotonic() < deadline:
+                self.check_live()
+                rem = deadline - auto.time.monotonic()
+                if rem <= 0:
+                    break
+                auto.time.sleep(min(0.15, rem))
+                info = self._inspect_alert()
         if not info["present"]:
             raise CommandError("element_not_found", "No active alert, popover, or modal sheet was found.", 404,
                                details={"snapshot_id": info["snapshot_id"]})
@@ -378,7 +388,19 @@ class AutomationAlertsMixin:
         chosen = None
         explicit = params.get("label")
         if explicit:
-            chosen = next((b for b in buttons if b["label"] == explicit or explicit.lower() in b["label"].lower()), None)
+            exact_matches = [b for b in buttons if b["label"] == explicit]
+            sub_matches = [b for b in buttons if b["label"] != explicit and explicit.lower() in b["label"].lower()]
+            label_matches = exact_matches + sub_matches
+            enabled_matches = [b for b in label_matches if b.get("enabled", True)]
+            if enabled_matches:
+                chosen = enabled_matches[0]
+            elif label_matches:
+                raise CommandError(
+                    "element_not_actionable",
+                    f"The matching alert button {label_matches[0]['label']!r} is disabled.",
+                    422,
+                    details={"label": label_matches[0]["label"], "reason": "disabled"},
+                )
         elif name == "alert.accept":
             for cand in auto._ACCEPT_LABELS:
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)

@@ -176,14 +176,15 @@ class DesktopDriver:
             proc = getattr(self, attr, None)
             setattr(self, attr, None)
             if proc is not None:
-                if proc.poll() is None:
-                    try:
+                try:
+                    if proc.poll() is None:
                         if proc.stdin:
                             proc.stdin.write("QUIT\n")
                             proc.stdin.flush()
-                    except OSError:
-                        pass
-                self._reap_worker(proc)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    self._reap_worker(proc)
         win_script = getattr(self, "_win_script_path", None)
         if win_script:
             self._win_script_path = None
@@ -612,6 +613,11 @@ class DesktopDriver:
             except subprocess.TimeoutExpired:
                 consumed = False
         finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
             if proc.poll() is None:
                 try:
                     proc.terminate()
@@ -738,7 +744,11 @@ class DesktopDriver:
                 stdin.close()
             except (OSError, ValueError):
                 pass
-        if proc.poll() is None:
+        try:
+            alive = proc.poll() is None
+        except (OSError, ValueError):
+            alive = True
+        if alive:
             try:
                 proc.terminate()
                 proc.wait(timeout=2)

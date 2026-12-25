@@ -189,6 +189,56 @@ _TYPE_PRE_DELIVERY_PATTERNS = (
     ("the focus moved from", "wrong_text_responder"),
     ("but the focus moved to", "wrong_text_responder"),
 )
+# Bounded pre-delivery retries for transient x86sim `tap @ref` failures (#176).
+TAP_PRE_DELIVERY_RETRIES = 2
+TAP_RETRY_BASE_S = 0.15
+# Fail-closed post-delivery / transport-uncertain tap patterns (checked FIRST: never retryable).
+_TAP_POST_DELIVERY_PATTERNS = (
+    ("host/indigohid", "tap_hid_unavailable"),
+    ("simhid", "tap_hid_unavailable"),
+    ("delivery outcome unknown", "delivery_outcome_unknown"),
+    ("touch delivery", "tap_delivery_failed"),
+)
+# Strictly pre-delivery failures from darwinkit ax.rs::tap_checked / resolve / find (zero touch injected).
+_TAP_PRE_DELIVERY_PATTERNS = (
+    ("no element @", "tap_ref_missing"),
+    ("not on screen now", "tap_ref_missing"),
+    ("scrolled into view, then not found", "tap_ref_missing"),
+    ("is under the keyboard", "tap_covered_by_keyboard"),
+    ("is under another app's window", "tap_covered"),
+    ("'s window: bring", "tap_covered"),
+    ("is out of view", "tap_out_of_view"),
+    ("cannot scroll to @", "tap_out_of_view"),
+    ("not found: the content stopped scrolling", "tap_out_of_view"),
+    ("incomplete foreground tree", "tap_snapshot_unavailable"),
+    ("foreground snapshot unavailable", "tap_snapshot_unavailable"),
+    ("no snapshot available", "tap_snapshot_unavailable"),
+    (" is gone", "tap_app_gone"),
+    ("no element at ", "tap_not_found"),
+    ("element not found", "tap_not_found"),
+)
+_TAP_SCROLL_NOT_FOUND_RE = re.compile(r"not found after [0-9]+ scroll")
+_TAP_QUOTED_NOT_FOUND_RE = re.compile(r'(?:^|\n|\berror:\s*)"" not found(?:\s*$)')
+
+
+def _classify_tap_error(diagnostic: str) -> tuple[str | None, bool]:
+    """Map x86sim `tap` CLI output to a safe constant ASCII (backend_reason, pre_delivery) pair (#176).
+
+    Never reflects raw stderr/stdout substrings, keeping guest labels out of HTTP errors.
+    """
+    low = (diagnostic or "").lower()
+    for needle, reason in _TAP_POST_DELIVERY_PATTERNS:
+        if needle in low:
+            return reason, False
+    unquoted = _QUOTED_GUEST_TEXT_RE.sub('""', low)
+    for needle, reason in _TAP_PRE_DELIVERY_PATTERNS:
+        if needle in unquoted:
+            return reason, True
+    if _TAP_SCROLL_NOT_FOUND_RE.search(unquoted):
+        return "tap_out_of_view", True
+    if _TAP_QUOTED_NOT_FOUND_RE.search(unquoted):
+        return "tap_not_found", True
+    return None, False
 
 
 def _classify_type_error(diagnostic: str) -> tuple[str | None, bool]:
@@ -376,6 +426,22 @@ class X86Sim:
                         details["backend_reason"] = reason
                         details["pre_delivery"] = pre_delivery
                         if pre_delivery and reason != "input_privacy_unconfirmed":
+                            effective_retryable = True
+                elif args[0] == "tap":
+                    stderr_text = error.stderr or ""
+                    tap_diagnostic = stderr_text if stderr_text.strip() else (error.stdout or "")
+                    reason, pre_delivery = _classify_tap_error(tap_diagnostic)
+                    has_after_none = any(
+                        args[i] == "--after" and i + 1 < len(args) and args[i + 1] == "none"
+                        for i in range(1, len(args))
+                    )
+                    if pre_delivery and not has_after_none:
+                        # Without `--after none`, post-tap outcome snapshots can fail after touch delivery.
+                        pre_delivery = False
+                    if reason:
+                        details["backend_reason"] = reason
+                        details["pre_delivery"] = pre_delivery
+                        if pre_delivery:
                             effective_retryable = True
             suffix = failure
             if "returncode" in details:
@@ -1697,6 +1763,175 @@ class X86Sim:
                 sleep(0.15)
         raise CommandError("element_not_actionable", "The native switch did not reach the requested state.", 422)
 
+    @staticmethod
+    def _is_retryable_tap_error(error):
+        """True iff *error* is a strictly pre-delivery x86sim `tap` failure safe to recover (#176)."""
+        if not isinstance(error, CommandError) or error.code != "backend_failed":
+            return False
+        details = error.details if isinstance(error.details, dict) else {}
+        return details.get("operation") == "tap" and details.get("pre_delivery") is True
+
+    def _tap_ref_with_recovery(self, reference, *, owner_app, identifier, is_remote_picker):
+        """Invoke `x86sim tap @ref --after none`, recovering pre-delivery ref shifts/transient
+        failures or translating vanished/covered elements to 409/422 instead of opaque 503 (#176).
+
+        Never retries `tap` unless a fresh snapshot succeeded, passed lock/foreground checks,
+        and uniquely re-verified the target element.
+        """
+        cur_ref = reference
+        attempt = 0
+        while True:
+            try:
+                self._run("tap", f"@{cur_ref}", "--after", "none")
+                return
+            except CommandError as err:
+                if not self._is_retryable_tap_error(err):
+                    raise
+                reason = (err.details or {}).get("backend_reason") or "tap_ref_missing"
+                if attempt >= TAP_PRE_DELIVERY_RETRIES:
+                    if reason in ("tap_ref_missing", "tap_not_found", "tap_app_gone"):
+                        raise CommandError(
+                            "stale_snapshot",
+                            "The target element changed or disappeared before tap delivery.",
+                            409,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=True,
+                        ) from None
+                    if reason in ("tap_covered", "tap_covered_by_keyboard", "tap_out_of_view"):
+                        raise CommandError(
+                            "element_not_actionable",
+                            "The target element is covered or out of view.",
+                            422,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=False,
+                        ) from None
+                    raise
+                recovered = False
+                while attempt < TAP_PRE_DELIVERY_RETRIES:
+                    attempt += 1
+                    sleep(TAP_RETRY_BASE_S * attempt)
+                    try:
+                        snap = self._snapshot(timeout=15, retry=False)
+                    except CommandError as snap_err:
+                        if snap_err.retryable or snap_err.status in (503, 504):
+                            if attempt < TAP_PRE_DELIVERY_RETRIES:
+                                continue
+                            raise err from None
+                        raise
+                    if snap.get("phone") != self.device or snap.get("locked"):
+                        raise CommandError(
+                            "element_not_actionable",
+                            "The simulator is locked or unavailable.",
+                            422,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=False,
+                        ) from None
+                    front = snap.get("front") or []
+                    if is_remote_picker:
+                        if front and front[0] not in self.app_ids and classify_remote_picker(front[0]) is None:
+                            raise CommandError(
+                                "element_not_actionable",
+                                "The target app is no longer in the foreground.",
+                                422,
+                                details={"reason": reason, "element_id": cur_ref},
+                                retryable=False,
+                            ) from None
+                    elif not front or front[0] != owner_app:
+                        raise CommandError(
+                            "element_not_actionable",
+                            "The target app is no longer in the foreground.",
+                            422,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=False,
+                        ) from None
+                    if is_remote_picker and not identifier:
+                        if reason in ("tap_covered", "tap_covered_by_keyboard", "tap_out_of_view"):
+                            raise CommandError(
+                                "element_not_actionable",
+                                "The target element is covered or out of view.",
+                                422,
+                                details={"reason": reason, "element_id": cur_ref},
+                                retryable=False,
+                            ) from None
+                        if reason != "tap_snapshot_unavailable":
+                            raise CommandError(
+                                "stale_snapshot",
+                                "The target element changed or disappeared before tap delivery.",
+                                409,
+                                details={"reason": reason, "element_id": cur_ref},
+                                retryable=True,
+                            ) from None
+                        same_ref = [
+                            item for item in (snap.get("elements") or ())
+                            if item.get("ref") == cur_ref and item.get("app") == owner_app
+                            and not item.get("ocr")
+                        ]
+                        if not same_ref:
+                            if attempt < TAP_PRE_DELIVERY_RETRIES:
+                                continue
+                            raise CommandError(
+                                "stale_snapshot",
+                                "The target element is no longer on screen.",
+                                409,
+                                details={"reason": reason, "element_id": cur_ref},
+                                retryable=True,
+                            ) from None
+                        actionable = [
+                            item for item in same_ref
+                            if not item.get("offscreen") and not item.get("covered") and item.get("enabled", True)
+                        ]
+                        if len(actionable) != 1:
+                            raise CommandError(
+                                "element_not_actionable",
+                                "The target element is covered, offscreen, or disabled.",
+                                422,
+                                details={"reason": reason, "element_id": cur_ref},
+                                retryable=False,
+                            ) from None
+                        recovered = True
+                        break
+                    id_matches = [
+                        item for item in (snap.get("elements") or ())
+                        if item.get("app") == owner_app and item.get("id") == identifier
+                        and not item.get("ocr")
+                        and isinstance(item.get("ref"), str) and re.fullmatch(r"e[0-9]+", item["ref"])
+                    ]
+                    if not id_matches:
+                        if reason == "tap_snapshot_unavailable" and attempt < TAP_PRE_DELIVERY_RETRIES:
+                            continue
+                        raise CommandError(
+                            "stale_snapshot",
+                            "The target element is no longer on screen.",
+                            409,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=True,
+                        ) from None
+                    actionable = [
+                        item for item in id_matches
+                        if not item.get("offscreen") and not item.get("covered") and item.get("enabled", True)
+                    ]
+                    if not actionable:
+                        raise CommandError(
+                            "element_not_actionable",
+                            "The target element is covered, offscreen, or disabled.",
+                            422,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=False,
+                        ) from None
+                    if len(actionable) != 1:
+                        raise CommandError(
+                            "stale_snapshot",
+                            "The target element changed and is no longer unique.",
+                            409,
+                            details={"reason": reason, "element_id": cur_ref},
+                            retryable=True,
+                        ) from None
+                    cur_ref = actionable[0]["ref"]
+                    recovered = True
+                    break
+                if not recovered:
+                    raise err from None
+
     def try_semantic_click(self, node, snapshot, *, force=False):
         application = node.get("owner_app")
         identifier = node.get("accessibility_id")
@@ -1725,7 +1960,9 @@ class X86Sim:
                     "picker_kind": node.get("picker_kind") or classify_remote_picker(application),
                     "dispatch_ms": round((monotonic() - started) * 1000, 2),
                 }
-            self._run("tap", f"@{reference}", "--after", "none")
+            self._tap_ref_with_recovery(
+                reference, owner_app=application, identifier=identifier, is_remote_picker=True
+            )
             return {
                 "ok": True,
                 "source": "x86sim-remote-picker-element",
@@ -1756,7 +1993,9 @@ class X86Sim:
                 "source": "x86sim-direct-pixel-tap",
                 "dispatch_ms": round((monotonic() - started) * 1000, 2),
             }
-        self._run("tap", f"@{reference}", "--after", "none")
+        self._tap_ref_with_recovery(
+            reference, owner_app=application, identifier=identifier, is_remote_picker=False
+        )
         return {
             "ok": True,
             "source": "x86sim-native-element",
@@ -1801,7 +2040,19 @@ class X86Sim:
                 self._run("tap", point, "--after", "none")
                 if count == 2:
                     sleep(params.get("interval_ms", 60) / 1000)
-                    self._run("tap", point, "--after", "none")
+                    try:
+                        self._run("tap", point, "--after", "none")
+                    except CommandError as err:
+                        # Tap #1 already landed: never mark a 2nd-tap failure retryable.
+                        if err.retryable:
+                            raise CommandError(
+                                err.code,
+                                str(err),
+                                err.status,
+                                details=dict(err.details or {}),
+                                retryable=False,
+                            ) from None
+                        raise
             return {"ok": True, "x": x, "y": y, "dispatch_ms": round((monotonic() - started) * 1000, 2)}
         if command == "pointer.scroll":
             if params.get("button", "left") != "left":
