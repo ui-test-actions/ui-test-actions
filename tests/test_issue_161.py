@@ -45,9 +45,7 @@ class _FakeDaemonServer:
 
     def _handle(self, conn: socket.socket, conn_idx: int):
         try:
-            with conn:
-                rfile = conn.makefile("rb")
-                wfile = conn.makefile("wb")
+            with conn, conn.makefile("rb") as rfile, conn.makefile("wb") as wfile:
                 while not self.stop_event.is_set():
                     line = rfile.readline(65536)
                     if not line:

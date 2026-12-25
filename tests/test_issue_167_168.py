@@ -769,5 +769,71 @@ class Issue168X86SimTextInsertAfterNoneTests(unittest.TestCase):
         self.assertFalse(drv._is_retryable_type_error(fake_pre, has_after_snapshot=True))
 
 
+class Issue174DuplicateRidImeReadbackTests(unittest.TestCase):
+    """Issue #174: duplicate resource_id editable nodes must disambiguate via _target_bounds."""
+
+    def test_duplicate_resource_id_ime_readback_disambiguates_row_via_bounds(self):
+        drv = _make_android_driver(daemon=None)
+        state = {"row1": "old1", "row2": "other2"}
+
+        class FakeIme:
+            def execute(self, cmd, text=""):
+                if cmd == "text.replace":
+                    state["row1"] = text
+                elif cmd == "text.insert":
+                    state["row1"] += text
+
+        drv.ime = FakeIme()
+        drv._snapshot = lambda params=None, *, force_refresh=False: {
+            "nodes": [
+                {
+                    "id": "n1",
+                    "resource_id": "app:id/item_input",
+                    "text": state["row1"],
+                    "bounds": {"x": 40, "y": 200, "width": 800, "height": 100},
+                    "properties": {"editable": True, "password": False},
+                },
+                {
+                    "id": "n2",
+                    "resource_id": "app:id/item_input",
+                    "text": state["row2"],
+                    "bounds": {"x": 40, "y": 500, "width": 800, "height": 100},
+                    "properties": {"editable": True, "password": False},
+                },
+            ]
+        }
+        drv.invalidate_a11y_cache = lambda: None
+
+        # Row 1 receives text while row 2 keeps "other2": must read row 1 and verify cleanly!
+        res = drv._text({
+            "text": "new1",
+            "replace": True,
+            "_target_resource_id": "app:id/item_input",
+            "_target_bounds": {"x": 40, "y": 200, "width": 800, "height": 100},
+        })
+        self.assertEqual(res, {"text_verification": "verified"})
+
+        # Conversely, if IME updates row 2 instead of row 1, row 1 readback must NOT falsely verify.
+        state["row1"] = "stuck1"
+        state["row2"] = "wrong_row"
+
+        class WrongRowIme:
+            def execute(self, cmd, text=""):
+                state["row2"] = text
+
+        drv.ime = WrongRowIme()
+        with patch("mobile_driver.ANDROID_TYPED_READBACK_S", 0.05), patch("mobile_driver.time.sleep", lambda _s: None):
+            with self.assertRaises(CommandError) as ctx:
+                drv._text({
+                    "text": "expected1",
+                    "replace": True,
+                    "_target_resource_id": "app:id/item_input",
+                    "_target_bounds": {"x": 40, "y": 200, "width": 800, "height": 100},
+                })
+        self.assertEqual(ctx.exception.code, "text_mismatch")
+        self.assertEqual(ctx.exception.details["reason"], "unchanged")
+        self.assertEqual(ctx.exception.details["field_value"], "stuck1")
+
+
 if __name__ == "__main__":
     unittest.main()

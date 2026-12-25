@@ -254,7 +254,10 @@ class NativePlatformTests(unittest.TestCase):
             thread.start()
             try:
                 client = XCTestClient(f"http://127.0.0.1:{server.server_port}", token="fixture")
-                self.assertEqual(client.type_text("文🙂", bundle_id="dev.fixture"), {"ok": True})
+                try:
+                    self.assertEqual(client.type_text("文🙂", bundle_id="dev.fixture"), {"ok": True})
+                finally:
+                    client.close()
             finally:
                 thread.join(3)
         self.assertEqual(received, [("/type", "fixture", {"text": "文🙂", "bundle_id": "dev.fixture"})])

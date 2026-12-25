@@ -1788,8 +1788,8 @@ class MobileDriver:
                 values[node["resource_id"]] = str(node.get("text") or "")
         return values
 
-    def _android_field_value_by_bounds(self, target_bounds):
-        """Read back the editable, unmasked node matching *target_bounds* as (found, value)."""
+    def _android_field_value_by_bounds(self, target_bounds, *, target_rid=None):
+        """Read back the editable, unmasked node matching *target_bounds* (and optional *target_rid*) as (found, value)."""
         tb = _normalize_target_bounds(target_bounds)
         if tb is None:
             return False, None
@@ -1804,6 +1804,8 @@ class MobileDriver:
         for node in tree.get("nodes", []):
             props = node.get("properties") or {}
             if not props.get("editable"):
+                continue
+            if target_rid and node.get("resource_id") != target_rid:
                 continue
             nb = _normalize_target_bounds(node.get("bounds"))
             if nb is None or not _bounds_match_target(nb, tb):
@@ -1820,15 +1822,70 @@ class MobileDriver:
             return False, None
         return True, str(matched.get("text") or "")
 
-    def _verify_android_text(self, target, before, text, replace):
-        """Reads the targeted field back after the IME commit (#63). The commit answers success even when the text
-        reached no field, so the field decides. The text is never committed again, which could double it."""
+    def _android_field_value_for_rid(self, target_rid, target_bounds=None):
+        """Read back an editable non-password node for *target_rid*, disambiguating duplicates via *target_bounds* (#174)."""
+        use_direct = (
+            target_bounds is not None
+            and "_android_field_values" not in self.__dict__
+            and type(self)._android_field_values is MobileDriver._android_field_values
+        )
+        if not use_direct:
+            values = self._android_field_values()
+            if values is None or target_rid not in values:
+                return False, None
+            return True, values[target_rid]
+        tb = _normalize_target_bounds(target_bounds)
+        if tb is None:
+            values = self._android_field_values()
+            if values is None or target_rid not in values:
+                return False, None
+            return True, values[target_rid]
+        try:
+            self.invalidate_a11y_cache()
+            tree = self._snapshot({"force_refresh": True})
+        except (CommandError, RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+            return False, None
+        rid_nodes = [
+            node for node in tree.get("nodes", [])
+            if node.get("resource_id") == target_rid and (node.get("properties") or {}).get("editable")
+        ]
+        if not rid_nodes:
+            return False, None
+        if len(rid_nodes) == 1:
+            matched = rid_nodes[0]
+            if (matched.get("properties") or {}).get("password"):
+                return False, None
+            return True, str(matched.get("text") or "")
+        tx, ty, tw, th = tb
+        tcx, tcy = tx + tw / 2.0, ty + th / 2.0
+        best = None
+        for node in rid_nodes:
+            nb = _normalize_target_bounds(node.get("bounds"))
+            if nb is None or not _bounds_match_target(nb, tb):
+                continue
+            nx, ny, nw, nh = nb
+            dist_sq = (nx + nw / 2.0 - tcx) ** 2 + (ny + nh / 2.0 - tcy) ** 2
+            score = (dist_sq, nw * nh)
+            if best is None or score < best[0]:
+                best = (score, node)
+        if best is None:
+            return False, None
+        matched = best[1]
+        if (matched.get("properties") or {}).get("password"):
+            return False, None
+        return True, str(matched.get("text") or "")
+
+    def _verify_android_text(self, target, before, text, replace, *, target_bounds=None):
+        """Reads the targeted field back after the IME commit (#63, #174). The commit answers success even when
+        the text reached no field, so the field decides. The text is never committed again, which could double it."""
         deadline = time.monotonic() + ANDROID_TYPED_READBACK_S
-        after = None
+        found = False
+        value = ""
+        prior = (before or {}).get(target) if isinstance(before, dict) else before
         while True:
-            after = self._android_field_values()
-            if after is not None and target in after:
-                value, prior = after[target], (before or {}).get(target)
+            found, cur = self._android_field_value_for_rid(target, target_bounds=target_bounds)
+            if found:
+                value = cur
                 if _is_masked_text(value) and not _is_masked_text(text):
                     return "unverified"
                 matches = value == text if replace else text in value and value != prior
@@ -1837,9 +1894,8 @@ class MobileDriver:
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
-        if after is None or target not in after:
+        if not found:
             return "unverified"
-        value, prior = after[target], (before or {}).get(target)
         if _is_masked_text(value) and not _is_masked_text(text):
             return "unverified"
         reason = "unchanged" if prior is not None and value == prior else "different"
@@ -1996,7 +2052,10 @@ class MobileDriver:
                     )
                 if verify:
                     if target_rid:
-                        before_rids = self._android_field_values()
+                        found_before, before_val = self._android_field_value_for_rid(
+                            target_rid, target_bounds=target_bounds
+                        )
+                        before_rids = {target_rid: before_val} if found_before else None
                     elif target_bounds is not None:
                         _, before_bounds_val = self._android_field_value_by_bounds(target_bounds)
                 self.ime.execute("text.replace" if replace else "text.insert", entry)
@@ -2005,7 +2064,11 @@ class MobileDriver:
                 return {}
             try:
                 if target_rid:
-                    return {"text_verification": self._verify_android_text(target_rid, before_rids, entry, replace)}
+                    return {
+                        "text_verification": self._verify_android_text(
+                            target_rid, before_rids, entry, replace, target_bounds=target_bounds
+                        )
+                    }
                 return {
                     "text_verification": self._verify_android_bounds_text(
                         target_bounds, before_bounds_val, entry, replace, method=method,
