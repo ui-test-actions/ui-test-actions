@@ -1071,10 +1071,11 @@ class RemoteAdbRelayBroker:
             pending_slot_held = False
             authenticated = True
 
-            # Swap _peer_writer atomically before awaiting stream cleanup so the evicted peer's
-            # finally block never clears _peer_connected_evt or fires a spurious disconnect.
+            # Clear _peer_writer before awaiting stream cleanup & FRAME_AUTH_OK so (1) the evicted
+            # peer's finally block never fires a spurious disconnect and (2) _handle_adb_local_client
+            # can never send FRAME_OPEN ahead of FRAME_AUTH_OK.
             old_peer = self._peer_writer
-            self._peer_writer = writer
+            self._peer_writer = None
             if old_peer is not None and not old_peer.is_closing():
                 self._stats["reconnects"] += 1
                 old_peer.close()
@@ -1094,6 +1095,9 @@ class RemoteAdbRelayBroker:
                 0,
                 json.dumps({"session_id": self.policy.session_id, "ttl_remaining_s": int(self.policy.remaining_seconds())}).encode("utf-8"),
             )
+            if self._peer_writer is not None and self._peer_writer is not writer and not self._peer_writer.is_closing():
+                self._peer_writer.close()
+            self._peer_writer = writer
             self._peer_connected_evt.set()
             if self._on_peer_change:
                 with suppress(Exception):

@@ -673,7 +673,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                     if (!refreshed) {
                         try {
                             AccessibilityNodeInfo latest = ua.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-                            if (latest != null && (!hasTarget || matchesSetTextTarget(latest, targetRid, targetBounds))) {
+                            if (latest != null && (!hasTarget || matchesSetTextTarget(ua, latest, targetRid, targetBounds))) {
                                 refocused = latest;
                                 probe = latest;
                             } else {
