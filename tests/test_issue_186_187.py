@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import secrets
 import socket
 import struct
@@ -408,10 +409,11 @@ class TestIssue186SessionAndGroupHygiene(unittest.TestCase):
                     return True
 
             fake_backend = _DummyBackend()
+            host_target = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}.get(platform.system(), "linux")
             env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
             env.update({
                 "RUNNER_TEMP": tmp,
-                "UI_TEST_TARGET": "linux",
+                "UI_TEST_TARGET": host_target,
                 "UI_TEST_TOKEN_SHA256": token_digest,
                 "UI_TEST_DURATION": "5",
                 "UI_TEST_STARTUP_TIMEOUT": "30",
@@ -432,7 +434,7 @@ class TestIssue186SessionAndGroupHygiene(unittest.TestCase):
                     mock.patch("sys.stdout", new_callable=io.StringIO):
                 session.main(control)
             conn_data = json.loads((control / "connection.json").read_text(encoding="utf-8"))
-            self.assertEqual(conn_data["target"], "linux")
+            self.assertEqual(conn_data["target"], host_target)
             self.assertEqual(conn_data["transport"], "local")
 
     def test_session_group_isolates_step_summary_and_forces_ephemeral_port(self):
