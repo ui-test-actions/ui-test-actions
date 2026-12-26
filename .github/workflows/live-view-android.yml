@@ -2,15 +2,20 @@ name: Live view on a real Android emulator and a multi-seat group
 
 on:
   push:
+    branches: [main]
     # An emulator job per run: only the live stream, the Android capture path, the relay and this harness trigger it.
     paths:
       - 'live.py'
+      - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'mobile.py'
       - 'mobile_driver.py'
       - 'android_tree.py'
       - 'android_daemon.py'
       - 'adb_wire.py'
       - 'mobile_a11y/**'
+      - 'mobile_touch/**'
       - 'dashboard.py'
       - 'session_group.py'
       - 'verification/live_view_android.py'
@@ -19,12 +24,16 @@ on:
   pull_request:
     paths:
       - 'live.py'
+      - 'session.py'
+      - 'session_desktop.py'
+      - 'session_http.py'
       - 'mobile.py'
       - 'mobile_driver.py'
       - 'android_tree.py'
       - 'android_daemon.py'
       - 'adb_wire.py'
       - 'mobile_a11y/**'
+      - 'mobile_touch/**'
       - 'dashboard.py'
       - 'session_group.py'
       - 'verification/live_view_android.py'

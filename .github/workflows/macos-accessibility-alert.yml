@@ -2,7 +2,7 @@ name: Verify the macOS Accessibility Access alert
 run-name: macOS Accessibility Access alert · ${{ github.event_name }}
 on:
   pull_request:
-    paths: ['macos_tcc.py', 'session.py', 'session_http.py', 'automation.py', 'automation_*.py', 'fixtures/macos_tcc_alert.py', 'verification/macos-tcc/**', '.github/workflows/macos-accessibility-alert.yml']
+    paths: ['macos_tcc.py', 'session.py', 'session_desktop.py', 'session_http.py', 'automation.py', 'automation_*.py', 'fixtures/macos_tcc_alert.py', 'verification/macos-tcc/**', '.github/workflows/macos-accessibility-alert.yml']
   workflow_dispatch:
 permissions:
   contents: read

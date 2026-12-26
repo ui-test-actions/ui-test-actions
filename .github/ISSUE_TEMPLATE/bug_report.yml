@@ -10,8 +10,8 @@ body:
     id: version
     attributes:
       label: Action version or commit SHA
-      description: Example: v4.2.0, v4, or exact commit SHA
-      placeholder: "v4.2.0"
+      description: "Example: v5.9.1, v5, or exact commit SHA"
+      placeholder: "v5.9.1"
     validations:
       required: true
   - type: dropdown

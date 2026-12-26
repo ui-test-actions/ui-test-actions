@@ -1,6 +1,6 @@
 # Troubleshooting & Diagnostics
 
-Common operational issues, structured HTTP error codes, and exact recovery steps for `ui-test-actions v4.2.0`.
+Common operational issues, structured HTTP error codes, and exact recovery steps for `ui-test-actions v5.9.1`.
 
 ---
 

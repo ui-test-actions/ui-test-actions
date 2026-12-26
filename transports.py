@@ -259,7 +259,7 @@ def prepare_transport(work):
     if mode not in {"cloudflare-named", "private"}:
         raise ValueError("transport must be auto, cloudflare-quick, cloudflare-named, private, or local.")
 
-    port = int(os.environ.get("UI_TEST_ORIGIN_PORT", "8787"))
+    port = int(os.environ.get("UI_TEST_ORIGIN_PORT") or "8787")
     if mode == "private":
         if port != 0 and not 1024 <= port <= 65535:
             raise ValueError("origin-port must be 0 or between 1024 and 65535.")

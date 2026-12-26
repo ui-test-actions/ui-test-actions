@@ -2,6 +2,7 @@ name: Live view · WebDriver backend and browser UX
 
 on:
   push:
+    branches: [main]
     # An emulator job and three browser jobs per run: only the live stream, its viewers and these harnesses trigger it.
     paths:
       - '.github/workflows/live-view-webdriver-browser.yml'
@@ -9,6 +10,10 @@ on:
       - 'verification/live_view_browser_e2e.py'
       - 'verification/live_view_browser_e2e.mjs'
       - 'live.py'
+      - 'session.py'
+      - 'session_http.py'
+      - 'session_desktop.py'
+      - 'dashboard.py'
       - 'client.html'
       - 'dashboard_assets/live.js'
       - 'webdriver_driver.py'

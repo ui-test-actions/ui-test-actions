@@ -1,9 +1,10 @@
 name: Fast automation regressions
 on:
   push:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    branches: [main]
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'mobile_touch/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml', 'group/action.yml', 'client.html']
   pull_request:
-    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml']
+    paths: ['*.py', 'tests/**', 'ios_xctest/**', 'ios_sim_bridge/**', 'mobile_a11y/**', 'mobile_ime/**', 'mobile_touch/**', 'dashboard_assets/**', 'sdk/**', 'verification/mobile-lan/*.py', 'verification/mobile-lan/*.c', '.github/workflows/tests.yml', 'action.yml', 'group/action.yml', 'client.html']
   workflow_dispatch:
 permissions:
   contents: read

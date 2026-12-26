@@ -269,14 +269,27 @@ class LiveUI:
     def alert_present(self):
         return self.action("alert.present", {})
 
-    def alert_accept(self, label=None):
-        return self.action("alert.accept", {"label": label} if label else {})
+    def alert_accept(self, label=None, *, timeout_ms=None):
+        params = {}
+        if label:
+            params["label"] = label
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        return self.action("alert.accept", params)
 
-    def alert_deny(self, label=None):
-        return self.action("alert.deny", {"label": label} if label else {})
+    def alert_deny(self, label=None, *, timeout_ms=None):
+        params = {}
+        if label:
+            params["label"] = label
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        return self.action("alert.deny", params)
 
-    def alert_dismiss(self):
-        return self.action("alert.dismiss", {})
+    def alert_dismiss(self, *, timeout_ms=None):
+        params = {}
+        if timeout_ms is not None:
+            params["timeout_ms"] = timeout_ms
+        return self.action("alert.dismiss", params)
 
     def find(self, selector, *, window_id=None, scope=None, include_hidden=True):
         params = {"selector": selector}
@@ -460,3 +473,37 @@ class SessionGroup:
             raise ValueError("A coordinated workflow needs at least two configured live devices.")
         from coordinate import run_scenario
         return run_scenario(scenario, self.clients, inputs if inputs is not None else {}, Path(output))
+
+    def close(self):
+        with self._devices_lock:
+            devices = list(self._devices.values())
+            self._devices.clear()
+        closed = set()
+        clients = []
+        for ui in devices:
+            client = getattr(ui, "client", None)
+            if client is not None and id(client) not in closed:
+                closed.add(id(client))
+                clients.append(client)
+        for client in self.clients.values():
+            if id(client) not in closed:
+                closed.add(id(client))
+                clients.append(client)
+        first_error = None
+        for client in clients:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False

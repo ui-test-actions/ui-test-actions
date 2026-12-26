@@ -6,7 +6,7 @@
 
 Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted or self-hosted runners—or connect directly to remote physical iPhones and Android devices—over authenticated HTTPS, local loopback, CLI, Python/TypeScript SDKs, or MCP.
 
-[![Release v5.9.0](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.9.0)
+[![Release v5.9.1](https://img.shields.io/github/v/release/ui-test-actions/ui-test-actions?label=release&color=0969da)](https://github.com/ui-test-actions/ui-test-actions/releases/tag/v5.9.1)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/ui-test-actions/ui-test-actions/tests.yml?branch=main&label=tests)](https://github.com/ui-test-actions/ui-test-actions/actions/workflows/tests.yml)
 [![Platforms](https://img.shields.io/badge/platforms-Android%20%7C%20iOS%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-1f2328)](#supported-platforms--backends)
 [![MCP 2025-11-25](https://img.shields.io/badge/MCP-2025--11--25-8250df)](docs/clients.md#mcp-for-an-existing-agent)
@@ -52,7 +52,7 @@ Drive live Android, iOS, Windows, macOS, and Linux applications on GitHub-hosted
 
 ## Quick Start
 
-Pin **`@v5.9.0`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
+Pin **`@v5.9.1`** for an immutable release, use **`@v5`** to track compatible `v5.x` updates automatically, or pin a specific commit SHA from the [releases page](https://github.com/ui-test-actions/ui-test-actions/releases).
 
 ### 1. Add the Action to a Workflow
 
@@ -224,7 +224,7 @@ Run **2–6 independent device sessions concurrently inside a single GitHub Acti
 
 ## Live View
 
-Watch a running session in a browser: desktop runners, Android emulators and devices, iOS Simulators (including Linux `x86Sim`), and Appium/WebDriver sessions. Remote physical iOS is excluded (`422 unsupported_command`) so frames never compete with automation on the device tunnel. Open the session URL and paste its token, or watch every seat of a group at once:
+Watch a running session in a browser: desktop runners, Android emulators and devices, iOS Simulators (including Linux `x86Sim`), remote physical iOS (serialized with automation commands over the RSD tunnel), and Appium/WebDriver sessions. Supports both HTTP long-polling (`/v2/live/frame`) and ACK-windowed RFC 6455 WebSocket streaming (`/v2/live/ws`) with dirty-tile and WebP encoding. Open the session URL and paste its token, or watch every seat of a group at once:
 
 ```bash
 python3 ui.py --sessions sessions.json watch

@@ -40,7 +40,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install pinned pymobiledevice3
-        run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.0"
+        run: python3 -m pip install --no-cache-dir "pymobiledevice3==11.69.1"
 
       - name: Join Tailscale tailnet (ephemeral CI node tagged tag:uita-ci)
         uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3

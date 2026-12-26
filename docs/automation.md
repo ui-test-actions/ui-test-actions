@@ -52,7 +52,7 @@ python3 agent.py connection.json --token-file "$TOKEN_FILE" screenshot after.png
 | `GET /v2/action/{request_id}` | Query the session-scoped action ledger for execution state (`running`/`succeeded`/`failed`/`outcome_unknown`) and recorded result without re-executing side effects. |
 | `POST /v2/batch` | Up to 64 ordered commands with per-step `step_id`, `stop_on_error` / `continue_on_error` policy, live ledger progress, and idempotent step replay on resume. |
 | `GET /v2/recording` | The latest finished, session-private GIF recording. |
-| `GET /v2/live/frame` | The next changed live screen frame, after waiting up to `wait` ms. Capture runs only while a viewer waits. See [live view](live-view.md) for `/v2/live/status`, `/v2/live/overlay`, `/v2/live/leave`, and takeover-gated `/v2/live/input`. |
+| `GET /v2/live/frame` | The next changed live screen frame, after waiting up to `wait` ms (`tiles=1` and `codec=webp` supported). Capture runs only while a viewer waits. See [live view](live-view.md) for `/v2/live/ws-ticket`, `/v2/live/ws`, `/v2/live/status`, `/v2/live/overlay`, `/v2/live/leave`, and takeover-gated `/v2/live/input`. |
 
 Send the bearer token in the authorization header. Use JSON request bodies encoded as UTF-8. A command request has a name and optional parameters and request ID.
 
@@ -84,7 +84,7 @@ Selectors support `id`, `role` (matches canonical or native role), `name`, `name
 `element.find` answers `{"matched": <count>, "snapshot_id": "…", "nodes": [<node>, …], "satisfied": …, "mismatches": […]}`: the count is `matched` and the elements are `nodes` (there is no `matches` or `elements` key). `enabled` and `visible` are top-level selector keys. `properties` holds only the normalized flags listed above, so `{"properties": {"visible": true}}` answers `400 invalid_arguments`:
 
 ```json
-{"command": "element.find", "params": {"selector": {"role": "button", "visible": true, "properties": {"enabled": true}, "label_contains": "Save"}}}
+{"command": "element.find", "params": {"selector": {"role": "button", "visible": true, "enabled": true, "label_contains": "Save"}}}
 ```
 
 A `window_id` passed to `tree.snapshot`, `element.*`, `ui.target` or a selector is matched against the `window_id` that tree nodes carry. On Android, read it from a node (`android:win:15`, the accessibility window id) or pass the app's `owner_app` package instead. `ui.windows` and `ui.active_window` describe windows from the window manager (`android:win:604a3db`, a window handle) for type, z-order, bounds and modality. That form filters a tree only on the `uiautomator dump` fallback, so do not pass it as a filter. On Linux, Windows and macOS, pass the id that `ui.windows` or `windows.list` reports (`0x00400007` on X11, a window handle such as `0x140074` on Windows, `mac:<pid>:<hash>` on macOS). Element ids such as `mac:1599:0.0.5` name nodes, not windows: `windows.focus` rejects them. On macOS, a window id reads that window even when its app is not frontmost. Desktop accessibility nodes carry no window id of their own, so the snapshot is scoped to the tree root whose bounds overlap that window's frame. An id that names no window answers `404 element_not_found` with `reason: window_not_found` and the current ids. A window that is not in the tree answers `reason: window_not_in_tree`; the desktop tree holds the active window, so focus it with `windows.focus` first.

@@ -1,6 +1,7 @@
 name: Live view on the synthetic x86sim CLI
 on:
   push:
+    branches: [main]
     paths:
       - 'live.py'
       - 'session.py'

@@ -10,9 +10,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 from tempfile import mkdtemp
 from threading import Lock
+import time
 from urllib.parse import urlsplit
 
 from agent import ClientError
@@ -135,11 +137,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def reply(self, status, value, kind="application/json"):
+    def reply(self, status, value, kind="application/json", *, close=False):
         payload = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode() if kind == "application/json" else value
+        if close:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
+        if close or self.close_connection:
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Connection", "keep-alive")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -147,30 +155,63 @@ class Handler(BaseHTTPRequestHandler):
                          "default-src 'self'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(payload)
+        if (close or self.close_connection) and getattr(self, "command", None) == "POST":
+            self.wfile.flush()
+            conn = getattr(self, "connection", None)
+            if conn is not None:
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except (OSError, AttributeError):
+                    pass
+                try:
+                    prev_timeout = conn.gettimeout()
+                    drained = 0
+                    end = time.monotonic() + 0.02
+                    try:
+                        conn.settimeout(0.02)
+                        while drained < 4096:
+                            rem = end - time.monotonic()
+                            if rem <= 0:
+                                break
+                            if not select.select([conn], [], [], rem)[0]:
+                                break
+                            chunk = conn.recv(min(1024, 4096 - drained))
+                            if not chunk:
+                                break
+                            drained += len(chunk)
+                    finally:
+                        conn.settimeout(prev_timeout)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
 
-    def error(self, status, code, message):
-        self.reply(status, {"error": {"code": code, "message": message}})
+    def error(self, status, code, message, *, close=False):
+        self.reply(status, {"error": {"code": code, "message": message}}, close=close)
 
     def route(self, mutate=False):
+        if not mutate:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get_all("Transfer-Encoding") or (lengths and lengths != ["0"]):
+                self.close_connection = True
         state = self.server.dashboard
         host = f"127.0.0.1:{self.server.server_port}"
         origins = self.headers.get_all("Origin", [])
         if self.headers.get_all("Host") != [host] or (origins and origins != [f"http://{host}"]):
-            return self.error(403, "origin_rejected", "Use the dashboard's exact loopback address.")
+            return self.error(403, "origin_rejected", "Use the dashboard's exact loopback address.", close=True)
         parsed = urlsplit(self.path)
         path = parsed.path
         if parsed.netloc or parsed.query:
-            return self.error(400, "invalid_route", "Use a dashboard path without query parameters.")
+            return self.error(400, "invalid_route", "Use a dashboard path without query parameters.", close=True)
         if not mutate and path in ASSETS:
             filename, kind = ASSETS[path]
             return self.reply(200, (Path(__file__).with_name("dashboard_assets") / filename).read_bytes(), kind)
         bearer = self.headers.get("Authorization", "")
         if (len(self.headers.get_all("Authorization", [])) != 1 or len(bearer) != 71
                 or not bearer.isascii() or not compare_digest(bearer, "Bearer " + state.token)):
-            return self.error(401, "unauthorized", "Open the private dashboard link from its local process.")
+            return self.error(401, "unauthorized", "Open the private dashboard link from its local process.", close=True)
         if mutate and not origins:
-            return self.error(403, "origin_required", "Send browser mutations from the dashboard origin.")
+            return self.error(403, "origin_required", "Send browser mutations from the dashboard origin.", close=True)
         segments = path.split("/")[1:]
+        self._body_read = not mutate
         try:
             if mutate:
                 self.write_api(state, segments)
@@ -181,14 +222,18 @@ class Handler(BaseHTTPRequestHandler):
             code = data.get("code", "") if isinstance(data, dict) else ""
             if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
                 code = "runner_unavailable"
-            self.error(error.status or 502, code, RUNNER_MESSAGES.get(code, "The active runner rejected or could not complete the request."))
+            self.error(error.status or 502, code,
+                       RUNNER_MESSAGES.get(code, "The active runner rejected or could not complete the request."),
+                       close=not self._body_read)
         except LookupError:
-            self.error(404, "not_found", "This device, report, or dashboard action was unavailable.")
+            self.error(404, "not_found", "This device, report, or dashboard action was unavailable.",
+                       close=not self._body_read)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # The browser stopped waiting, for example when a live view is paused. Nothing is left to answer.
             self.close_connection = True
         except (ValueError, TypeError, OSError, RecursionError):
-            self.error(400, "invalid_request", "The dashboard could not use the supplied input.")
+            self.error(400, "invalid_request", "The dashboard could not use the supplied input.",
+                       close=not self._body_read)
 
     def read_api(self, state, segments):
         if segments == ["api", "devices"]:
@@ -258,6 +303,7 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(size)
         if len(data) != size:
             raise ValueError("Incomplete request body.")
+        self._body_read = True
         body = json.loads(data.decode("utf-8"))
         if segments == ["api", "run"]:
             started = state.start(body)
@@ -330,7 +376,8 @@ def main():
     parser.add_argument("--history", type=Path)
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    serve(SessionGroup.open(args.sessions), args.history, args.port)
+    with SessionGroup.open(args.sessions) as group:
+        serve(group, args.history, args.port)
 
 
 if __name__ == "__main__":

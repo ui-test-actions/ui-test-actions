@@ -349,8 +349,12 @@ class SessionGroupManager:
                 env["UI_TEST_STARTUP_TIMEOUT"] = str(spec["startup_timeout_seconds"])
                 env.setdefault("UI_TEST_DEVICE_ISOLATION", "1" if self.default_isolation else "0")
                 env.setdefault("UI_TEST_AGENT_ID", f"group-{spec['name']}-{os.getpid()}")
-                # Always default to an ephemeral port (0) unless explicitly configured per seat so 2-6 seats never collide.
-                env.setdefault("UI_TEST_ORIGIN_PORT", "0")
+                # Isolate per-seat step summary so child sessions never leak seat URLs into a
+                # shared GITHUB_STEP_SUMMARY (or fail when GITHUB_STEP_SUMMARY is unset).
+                env["GITHUB_STEP_SUMMARY"] = str(seat_dir / "summary.md")
+                # Always force an ephemeral port (0) unless explicitly configured in this seat's
+                # extra_env so an inherited parent UI_TEST_ORIGIN_PORT cannot cause seat collisions.
+                env["UI_TEST_ORIGIN_PORT"] = str(spec["extra_env"].get("UI_TEST_ORIGIN_PORT") or "0")
                 env["PYTHONUNBUFFERED"] = "1"
 
                 # Touch initial hold heartbeat before spawn so HoldLease starts active immediately

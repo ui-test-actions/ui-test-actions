@@ -1,5 +1,25 @@
 name: "Verify Linux desktop, Android daemon, unit suite & x86sim (ubuntu-24.04)"
 on:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - 'sdk/**'
+      - 'mobile_a11y/**'
+      - 'mobile_ime/**'
+      - 'mobile_touch/**'
+      - 'dashboard_assets/**'
+      - 'benchmarks/**'
+      - 'tests/**'
+      - 'group/action.yml'
+      - 'action.yml'
+      - 'client.html'
+      - 'verification/verify_linux_desktop_regressions_154_156.py'
+      - 'verification/verify_android_daemon_text_153.py'
+      - 'verification/live_view_x86sim.py'
+      - 'verification/fake_x86sim.py'
+      - '.github/workflows/tests.yml'
+      - '.github/workflows/linux-android-regressions.yml'
   pull_request:
     paths:
       - '*.py'
@@ -7,8 +27,12 @@ on:
       - 'mobile_a11y/**'
       - 'mobile_ime/**'
       - 'mobile_touch/**'
+      - 'dashboard_assets/**'
       - 'benchmarks/**'
       - 'tests/**'
+      - 'group/action.yml'
+      - 'action.yml'
+      - 'client.html'
       - 'verification/verify_linux_desktop_regressions_154_156.py'
       - 'verification/verify_android_daemon_text_153.py'
       - 'verification/live_view_x86sim.py'
