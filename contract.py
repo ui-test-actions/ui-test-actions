@@ -414,6 +414,11 @@ def validate_operation(operation, commands):
         if sel_key in params and not _selector_has_criteria(params[sel_key]):
             raise CommandError("invalid_arguments", "Provide at least one selector property.",
                                details={"field": f"params.{sel_key}", "reason": "empty_selector"})
+    if command in ("text.insert", "text.replace", "text.clear",
+                   "element.scroll", "element.scroll_to_start", "element.scroll_to_end"):
+        if ("id" in params) != ("snapshot_id" in params):
+            raise CommandError("invalid_arguments", "Provide both id and snapshot_id when targeting by reference.",
+                               details={"field": "params.id", "reason": "incomplete_reference"})
     if command in ("element.click", "element.toggle", "element.adjust", "element.set_value",
                    "element.focus", "element.perform_action", "element.drag"):
         has_pair = "id" in params or "snapshot_id" in params

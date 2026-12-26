@@ -550,7 +550,7 @@ class RemoteAXServiceClient:
                 timeout=self.rpc_timeout_s,
             )
             self._subscribed = True
-        except Exception:
+        except BaseException:
             await self.close()
             raise
 
@@ -618,8 +618,8 @@ class RemoteAXServiceClient:
                             raise RuntimeError("Exceeded unsolicited AX notification budget while awaiting reply.")
                         continue
                     return reply, len(raw)
-        except Exception:
-            # Close on any semantic/protocol timeout so late replies can never mis-correlate.
+        except BaseException:
+            # Close on any semantic/protocol timeout or task cancellation so late replies can never mis-correlate.
             await self.close()
             raise
 

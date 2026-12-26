@@ -619,6 +619,7 @@ class Automation(
             }
 
         def _run_inner():
+            pre_action_snapshot = self.snapshot
             res = self.dispatch(name, clean_params)
             did_mutate = is_mutating and not (
                 name == "element.toggle" and isinstance(res, dict) and res.get("toggled") is False
@@ -639,6 +640,7 @@ class Automation(
                         quiet_ms=post_opts.get("settle_quiet_ms"),
                         timeout_ms=post_opts.get("settle_timeout_ms"),
                         after_action_at=action_finished_at,
+                        baseline_snapshot=pre_action_snapshot,
                     )
                     settled_snap = st.pop("snapshot", None)
                     out["settle"] = st
@@ -727,7 +729,7 @@ class Automation(
         return None
 
     def _settle_ui(self, *, mode="normal", quiet_ms=None, timeout_ms=None, target_selector=None,
-                   after_action_at=None):
+                   after_action_at=None, baseline_snapshot=None):
         def _capture():
             return self.observe_live_tree(force_refresh=True, _settle_poll=True)
 
@@ -740,7 +742,7 @@ class Automation(
             viewport=self.session.size if self.session.size != (0, 0) else None,
             native_status_fn=self._native_status_fn(),
             check_live_fn=self.check_live,
-            baseline_snapshot=self.snapshot,
+            baseline_snapshot=baseline_snapshot if baseline_snapshot is not None else self.snapshot,
             after_action_at=after_action_at,
         )
         return res
@@ -827,6 +829,10 @@ class Automation(
             raw_snapshot["generation"] = compact["generation"]
             self.history.record(raw_snapshot, compact, viewport=vp)
             self.snapshot = raw_snapshot
+        if raw_snapshot.get("jab_hint"):
+            compact["jab_hint"] = raw_snapshot["jab_hint"]
+        if "jab" in raw_snapshot:
+            compact["jab"] = raw_snapshot["jab"]
         if raw_snapshot.get("performance"):
             compact["performance"] = raw_snapshot["performance"]
         return {k: v for k, v in compact.items() if not k.startswith("_")}
@@ -1250,6 +1256,10 @@ class Automation(
             snapshot["foreground_app"] = data["foreground_app"]
         if "focused_element_id" in data:
             snapshot["focused_element_id"] = data["focused_element_id"]
+        if data.get("jab_hint"):
+            snapshot["jab_hint"] = data["jab_hint"]
+        if "jab" in data:
+            snapshot["jab"] = data["jab"]
         if perf:
             snapshot["performance"] = perf
         self.snapshot = snapshot
@@ -1295,6 +1305,10 @@ class Automation(
             self.history.record(snapshot, compact, viewport=vp)
         if format in ("compact", "summary"):
             out = {k: v for k, v in compact.items() if not k.startswith("_")}
+            if data.get("jab_hint"):
+                out["jab_hint"] = data["jab_hint"]
+            if "jab" in data:
+                out["jab"] = data["jab"]
             if perf:
                 out["performance"] = perf
             return out
@@ -1372,7 +1386,7 @@ class Automation(
 
     def _verify_desktop_text(self, mode, params, result, before_field, node_id=None):
         result = dict(result or {})
-        expected = "" if mode == "clear" else str(params.get("text", ""))
+        expected = "" if mode == "clear" else str(params.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
 
         def matches(value):
             value = value.replace("\r\n", "\n").replace("\r", "\n")
@@ -1397,7 +1411,8 @@ class Automation(
             return result
         # The select-all chord did not select the old text: it is still there (clear), or the new text was
         # inserted next to it (replace). Select it by line instead and retry once.
-        if mode == "clear" or (expected and expected in value):
+        norm_value = value.replace("\r\n", "\n").replace("\r", "\n")
+        if mode == "clear" or (expected and expected in norm_value):
             self._clear_by_line_selection(value)
             if mode == "replace":
                 self.driver.execute("text.insert", {"text": expected})

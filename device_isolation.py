@@ -100,13 +100,29 @@ def _process_start_time(pid: int) -> str:
     return ""
 
 
+_OWN_START_TIME_CACHED: tuple[int, str] | None = None
+
+
+def _own_process_start_time() -> str:
+    global _OWN_START_TIME_CACHED
+    cur_pid = os.getpid()
+    if _OWN_START_TIME_CACHED is None or _OWN_START_TIME_CACHED[0] != cur_pid:
+        _OWN_START_TIME_CACHED = (cur_pid, _process_start_time(cur_pid))
+    return _OWN_START_TIME_CACHED[1]
+
+
 def _is_process_alive(pid: int, expected_start_time: str = "", expected_boot_id: str = "") -> bool:
     if pid <= 0:
         return False
     if expected_boot_id and expected_boot_id != _host_boot_id():
         return False
     if pid == os.getpid():
-        # Own process is trivially alive; avoid spawning `ps` on macOS for every guarded mutation.
+        # Own process is trivially alive; avoid spawning `ps` on every guarded mutation while still
+        # guarding against PID recycling when expected_start_time differs (#184).
+        if expected_start_time:
+            own_start = _own_process_start_time()
+            if own_start and own_start != expected_start_time:
+                return False
         return True
     if os.name == "nt":
         alive, actual = _windows_process_identity(pid)

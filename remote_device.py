@@ -73,7 +73,10 @@ DEFAULT_CHUNK_SIZE = 256 * 1024
 
 _SECRET_PATTERNS = (
     re.compile(r"(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----).*?(-----END [A-Z0-9 ]*PRIVATE KEY-----)", re.DOTALL),
-    re.compile(r"(?i)(\"?(?:token|secret|password|authkey|private_key|adbkey|pairing_record)\"?\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"'&,;}{]+)"),
+    re.compile(
+        r"(?i)([\"']?(?:token|secret|password|authkey|private_key|adbkey|adbkey_b64|adb_known_hosts_b64|pairing_record|approval_code)[\"']?\s*[=:]\s*)"
+        r"(\"[^\"]*\"|'[^']*'|[^\s\"'&,;}{]+)"
+    ),
     re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
 )
 
@@ -84,10 +87,16 @@ def redact_remote_secrets(text: str) -> str:
         return ""
     out = str(text)
     out = _SECRET_PATTERNS[0].sub(r"\1\n[REDACTED]\n\2", out)
-    out = _SECRET_PATTERNS[1].sub(
-        lambda m: f"{m.group(1)}\"[REDACTED]\"" if m.group(2).startswith('"') else f"{m.group(1)}[REDACTED]",
-        out,
-    )
+
+    def _mask_kv(m: re.Match[str]) -> str:
+        val = m.group(2)
+        if val.startswith('"'):
+            return f'{m.group(1)}"[REDACTED]"'
+        if val.startswith("'"):
+            return f"{m.group(1)}'[REDACTED]'"
+        return f"{m.group(1)}[REDACTED]"
+
+    out = _SECRET_PATTERNS[1].sub(_mask_kv, out)
     out = _SECRET_PATTERNS[2].sub(r"\1[REDACTED]", out)
     return out
 
@@ -772,6 +781,7 @@ class RemoteAdbRelayBroker:
         self._adb_server: asyncio.AbstractServer | None = None
         self._peer_writer: asyncio.StreamWriter | None = None
         self._peer_write_lock = asyncio.Lock()
+        self._peer_promote_lock = asyncio.Lock()
         self._peer_connected_evt = asyncio.Event()
         self._peer_meta: dict[str, Any] = {}
         self._streams: dict[int, _RelayStream] = {}
@@ -848,25 +858,33 @@ class RemoteAdbRelayBroker:
         """Immediately revoke session, notify peer, and tear down all active streams."""
         self._revoked = True
         self._revoke_reason = reason
-        writer = self._peer_writer
+        async with self._peer_promote_lock:
+            writer, self._peer_writer = self._peer_writer, None
+            self._peer_connected_evt.clear()
         if writer is not None and not writer.is_closing():
-            with suppress(OSError, ConnectionError):
-                await self._send_frame(writer, FRAME_REVOKE, 0, json.dumps({"reason": reason}).encode("utf-8"))
-                await _ws_write_frame(writer, 0x08, struct.pack("!H", 1000) + reason.encode("utf-8")[:64], mask=False)
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
-        self._peer_writer = None
-        self._peer_connected_evt.clear()
+            revoke_frame = encode_relay_frame(
+                FRAME_REVOKE, 0, json.dumps({"reason": reason}).encode("utf-8")
+            )
+            close_payload = struct.pack("!H", 1000) + reason.encode("utf-8")[:64]
+            with suppress(OSError, ConnectionError, TimeoutError):
+                async with self._peer_write_lock:
+                    await asyncio.wait_for(
+                        _ws_write_frame(writer, 0x02, revoke_frame, mask=False), timeout=1.0
+                    )
+                    await asyncio.wait_for(
+                        _ws_write_frame(writer, 0x08, close_payload, mask=False), timeout=1.0
+                    )
+            await _close_stream_writer(writer, abort=True)
         await self._close_all_streams()
 
     async def stop(self) -> None:
+        self._revoked = True
+        async with self._peer_promote_lock:
+            writer, self._peer_writer = self._peer_writer, None
+            self._peer_connected_evt.clear()
         await self._close_all_streams()
-        if self._peer_writer is not None:
-            self._peer_writer.close()
-            with suppress(OSError):
-                await self._peer_writer.wait_closed()
-            self._peer_writer = None
+        if writer is not None:
+            await _close_stream_writer(writer, abort=True)
         for srv in (self._adb_server, self._ws_server):
             if srv is not None:
                 srv.close()
@@ -1071,37 +1089,46 @@ class RemoteAdbRelayBroker:
             pending_slot_held = False
             authenticated = True
 
-            # Clear _peer_writer before awaiting stream cleanup & FRAME_AUTH_OK so (1) the evicted
-            # peer's finally block never fires a spurious disconnect and (2) _handle_adb_local_client
-            # can never send FRAME_OPEN ahead of FRAME_AUTH_OK.
-            old_peer = self._peer_writer
-            self._peer_writer = None
-            if old_peer is not None and not old_peer.is_closing():
-                self._stats["reconnects"] += 1
-                old_peer.close()
-                await self._close_all_streams()
-            self._stats["connections_accepted"] += 1
-            self._peer_meta = {
-                "device_id": str(auth_doc.get("device_id") or ""),
-                "model": str(auth_doc.get("model") or ""),
-                "android_version": str(auth_doc.get("android_version") or ""),
-                "adbd_port": int(auth_doc.get("adbd_port") or 0),
-                "app_version": str(auth_doc.get("app_version") or ""),
-                "connected_at": time.time(),
-            }
-            await self._send_frame(
-                writer,
-                FRAME_AUTH_OK,
-                0,
-                json.dumps({"session_id": self.policy.session_id, "ttl_remaining_s": int(self.policy.remaining_seconds())}).encode("utf-8"),
-            )
-            if self._peer_writer is not None and self._peer_writer is not writer and not self._peer_writer.is_closing():
-                self._peer_writer.close()
-            self._peer_writer = writer
-            self._peer_connected_evt.set()
-            if self._on_peer_change:
-                with suppress(Exception):
-                    self._on_peer_change({"event": "connected", "peer": dict(self._peer_meta)})
+            # Serialize peer promotion against concurrent revoke() and overlapping reconnects (#184).
+            async with self._peer_promote_lock:
+                if self._revoked:
+                    await _send_unauth_deny(b'{"error":"session_revoked"}')
+                    return
+                old_peer = self._peer_writer
+                self._peer_writer = None
+                self._peer_connected_evt.clear()
+                if old_peer is not None and not old_peer.is_closing():
+                    self._stats["reconnects"] += 1
+                    await _close_stream_writer(old_peer, abort=True)
+                    await self._close_all_streams()
+                if self._revoked:
+                    return
+                self._stats["connections_accepted"] += 1
+                self._peer_meta = {
+                    "device_id": str(auth_doc.get("device_id") or ""),
+                    "model": str(auth_doc.get("model") or ""),
+                    "android_version": str(auth_doc.get("android_version") or ""),
+                    "adbd_port": int(auth_doc.get("adbd_port") or 0),
+                    "app_version": str(auth_doc.get("app_version") or ""),
+                    "connected_at": time.time(),
+                }
+                await asyncio.wait_for(
+                    self._send_frame(
+                        writer,
+                        FRAME_AUTH_OK,
+                        0,
+                        json.dumps({"session_id": self.policy.session_id, "ttl_remaining_s": int(self.policy.remaining_seconds())}).encode("utf-8"),
+                    ),
+                    timeout=5.0,
+                )
+                if self._revoked:
+                    await _close_stream_writer(writer, abort=True)
+                    return
+                self._peer_writer = writer
+                self._peer_connected_evt.set()
+                if self._on_peer_change:
+                    with suppress(Exception):
+                        self._on_peer_change({"event": "connected", "peer": dict(self._peer_meta)})
 
             async def _send_pong(data: bytes) -> None:
                 async with self._peer_write_lock:
@@ -1287,7 +1314,9 @@ class RemoteAdbRelayClient:
 
         self._writer: asyncio.StreamWriter | None = None
         self._write_lock = asyncio.Lock()
-        self._streams: dict[int, tuple[asyncio.StreamWriter, asyncio.Task[None]]] = {}
+        # stream_id -> (target_writer, write_queue, reader_task, writer_task)
+        self._streams: dict[int, tuple[asyncio.StreamWriter, asyncio.Queue[bytes | None], asyncio.Task[None], asyncio.Task[None]]] = {}
+        self._draining_tasks: set[asyncio.Task[None]] = set()
         self._stop_evt = asyncio.Event()
         self.authenticated = False
         self._authed_current_attempt = False
@@ -1456,22 +1485,35 @@ class RemoteAdbRelayClient:
                 elif ftype == FRAME_DATA:
                     entry = self._streams.get(stream_id)
                     if entry:
-                        sw, _ = entry
+                        _, wq, _, _ = entry
                         try:
-                            sw.write(payload)
-                            await sw.drain()
-                        except OSError:
-                            await self._close_target_stream(stream_id)
+                            wq.put_nowait(payload)
+                        except asyncio.QueueFull:
+                            await self._close_target_stream(stream_id, notify_peer=True)
                 elif ftype == FRAME_CLOSE:
-                    await self._close_target_stream(stream_id)
+                    await self._close_target_stream(stream_id, graceful=True, notify_peer=False)
             return "stopped", True
         finally:
             for sid in list(self._streams):
-                await self._close_target_stream(sid)
+                await self._close_target_stream(sid, notify_peer=False)
+            if self._draining_tasks:
+                pending = list(self._draining_tasks)
+                for t in pending:
+                    t.cancel()
+                for t in pending:
+                    with suppress(OSError, asyncio.CancelledError):
+                        await t
+                self._draining_tasks.clear()
             await _close_stream_writer(writer)
             self._writer = None
 
     async def _open_target_stream(self, stream_id: int) -> None:
+        if stream_id in self._streams:
+            await self._send_frame(FRAME_OPEN_ERR, stream_id, b"duplicate_stream_id")
+            return
+        if len(self._streams) >= MAX_RELAY_STREAMS:
+            await self._send_frame(FRAME_OPEN_ERR, stream_id, b"max_streams_reached")
+            return
         try:
             t_reader, t_writer = await asyncio.wait_for(
                 asyncio.open_connection(self.target_host, self.target_port), timeout=5.0
@@ -1479,9 +1521,47 @@ class RemoteAdbRelayClient:
         except (OSError, TimeoutError) as exc:
             await self._send_frame(FRAME_OPEN_ERR, stream_id, str(exc).encode("utf-8")[:256])
             return
-        task = asyncio.create_task(self._pump_target_to_ws(stream_id, t_reader))
-        self._streams[stream_id] = (t_writer, task)
-        await self._send_frame(FRAME_OPEN_OK, stream_id)
+        # Send FRAME_OPEN_OK before starting pump tasks so FRAME_DATA/FRAME_CLOSE never race ahead (#184).
+        try:
+            await self._send_frame(FRAME_OPEN_OK, stream_id)
+        except BaseException:
+            await _close_stream_writer(t_writer, abort=True)
+            raise
+        wq: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=DEFAULT_STREAM_QUEUE_MAXSIZE)
+        r_task = asyncio.create_task(self._pump_target_to_ws(stream_id, t_reader))
+        w_task = asyncio.create_task(self._pump_queue_to_target(stream_id, t_writer, wq))
+        self._streams[stream_id] = (t_writer, wq, r_task, w_task)
+
+    async def _pump_queue_to_target(
+        self,
+        stream_id: int,
+        t_writer: asyncio.StreamWriter,
+        wq: asyncio.Queue[bytes | None],
+    ) -> None:
+        aborted = False
+        try:
+            while True:
+                chunk = await wq.get()
+                if chunk is None:
+                    break
+                t_writer.write(chunk)
+                await t_writer.drain()
+        except (OSError, ConnectionError):
+            aborted = True
+        except asyncio.CancelledError:
+            aborted = True
+        finally:
+            if aborted:
+                await _close_stream_writer(t_writer, abort=True)
+            else:
+                await _close_stream_writer(t_writer, abort=False)
+            entry = self._streams.pop(stream_id, None)
+            if entry is not None:
+                _, _, r_task, _ = entry
+                if not r_task.done():
+                    r_task.cancel()
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(FRAME_CLOSE, stream_id)
 
     async def _pump_target_to_ws(self, stream_id: int, t_reader: asyncio.StreamReader) -> None:
         try:
@@ -1493,21 +1573,57 @@ class RemoteAdbRelayClient:
         except (OSError, ConnectionError, asyncio.CancelledError):
             pass
         finally:
-            with suppress(OSError, ConnectionError):
-                await self._send_frame(FRAME_CLOSE, stream_id)
             entry = self._streams.pop(stream_id, None)
-            if entry:
-                await _close_stream_writer(entry[0])
+            if entry is not None:
+                sw, _, _, w_task = entry
+                with suppress(OSError, ConnectionError):
+                    await self._send_frame(FRAME_CLOSE, stream_id)
+                if not w_task.done():
+                    w_task.cancel()
+                    with suppress(OSError, asyncio.CancelledError):
+                        await w_task
+                await _close_stream_writer(sw)
 
-    async def _close_target_stream(self, stream_id: int) -> None:
+    async def _close_target_stream(
+        self,
+        stream_id: int,
+        *,
+        graceful: bool = False,
+        notify_peer: bool = False,
+    ) -> None:
         entry = self._streams.pop(stream_id, None)
         if not entry:
             return
-        sw, task = entry
-        task.cancel()
+        sw, wq, r_task, w_task = entry
+        if notify_peer:
+            with suppress(OSError, ConnectionError):
+                await self._send_frame(FRAME_CLOSE, stream_id)
+        current = asyncio.current_task()
+        if r_task is not current and not r_task.done():
+            r_task.cancel()
+        if graceful and w_task is not current and not w_task.done():
+            # Let queued FRAME_DATA chunks flush to the target socket before closing (#184).
+            try:
+                wq.put_nowait(None)
+            except asyncio.QueueFull:
+                w_task.cancel()
+                await _close_stream_writer(sw, abort=True)
+                with suppress(OSError, asyncio.CancelledError):
+                    await w_task
+            else:
+                self._draining_tasks.add(w_task)
+                w_task.add_done_callback(self._draining_tasks.discard)
+            if r_task is not current:
+                with suppress(OSError, asyncio.CancelledError):
+                    await r_task
+            return
+        if w_task is not current and not w_task.done():
+            w_task.cancel()
         await _close_stream_writer(sw, abort=True)
-        with suppress(OSError, asyncio.CancelledError):
-            await task
+        for t in (r_task, w_task):
+            if t is not current:
+                with suppress(OSError, asyncio.CancelledError):
+                    await t
 
 
 # ---------------------------------------------------------------------------

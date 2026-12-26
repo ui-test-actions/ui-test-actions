@@ -213,12 +213,12 @@ _TAP_PRE_DELIVERY_PATTERNS = (
     ("incomplete foreground tree", "tap_snapshot_unavailable"),
     ("foreground snapshot unavailable", "tap_snapshot_unavailable"),
     ("no snapshot available", "tap_snapshot_unavailable"),
-    (" is gone", "tap_app_gone"),
     ("no element at ", "tap_not_found"),
     ("element not found", "tap_not_found"),
 )
 _TAP_SCROLL_NOT_FOUND_RE = re.compile(r"not found after [0-9]+ scroll")
-_TAP_QUOTED_NOT_FOUND_RE = re.compile(r'(?:^|\n|\berror:\s*)"" not found(?:\s*$)')
+_TAP_QUOTED_NOT_FOUND_RE = re.compile(r'(?:^|\n|\berror:\s*)"" not found(?:\s*(?:\n|$))')
+_TAP_APP_GONE_RE = re.compile(r'(?:^|\n|\berror:\s*(?:""\s+)?)(?:[a-z0-9_-]+\.[a-z0-9._-]+|@e[0-9]+) is gone(?:\s*(?:\n|$))')
 
 
 def _classify_tap_error(diagnostic: str) -> tuple[str | None, bool]:
@@ -234,6 +234,8 @@ def _classify_tap_error(diagnostic: str) -> tuple[str | None, bool]:
     for needle, reason in _TAP_PRE_DELIVERY_PATTERNS:
         if needle in unquoted:
             return reason, True
+    if _TAP_APP_GONE_RE.search(unquoted):
+        return "tap_app_gone", True
     if _TAP_SCROLL_NOT_FOUND_RE.search(unquoted):
         return "tap_out_of_view", True
     if _TAP_QUOTED_NOT_FOUND_RE.search(unquoted):
@@ -484,9 +486,10 @@ class X86Sim:
 
     def _snapshot(self, *, native_details=False, timeout=30, retry=True):
         def _once():
+            command = "ax-inspect" if native_details else "snapshot"
+            raw = self._run(command, "--json", timeout=timeout, retryable=True)
             try:
-                command = "ax-inspect" if native_details else "snapshot"
-                data = json.loads(self._run(command, "--json", timeout=timeout, retryable=True))
+                data = json.loads(raw)
                 width, height = data["screen"]
                 if (data["schema"] != 1 or data.get("platform", "ios") != "ios"
                         or not isinstance(data["elements"], list)
@@ -526,6 +529,8 @@ class X86Sim:
                         output, "PNG", compress_level=1,
                     )
                     return output.getvalue()
+            except CommandError:
+                raise
             except (OSError, ValueError):
                 raise CommandError(
                     "backend_failed",
@@ -765,8 +770,9 @@ class X86Sim:
 
     def _app_status(self, app_id, *, timeout=15, retry=True):
         def _once():
+            raw = self._run("app-state", app_id, "--json", timeout=timeout, retryable=True)
             try:
-                response = json.loads(self._run("app-state", app_id, "--json", timeout=timeout, retryable=True))
+                response = json.loads(raw)
                 if response["schema"] != 1 or response["phone"] != self.device:
                     raise ValueError("unsupported x86Sim application state envelope")
                 status, = response["apps"]
@@ -853,8 +859,14 @@ class X86Sim:
                 self._run("home", timeout=remaining(15))
         with self._no_read_retry():
             while True:
-                observed = self._snapshot(timeout=remaining(30, SNAPSHOT_FLOOR_S))
-                after = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
+                try:
+                    observed = self._snapshot(timeout=remaining(30, SNAPSHOT_FLOOR_S))
+                    after = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
+                except CommandError as error:
+                    if not (error.retryable or error.status in (503, 504)) or monotonic() >= deadline:
+                        raise
+                    sleep(min(0.15, remaining(0.15)))
+                    continue
                 if not after["installed"] or set(after["process_ids"]) != pids:
                     raise CommandError("app_process_changed", "The running app processes changed during the transition.", 409)
                 active = observed["front"]
@@ -965,12 +977,27 @@ class X86Sim:
         if previous:
             self._run("terminate", app_id, timeout=remaining(70))
             with self._no_read_retry():
-                while self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))["process_ids"]:
+                while True:
+                    try:
+                        status_now = self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))
+                    except CommandError as error:
+                        if not (error.retryable or error.status in (503, 504)) or monotonic() >= deadline:
+                            raise
+                        sleep(remaining(0.2))
+                        continue
+                    if not status_now["process_ids"]:
+                        break
                     sleep(remaining(0.2))
         self._run("launch", app_id, timeout=remaining(30))
         with self._no_read_retry():
             while True:
-                current = set(self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))["process_ids"])
+                try:
+                    current = set(self._app_status(app_id, timeout=remaining(15, READ_FLOOR_S))["process_ids"])
+                except CommandError as error:
+                    if not (error.retryable or error.status in (503, 504)) or monotonic() >= deadline:
+                        raise
+                    sleep(remaining(0.2))
+                    continue
                 if current and not current & previous:
                     break
                 sleep(remaining(0.2))
@@ -1084,25 +1111,37 @@ class X86Sim:
         kb = self._detect_keyboard(snapshot)
         if not kb["visible"]:
             return {"dismissed": True, "was_visible": False}
-        elements = snapshot.get("elements") or []
-        kb_bounds = kb.get("bounds")
+        tried_labels = set()
         for label in ("Done", "Hide keyboard", "Dismiss keyboard", "Dismiss", "Return", "Go", "Search"):
             label_lower = label.lower()
-            for el in elements:
-                if self._is_keyboard_dismiss_candidate(el, kb_bounds, label_lower):
-                    ref = el.get("ref")
-                    frame = el.get("frame")
-                    if isinstance(ref, str) and re.fullmatch(r"e[0-9]+", ref):
-                        self._run("tap", f"@{ref}", "--after", "none")
-                    elif isinstance(frame, list) and len(frame) == 4:
-                        cx, cy = round(frame[0] + frame[2] / 2), round(frame[1] + frame[3] / 2)
-                        self._run("tap", f"{cx} {cy}", "--after", "none")
-                    else:
-                        continue
-                    sleep(0.2)
-                    after = self._detect_keyboard(self._snapshot())
-                    if not after["visible"]:
-                        return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+            if label_lower in tried_labels:
+                continue
+            elements = snapshot.get("elements") or []
+            kb_bounds = kb.get("bounds")
+            candidate = next(
+                (el for el in elements if self._is_keyboard_dismiss_candidate(el, kb_bounds, label_lower)),
+                None,
+            )
+            if candidate is None:
+                continue
+            tried_labels.add(label_lower)
+            ref = candidate.get("ref")
+            frame = candidate.get("frame")
+            try:
+                if isinstance(ref, str) and re.fullmatch(r"e[0-9]+", ref):
+                    self._run("tap", f"@{ref}", "--after", "none")
+                elif isinstance(frame, list) and len(frame) == 4:
+                    cx, cy = round(frame[0] + frame[2] / 2), round(frame[1] + frame[3] / 2)
+                    self._run("tap", f"{cx} {cy}", "--after", "none")
+                else:
+                    continue
+            except CommandError:
+                pass
+            sleep(0.2)
+            snapshot = self._snapshot()
+            kb = self._detect_keyboard(snapshot)
+            if not kb["visible"]:
+                return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
         try:
             self._run("key", HID_GLOBAL_KEYS["escape"])
             sleep(0.2)
@@ -1254,8 +1293,16 @@ class X86Sim:
 
         def _poll_once():
             for attempt in range(max_attempts):
-                snapshot = self._snapshot()
-                if self._native_secure_field(snapshot) is not None:
+                try:
+                    snapshot = self._snapshot()
+                    native_sec = self._native_secure_field(snapshot)
+                except CommandError as err:
+                    if (wait_budget <= 0 or not (err.retryable or err.status in (503, 504))
+                            or attempt + 1 >= max_attempts or monotonic() >= deadline):
+                        raise
+                    sleep(min(TEXT_FOCUS_POLL_S, max(0.0, deadline - monotonic())))
+                    continue
+                if native_sec is not None:
                     raise CommandError("element_not_actionable", "Focus a visible non-secure field in an allowed app.", 422)
                 front = snapshot.get("front", [])
                 saw_focused_text = False
@@ -1453,9 +1500,9 @@ class X86Sim:
         fields never echo their value, so the text is not read back; the focus is checked again afterwards.
         """
         self._check_typed_text(entry, allow_empty=clear)
-        snapshot = self._snapshot(timeout=15)
-        candidates = self._secure_fields(snapshot)
         if target is not None:
+            snapshot = self._snapshot(timeout=15)
+            candidates = self._secure_fields(snapshot)
             candidates = [field for field in candidates if field["ref"] == target.get("id")
                           and field.get("app") == target.get("owner_app")]
             if not candidates:
@@ -1468,11 +1515,38 @@ class X86Sim:
                         and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
                     ]
         else:
-            if not any(field.get("focused") for field in candidates):
-                native_ref = self._native_secure_field(snapshot)  # A secure field the snapshot shows as a text field.
-                if native_ref is not None:
-                    candidates = [field for field in snapshot["elements"] if field.get("ref") == native_ref]
-            candidates = [field for field in candidates if field.get("focused")]
+            # Poll briefly for UIKit first-responder focus after a preceding tap (#159 / #183).
+            focus_deadline = monotonic() + TEXT_FOCUS_WAIT_S
+            max_focus_attempts = max(1, int(TEXT_FOCUS_WAIT_S / TEXT_FOCUS_POLL_S) + 1)
+            candidates = []
+            snapshot = None
+            with self._no_read_retry():
+                for attempt in range(max_focus_attempts):
+                    try:
+                        snapshot = self._snapshot(timeout=15)
+                        candidates = self._secure_fields(snapshot)
+                        if not any(field.get("focused") for field in candidates):
+                            native_ref = self._native_secure_field(snapshot)
+                            if native_ref is not None:
+                                candidates = [field for field in snapshot["elements"] if field.get("ref") == native_ref]
+                    except CommandError as err:
+                        if (not (err.retryable or err.status in (503, 504))
+                                or attempt + 1 >= max_focus_attempts or monotonic() >= focus_deadline):
+                            raise
+                        sleep(min(TEXT_FOCUS_POLL_S, max(0.0, focus_deadline - monotonic())))
+                        continue
+                    candidates = [field for field in candidates if field.get("focused")]
+                    if candidates:
+                        break
+                    front = snapshot.get("front", [])
+                    saw_focused_text = bool(front and front[0] in self.app_ids and any(
+                        el.get("app") == front[0] and el.get("focused")
+                        and el.get("role") in (*TEXT_ROLES, "securefield")
+                        for el in snapshot.get("elements") or ()
+                    ))
+                    if saw_focused_text or attempt + 1 >= max_focus_attempts or monotonic() >= focus_deadline:
+                        break
+                    sleep(min(TEXT_FOCUS_POLL_S, max(0.0, focus_deadline - monotonic())))
         if len(candidates) != 1:
             raise CommandError("element_not_actionable", SECURE_DENIED, 422)
         field = candidates[0]
@@ -1514,7 +1588,13 @@ class X86Sim:
             deadline = monotonic() + 5
             with self._no_read_retry():
                 while True:
-                    snapshot = self._snapshot(timeout=15)
+                    try:
+                        snapshot = self._snapshot(timeout=15)
+                    except CommandError as err:
+                        if not (err.retryable or err.status in (503, 504)) or monotonic() >= deadline:
+                            raise
+                        sleep(0.15)
+                        continue
                     field = focused_again(snapshot)
                     if field is not None:
                         reference = f'@{field["ref"]}'
@@ -1624,13 +1704,38 @@ class X86Sim:
                 and isinstance(field.get("ref"), str) and re.fullmatch(r"e[0-9]+", field["ref"])
             ]
 
-        snapshot = self._snapshot(timeout=15)
-        candidates = available(snapshot)
         if target is not None:
-            candidates = [field for field in candidates if field["ref"] == target.get("id")
+            snapshot = self._snapshot(timeout=15)
+            candidates = [field for field in available(snapshot) if field["ref"] == target.get("id")
                           and field["app"] == target.get("owner_app")]
         else:
-            candidates = [field for field in candidates if field.get("focused")]
+            # Poll briefly for UIKit first-responder focus after a preceding tap (#159 / #183).
+            focus_deadline = monotonic() + TEXT_FOCUS_WAIT_S
+            max_focus_attempts = max(1, int(TEXT_FOCUS_WAIT_S / TEXT_FOCUS_POLL_S) + 1)
+            candidates = []
+            snapshot = None
+            with self._no_read_retry():
+                for attempt in range(max_focus_attempts):
+                    try:
+                        snapshot = self._snapshot(timeout=15)
+                    except CommandError as err:
+                        if (not (err.retryable or err.status in (503, 504))
+                                or attempt + 1 >= max_focus_attempts or monotonic() >= focus_deadline):
+                            raise
+                        sleep(min(TEXT_FOCUS_POLL_S, max(0.0, focus_deadline - monotonic())))
+                        continue
+                    candidates = [field for field in available(snapshot) if field.get("focused")]
+                    if candidates:
+                        break
+                    front = snapshot.get("front", [])
+                    saw_focused_text = bool(front and front[0] in self.app_ids and any(
+                        el.get("app") == front[0] and el.get("focused")
+                        and el.get("role") in (*TEXT_ROLES, "securefield")
+                        for el in snapshot.get("elements") or ()
+                    ))
+                    if saw_focused_text or attempt + 1 >= max_focus_attempts or monotonic() >= focus_deadline:
+                        break
+                    sleep(min(TEXT_FOCUS_POLL_S, max(0.0, focus_deadline - monotonic())))
         if len(candidates) != 1:
             raise CommandError("element_not_actionable", denied, 422)
 
@@ -1665,7 +1770,13 @@ class X86Sim:
             deadline = monotonic() + 5
             with self._no_read_retry():
                 while True:
-                    snapshot = self._snapshot(timeout=15)
+                    try:
+                        snapshot = self._snapshot(timeout=15)
+                    except CommandError as err:
+                        if not (err.retryable or err.status in (503, 504)) or monotonic() >= deadline:
+                            raise
+                        sleep(0.15)
+                        continue
                     field = matching_focus(snapshot)
                     if field is not None:
                         reference = f'@{field["ref"]}'
@@ -1712,9 +1823,15 @@ class X86Sim:
         deadline = monotonic() + 5
         with self._no_read_retry():
             while True:
-                snapshot = self._snapshot(timeout=15)
-                observed = matching_focus(snapshot)
-                focus = self._native_focus(snapshot, observed) if observed is not None else None
+                try:
+                    snapshot = self._snapshot(timeout=15)
+                    observed = matching_focus(snapshot)
+                    focus = self._native_focus(snapshot, observed) if observed is not None else None
+                except CommandError as err:
+                    if not (err.retryable or err.status in (503, 504)) or monotonic() >= deadline:
+                        raise
+                    sleep(0.12)
+                    continue
                 if focus is None or self._is_secure_focus(focus):
                     raise CommandError("element_not_actionable", "The verified text target lost focus or changed.", 422)
                 keyinput_bound = focus.get("kind") == "keyinput" and "value" not in focus
@@ -1752,7 +1869,13 @@ class X86Sim:
         deadline = monotonic() + 12
         with self._no_read_retry():
             while monotonic() < deadline:
-                current = self._snapshot()
+                try:
+                    current = self._snapshot()
+                except CommandError as err:
+                    if not (err.retryable or err.status in (503, 504)) or monotonic() >= deadline:
+                        raise
+                    sleep(0.15)
+                    continue
                 if current.get("phone") != self.device or current.get("front", [])[:1] != [application]:
                     raise CommandError("element_not_actionable", "The original switch app left the foreground.", 422)
                 switches = [item for item in current["elements"] if item.get("app") == application
@@ -1771,7 +1894,17 @@ class X86Sim:
         details = error.details if isinstance(error.details, dict) else {}
         return details.get("operation") == "tap" and details.get("pre_delivery") is True
 
-    def _tap_ref_with_recovery(self, reference, *, owner_app, identifier, is_remote_picker):
+    def _tap_ref_with_recovery(
+        self,
+        reference,
+        *,
+        owner_app,
+        identifier,
+        is_remote_picker,
+        expected_role=None,
+        expected_label=None,
+        expected_bounds=None,
+    ):
         """Invoke `x86sim tap @ref --after none`, recovering pre-delivery ref shifts/transient
         failures or translating vanished/covered elements to 409/422 instead of opaque 503 (#176).
 
@@ -1866,6 +1999,23 @@ class X86Sim:
                             if item.get("ref") == cur_ref and item.get("app") == owner_app
                             and not item.get("ocr")
                         ]
+                        if same_ref and (expected_role is not None or expected_label is not None or expected_bounds is not None):
+                            verified = []
+                            for item in same_ref:
+                                item_role = {"securefield": "textfield"}.get(item.get("role"), item.get("role"))
+                                if expected_role is not None and item_role != expected_role:
+                                    continue
+                                if expected_label is not None and (item.get("label") or "") != expected_label:
+                                    continue
+                                if isinstance(expected_bounds, dict) and isinstance(item.get("frame"), list) and len(item["frame"]) == 4:
+                                    ecx = expected_bounds.get("x", 0) + expected_bounds.get("width", 0) / 2.0
+                                    ecy = expected_bounds.get("y", 0) + expected_bounds.get("height", 0) / 2.0
+                                    fcx = item["frame"][0] + item["frame"][2] / 2.0
+                                    fcy = item["frame"][1] + item["frame"][3] / 2.0
+                                    if abs(ecx - fcx) > 24.0 or abs(ecy - fcy) > 24.0:
+                                        continue
+                                verified.append(item)
+                            same_ref = verified
                         if not same_ref:
                             if attempt < TAP_PRE_DELIVERY_RETRIES:
                                 continue
@@ -1961,7 +2111,13 @@ class X86Sim:
                     "dispatch_ms": round((monotonic() - started) * 1000, 2),
                 }
             self._tap_ref_with_recovery(
-                reference, owner_app=application, identifier=identifier, is_remote_picker=True
+                reference,
+                owner_app=application,
+                identifier=identifier,
+                is_remote_picker=True,
+                expected_role=node.get("role"),
+                expected_label=node.get("label"),
+                expected_bounds=node.get("bounds"),
             )
             return {
                 "ok": True,
@@ -2043,13 +2199,15 @@ class X86Sim:
                     try:
                         self._run("tap", point, "--after", "none")
                     except CommandError as err:
-                        # Tap #1 already landed: never mark a 2nd-tap failure retryable.
-                        if err.retryable:
+                        # Tap #1 already landed: never mark a 2nd-tap failure retryable or pre-delivery.
+                        details = dict(err.details or {})
+                        if err.retryable or details.get("pre_delivery"):
+                            details["pre_delivery"] = False
                             raise CommandError(
                                 err.code,
                                 str(err),
                                 err.status,
-                                details=dict(err.details or {}),
+                                details=details,
                                 retryable=False,
                             ) from None
                         raise
@@ -2183,9 +2341,10 @@ class X86Sim:
                             # Keep fail-closed 422 if focus moved to a secure field; else preserve original 503.
                             try:
                                 check_snap = self._snapshot(timeout=15)
+                                native_sec = self._native_secure_field(check_snap)
                             except CommandError:
                                 raise err from None
-                            if self._native_secure_field(check_snap) is not None:
+                            if native_sec is not None:
                                 raise focus_err from None
                             front = check_snap.get("front") or []
                             if front and front[0] in self.app_ids and any(

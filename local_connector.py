@@ -333,14 +333,15 @@ class LocalDeviceConnector:
             agent_id=owner_id,
             ttl_ms=int(DEFAULT_SESSION_TTL_S * 1000),
         )
-        parsed = urlsplit(self.ws_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
-        path = parsed.path or "/uita-connector"
-        ssl_ctx = True if parsed.scheme == "wss" else None
-        reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
-        self._writer = writer
+        writer: asyncio.StreamWriter | None = None
         try:
+            parsed = urlsplit(self.ws_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+            path = parsed.path or "/uita-connector"
+            ssl_ctx = True if parsed.scheme == "wss" else None
+            reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
+            self._writer = writer
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             writer.write(
                 (
@@ -429,9 +430,10 @@ class LocalDeviceConnector:
                         fence_token=self._lease["fence_token"],
                     )
                 self._lease = None
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+            if writer is not None:
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
             self._writer = None
             if self._owns_artifact_dir:
                 shutil.rmtree(self.artifact_dir, ignore_errors=True)

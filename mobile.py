@@ -81,6 +81,10 @@ class Android:
             if raise_on_nonzero:
                 raise RuntimeError(f"adb shell failed with status {rc}")
             return None
+        except adb_wire.AdbWireInterrupted:
+            if raise_on_nonzero:
+                raise RuntimeError("adb shell interrupted after dispatch; outcome unknown") from None
+            return None
         except adb_wire.AdbWireUnavailable:
             return None
         except TimeoutError:
@@ -145,13 +149,17 @@ class Android:
             except Exception:
                 pass
         if self.adb[-1].startswith("emulator-") and not getattr(self, "raw_unavailable", False):
-            raw_bytes = self._wire_exec_out("screencap", timeout=10.0)
-            if raw_bytes is None:
-                raw_bytes = output(*self.adb, "exec-out", "screencap", timeout=10)
-            image = raw_screencap_image(raw_bytes)
-            if image is not None:
-                return image
-            self.raw_unavailable = True
+            try:
+                raw_bytes = self._wire_exec_out("screencap", timeout=10.0)
+                if raw_bytes is None:
+                    raw_bytes = output(*self.adb, "exec-out", "screencap", timeout=10)
+                image = raw_screencap_image(raw_bytes)
+            except ImportError:
+                image = None
+            else:
+                if image is not None:
+                    return image
+                self.raw_unavailable = True
         wire_png = self._wire_exec_out("screencap -p", timeout=10.0)
         if wire_png and wire_png.startswith(b"\x89PNG\r\n\x1a\n"):
             return wire_png
