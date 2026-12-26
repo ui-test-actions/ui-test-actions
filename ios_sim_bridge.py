@@ -178,19 +178,14 @@ class IosSimulatorSnapshotBridge:
                 ["xcrun", "simctl", "spawn", self.udid, str(self._binary), str(self._socket_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
             deadline = time.monotonic() + max(0.2, float(timeout_s))
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
-                    err = ""
-                    try:
-                        if self._proc.stderr:
-                            err = self._proc.stderr.read(512).decode("utf-8", errors="replace")
-                    except OSError:
-                        pass
-                    self._disabled_reason = f"exited:{self._proc.returncode}:{err.strip()[:200]}"
+                    self._disabled_reason = f"exited:{self._proc.returncode}"
+                    self.stop_process()
                     return False
                 line = self._read_ready_line(self._proc.stdout, min(deadline, time.monotonic() + 0.15))
                 if line and line.startswith("UITA_SIM_BRIDGE_READY"):
@@ -211,8 +206,15 @@ class IosSimulatorSnapshotBridge:
         if self._sock is not None:
             return self._sock
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout_s)
-        sock.connect(str(self._socket_path))
+        try:
+            sock.settimeout(timeout_s)
+            sock.connect(str(self._socket_path))
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
         self._sock = sock
         return sock
 
@@ -280,16 +282,31 @@ class IosSimulatorSnapshotBridge:
 
     def stop_process(self) -> None:
         self._disconnect()
-        if self._proc is not None and self._proc.poll() is None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=0.4)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    self._proc.kill()
-                except OSError:
-                    pass
-        self._proc = None
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.4)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                else:
+                    try:
+                        proc.wait(timeout=0.5)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            finally:
+                for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except (OSError, ValueError):
+                            pass
         if self._socket_path is not None:
             try:
                 self._socket_path.unlink(missing_ok=True)

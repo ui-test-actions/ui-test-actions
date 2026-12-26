@@ -150,22 +150,36 @@ class AutomationTargetingMixin:
             current = self.observe_live_tree()
             # Reconcile target in live tree by id first, then by exact role+label+accessibility_id+nearby bounds
             live = [n for n in current["nodes"] if n.get("id") == prev_node.get("id")]
-            stable_fields = ("role", "name", "text", "resource_id")
+            stable_fields = ("role", "label", "name", "text", "accessibility_id", "resource_id", "owner_app")
+            pb = prev_node.get("bounds") or {}
+            prev_lbl = auto.unified_label(
+                prev_node.get("label"), prev_node.get("name"), prev_node.get("text")
+            )
+            prev_aid = prev_node.get("accessibility_id") or prev_node.get("resource_id") or ""
+            has_identity = bool(prev_lbl or prev_aid)
             node = None
             if len(live) == 1 and all(live[0].get(k) == prev_node.get(k) for k in stable_fields):
-                node = live[0]
-            else:
-                pb = prev_node.get("bounds") or {}
+                if has_identity or not pb:
+                    node = live[0]
+                elif (
+                    live[0].get("bounds")
+                    and abs(live[0]["bounds"]["x"] - pb.get("x", 0)) <= 12
+                    and abs(live[0]["bounds"]["y"] - pb.get("y", 0)) <= 12
+                ):
+                    node = live[0]
+            if node is None:
+                prev_owner = prev_node.get("owner_app") or ""
                 candidates = [
                     n for n in current["nodes"]
                     if n.get("role") == prev_node.get("role")
-                    and n.get("label") == prev_node.get("label")
-                    and (n.get("accessibility_id") or "") == (prev_node.get("accessibility_id") or "")
+                    and auto.unified_label(n.get("label"), n.get("name"), n.get("text")) == prev_lbl
+                    and (n.get("accessibility_id") or n.get("resource_id") or "") == prev_aid
+                    and (not prev_owner or (n.get("owner_app") or "") == prev_owner)
                 ]
-                if len(candidates) == 1:
+                if len(candidates) == 1 and has_identity:
                     node = candidates[0]
                 elif candidates and pb:
-                    # Pick candidate whose bounds stayed within 12px
+                    # Pick candidate whose bounds stayed within 12px (required when label & ID are empty).
                     near = [
                         c for c in candidates
                         if c.get("bounds")
@@ -199,7 +213,7 @@ class AutomationTargetingMixin:
             prev_node = previous[0]
             current = self.observe_live_tree()
             nodes = [node for node in current["nodes"] if node.get("id") == params["id"]]
-            stable_fields = ("role", "name", "text", "resource_id", "bounds")
+            stable_fields = ("role", "label", "name", "text", "accessibility_id", "resource_id", "owner_app", "bounds")
             if (
                 len(nodes) != 1
                 or any(nodes[0].get(key) != prev_node.get(key) for key in stable_fields)
@@ -221,6 +235,13 @@ class AutomationTargetingMixin:
                 raise CommandError("stale_snapshot", "The target changed after inspection.", 409, details=details)
             node = nodes[0]
         else:
+            if "selector" not in params:
+                raise CommandError(
+                    "invalid_arguments",
+                    "Provide selector, ref (@eN), or both id and snapshot_id.",
+                    400,
+                    details={"field": "params.selector", "reason": "missing_target"},
+                )
             selector = params["selector"]
             current = self.observe_live_tree()
             matched, by_id, _ = self._select_matches(current, selector)
@@ -650,8 +671,9 @@ class AutomationTargetingMixin:
         self.check_live()
         try_toggle_fn = getattr(self.driver, "try_semantic_toggle", None)
         sem = try_toggle_fn(node, current) if callable(try_toggle_fn) else None
-        native_source = sem.get("source") if isinstance(sem, dict) and sem.get("ok") else None
-        if not native_source:
+        toggled_ok = isinstance(sem, dict) and bool(sem.get("ok"))
+        native_source = sem.get("source") if toggled_ok else None
+        if not toggled_ok:
             try_semantic_fn = getattr(self.driver, "try_semantic_click", None)
             sem = try_semantic_fn(node, current) if callable(try_semantic_fn) else None
         if isinstance(sem, dict) and sem.get("ok"):

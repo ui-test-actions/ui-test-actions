@@ -267,7 +267,7 @@ class DesktopDriver:
         deadline = time.monotonic() + self.WINDOW_CLOSE_WAIT_S
         while True:
             time.sleep(0.15)
-            still = next((w for w in self._ui_windows() if w["id"] == window_id), None)
+            still = next((w for w in self._ui_windows() if _same_window_id(w["id"], window_id)), None)
             if still is None:
                 return {"closed": True, "window_id": window_id}
             if time.monotonic() >= deadline:
@@ -717,7 +717,7 @@ class DesktopDriver:
         window_id = params["id"]
         if not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", window_id):
             raise ValueError("Invalid X11 window ID")
-        if not any(window["id"] == window_id for window in self.windows()):
+        if not any(_same_window_id(window["id"], window_id) for window in self.windows()):
             raise LookupError("Window is no longer available")
         if command == "windows.focus":
             os_command("wmctrl", "-ia", window_id, read=False)
@@ -730,7 +730,7 @@ class DesktopDriver:
             # The window manager places the frame, so the client area it reports can be offset by the
             # decorations (Openbox: +1, +20). Answer the geometry it ended at.
             time.sleep(0.15)
-            moved = next((window for window in self.windows() if window["id"] == window_id), None)
+            moved = next((window for window in self.windows() if _same_window_id(window["id"], window_id)), None)
             return {"window_id": window_id, "bounds": moved["bounds"]} if moved else {"window_id": window_id}
         return {}
 
@@ -862,7 +862,7 @@ class DesktopDriver:
         # Wait for the worker's single-line READY handshake within the full deadline.
         try:
             line = self._read_line_with_deadline(proc, ready_timeout).strip()
-        except (OSError, TimeoutError, ConnectionResetError):
+        except (OSError, TimeoutError, ConnectionResetError, ValueError):
             line = ""
         if line != "READY":
             self._reap_worker(proc)

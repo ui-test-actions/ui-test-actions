@@ -606,7 +606,8 @@ class WindowsJavaAccessBridge:
                     elif time.monotonic() >= startup_end:
                         break
 
-                self.available = True
+                if not self._stop.is_set():
+                    self.available = True
                 ready.set()
 
                 while not self._stop.is_set():

@@ -268,7 +268,10 @@ class XCTestClient:
                         try:
                             declared_len = int(declared_len_hdr.strip())
                         except ValueError:
-                            self._close_locked()
+                            if conn is self._conn:
+                                self._close_locked()
+                            else:
+                                conn.close()
                             raise RuntimeError("XCTest runner returned invalid Content-Length header.")
                         if declared_len < 0 or declared_len > MAX_XCTEST_RESPONSE:
                             if conn is self._conn:

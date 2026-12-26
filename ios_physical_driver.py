@@ -411,15 +411,15 @@ class RemotePhysicalIosDriver:
                     raise ValueError("Signed ios-runner-ipa is missing CFBundleIdentifier.")
 
             # Stage isolated pymobiledevice3 home folder & WAN PyTCP tuning around tunnel lifetime
-            self._pmd3_home_ctx = isolated_pmd3_home_folder(self._store.dir)
-            self._pmd3_home_ctx.__enter__()
-            self._stage_remote_pairing_file()
-
-            self._wan_ctx = apply_wan_pytcp_tuning(enabled=self.wan_tuning)
-            self._wan_ctx.__enter__()
-            self._loop_thread = _AsyncLoopThread()
-
             try:
+                self._pmd3_home_ctx = isolated_pmd3_home_folder(self._store.dir)
+                self._pmd3_home_ctx.__enter__()
+                self._stage_remote_pairing_file()
+
+                self._wan_ctx = apply_wan_pytcp_tuning(enabled=self.wan_tuning)
+                self._wan_ctx.__enter__()
+                self._loop_thread = _AsyncLoopThread()
+
                 self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
                 if self.auto_launch and self.active_bundle_id:
                     with suppress(Exception):
@@ -463,14 +463,20 @@ class RemotePhysicalIosDriver:
                 rsd = await asyncio.wait_for(candidate.aopen(), timeout=35.0)
                 tunnel = candidate
                 break
-            except Exception as exc:
-                last_exc = exc
+            except BaseException as exc:
                 with suppress(Exception):
                     await candidate.aclose()
+                if not isinstance(exc, Exception):
+                    raise
+                last_exc = exc
                 if attempt < 2:
                     await asyncio.sleep(2.0 * (attempt + 1))
         if rsd is None or tunnel is None:
             raise last_exc or RuntimeError("Failed to establish RemotePairing RSD tunnel.")
+        if self._closed:
+            with suppress(Exception):
+                await tunnel.aclose()
+            raise RuntimeError("RemotePhysicalIosDriver closed while opening tunnel.")
         connected_udid = str(getattr(rsd, "udid", "") or "")
         if connected_udid and connected_udid != self.udid:
             with suppress(Exception):
@@ -978,24 +984,38 @@ class RemotePhysicalIosDriver:
         """Single-flight recovery state machine: cleanly tears down and rebuilds XCTest or full RSD tunnel."""
         with self._recover_lock:
             t0 = time.monotonic()
-            if self._closed or self._loop_thread is None:
-                raise RuntimeError("Cannot recover a closed RemotePhysicalIosDriver.")
+            with self._lock:
+                if self._closed or self._loop_thread is None:
+                    raise RuntimeError("Cannot recover a closed RemotePhysicalIosDriver.")
+                lt = self._loop_thread
             if full_tunnel:
                 had_running_app = self.active_pid is not None
                 self._teardown_xctest_only()
-                self._loop_thread.run(self._async_teardown_tunnel(), timeout=20.0)
+                lt.run(self._async_teardown_tunnel(), timeout=20.0)
                 self.active_pid = None
-                self._loop_thread.run(self._async_open_tunnel_and_probe(), timeout=115.0)
+                lt.run(self._async_open_tunnel_and_probe(), timeout=115.0)
+                if self._closed:
+                    raise RuntimeError("RemotePhysicalIosDriver closed during recovery.")
                 if self.active_bundle_id and (self.auto_launch or had_running_app):
                     with suppress(Exception):
-                        self._loop_thread.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
+                        lt.run(self._async_launch_app(self.active_bundle_id), timeout=25.0)
+                if self._closed:
+                    raise RuntimeError("RemotePhysicalIosDriver closed during recovery.")
                 if self.mode == "hybrid":
                     self._boot_hybrid_xctest(allow_install=False)
             elif self.mode == "hybrid":
                 self._teardown_xctest_only()
+                if self._closed:
+                    raise RuntimeError("RemotePhysicalIosDriver closed during recovery.")
                 self._boot_hybrid_xctest(allow_install=False)
             else:
-                self._loop_thread.run(self._async_reset_native_warm_clients(), timeout=15.0)
+                lt.run(self._async_reset_native_warm_clients(), timeout=15.0)
+            with self._lock:
+                if self._closed:
+                    self._teardown_xctest_only()
+                    with suppress(Exception):
+                        lt.run(self._async_teardown_tunnel(), timeout=15.0)
+                    raise RuntimeError("RemotePhysicalIosDriver closed during recovery.")
             self.generation += 1
             ev = {
                 "ok": True,
@@ -1077,7 +1097,7 @@ class RemotePhysicalIosDriver:
     def capture(self) -> bytes:
         """Capture a logical-viewport PNG screenshot for `/v1/screenshot` and `screenshot.capture`."""
         if self._loop_thread is None or self._native is None:
-            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
+            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", 503, retryable=True)
 
         raw: bytes | None = None
         if self.mode == "hybrid" and self._xctest_client is not None:
@@ -1093,7 +1113,7 @@ class RemotePhysicalIosDriver:
             raw = shot.get("image_bytes") if isinstance(shot, dict) else None
         dims = png_dimensions(raw) if raw else None
         if not raw or not dims:
-            raise CommandError("capture_failed", "Failed to capture PNG screenshot from physical iPhone.", retryable=True)
+            raise CommandError("capture_failed", "Failed to capture PNG screenshot from physical iPhone.", 503, retryable=True)
 
         self.capture_size = dims
         if self.viewport is None:
@@ -1125,7 +1145,7 @@ class RemotePhysicalIosDriver:
         negotiates JPEG when CoreDevice supports it (falling back cleanly to PNG).
         """
         if self._loop_thread is None or self._native is None:
-            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", retryable=True)
+            raise CommandError("device_unavailable", "Remote physical iOS session is not connected.", 503, retryable=True)
 
         if self.mode == "hybrid" and self._xctest_client is not None:
             try:
@@ -1148,7 +1168,7 @@ class RemotePhysicalIosDriver:
         )
         raw = shot.get("image_bytes") if isinstance(shot, dict) else None
         if not raw:
-            raise CommandError("capture_failed", "Failed to capture live frame from physical iPhone.", retryable=True)
+            raise CommandError("capture_failed", "Failed to capture live frame from physical iPhone.", 503, retryable=True)
         return raw
 
     def pointer(self, kind: str, points: list[tuple[float, float]], duration: float) -> dict[str, Any]:
@@ -1167,12 +1187,12 @@ class RemotePhysicalIosDriver:
     def _require_allowed_app(self, bundle_id: str) -> str:
         bid = str(bundle_id or "").strip()
         if not bid or bid not in self.app_ids:
-            raise CommandError("app_not_allowed", f"Application {bid!r} is not in workflow app-ids allowlist.")
+            raise CommandError("app_not_allowed", f"Application {bid!r} is not in workflow app-ids allowlist.", 403)
         return bid
 
     def execute(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
         if self._loop_thread is None or self._native is None:
-            raise CommandError("device_unavailable", "Remote physical iOS driver is not started.", retryable=True)
+            raise CommandError("device_unavailable", "Remote physical iOS driver is not started.", 503, retryable=True)
 
         if command == "device.info":
             batt = self._loop_thread.run(self._native.battery_info(timeout_s=10.0), timeout=12.0)
@@ -1293,7 +1313,7 @@ class RemotePhysicalIosDriver:
             bid = self._require_allowed_app(params.get("id", ""))
             artifact = self.app_installs.get(bid)
             if not artifact:
-                raise CommandError("app_install_not_allowed", f"No allowlisted IPA artifact configured for {bid!r}.")
+                raise CommandError("app_install_not_allowed", f"No allowlisted IPA artifact configured for {bid!r}.", 403)
             ipa = Path(artifact)
             meta = validate_ipa_archive(ipa)
             if meta.get("bundle_id") != bid:
@@ -1358,7 +1378,7 @@ class RemotePhysicalIosDriver:
 
         if command in ("ui.windows", "ui.active_window", "ui.active_application") and self.mode == "hybrid":
             if self._xctest_client is None:
-                raise CommandError("device_unavailable", "Hybrid XCTest runner is not connected.", retryable=True)
+                raise CommandError("device_unavailable", "Hybrid XCTest runner is not connected.", 503, retryable=True)
             result, last_vp = xctest_window_command(
                 self._xctest_client,
                 command,
@@ -1388,7 +1408,7 @@ class RemotePhysicalIosDriver:
                     x, y, viewport=(float(viewport[0]), float(viewport[1])), hold_s=max(0.03, hold_s)
                 )
             return res
-        except Exception:
+        except BaseException:
             await self._async_close_hid()
             raise
 
@@ -1400,7 +1420,7 @@ class RemotePhysicalIosDriver:
             return await hid.drag_points(
                 x, y, ex, ey, viewport=(float(viewport[0]), float(viewport[1])), steps=16, duration_s=duration_s
             )
-        except Exception:
+        except BaseException:
             await self._async_close_hid()
             raise
 
@@ -1408,7 +1428,7 @@ class RemotePhysicalIosDriver:
         hid = await self._async_ensure_hid()
         try:
             return await hid.type_ascii(text)
-        except Exception:
+        except BaseException:
             await self._async_close_hid()
             raise
 

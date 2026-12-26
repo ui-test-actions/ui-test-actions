@@ -42,10 +42,16 @@ class WebSocketAdbBridge(
     private val onStatus: (String) -> Unit,
     private val allowInsecureLoopbackWs: Boolean = false,
     private val deviceIdOverride: String? = null,
+    private val onTerminated: ((String) -> Unit)? = null,
 ) {
+    companion object {
+        private const val MAX_RELAY_STREAMS = 64
+        private const val MAX_WRITE_QUEUE_CHUNKS = 64
+    }
+
     private class StreamSession(
         val socket: Socket,
-        val writeQueue: LinkedBlockingQueue<ByteArray> = LinkedBlockingQueue(),
+        val writeQueue: LinkedBlockingQueue<ByteArray> = LinkedBlockingQueue(MAX_WRITE_QUEUE_CHUNKS),
         val closed: AtomicBoolean = AtomicBoolean(false),
     )
 
@@ -59,8 +65,17 @@ class WebSocketAdbBridge(
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val streams = ConcurrentHashMap<Int, StreamSession>()
     private val stopped = AtomicBoolean(false)
+    private val cleanedUp = AtomicBoolean(false)
     private val reconnectAttempts = AtomicInteger(0)
     @Volatile private var ws: WebSocket? = null
+
+    private fun shutdownExecutors() {
+        if (!cleanedUp.compareAndSet(false, true)) return
+        runCatching { scheduler.shutdownNow() }
+        runCatching { ioPool.shutdownNow() }
+        runCatching { client.dispatcher.executorService.shutdown() }
+        runCatching { client.connectionPool.evictAll() }
+    }
 
     fun connect() {
         val validScheme = wssUrl.startsWith("wss://") ||
@@ -99,25 +114,29 @@ class WebSocketAdbBridge(
                         onStatus("Connected (ADB port ${adbdPortProvider()})")
                     }
                     RelayProtocol.FRAME_AUTH_DENY -> {
-                        stopped.set(true)
+                        val firstStop = stopped.compareAndSet(false, true)
                         onStatus("Authentication denied")
                         closeAllStreams()
                         webSocket.close(1008, "auth_denied")
                         ws = null
+                        shutdownExecutors()
+                        if (firstStop) onTerminated?.invoke("auth_denied")
                     }
                     RelayProtocol.FRAME_PING -> sendFrame(webSocket, RelayProtocol.FRAME_PONG, 0, frame.payload)
                     RelayProtocol.FRAME_REVOKE -> {
-                        stopped.set(true)
+                        val firstStop = stopped.compareAndSet(false, true)
                         onStatus("Session revoked by runner")
                         closeAllStreams()
                         webSocket.close(1000, "revoked")
                         ws = null
+                        shutdownExecutors()
+                        if (firstStop) onTerminated?.invoke("revoked")
                     }
                     RelayProtocol.FRAME_OPEN -> openLocalAdbStream(webSocket, frame.streamId)
                     RelayProtocol.FRAME_DATA -> {
                         val session = streams[frame.streamId] ?: return
-                        if (!session.closed.get()) {
-                            session.writeQueue.offer(frame.payload)
+                        if (!session.closed.get() && !session.writeQueue.offer(frame.payload)) {
+                            closeStream(webSocket, frame.streamId, notify = true)
                         }
                     }
                     RelayProtocol.FRAME_CLOSE -> closeStream(webSocket, frame.streamId, notify = false)
@@ -139,8 +158,10 @@ class WebSocketAdbBridge(
                 if (!stopped.get() && code != 1000) {
                     onStatus("Closed ($code) — reconnecting")
                     scheduleReconnect()
-                } else if (!stopped.get()) {
+                } else if (code == 1000 && stopped.compareAndSet(false, true)) {
                     onStatus("Closed ($code)")
+                    shutdownExecutors()
+                    onTerminated?.invoke("closed_normal")
                 }
             }
         })
@@ -156,40 +177,74 @@ class WebSocketAdbBridge(
     }
 
     fun revokeAndDisconnect(reason: String = "user_kill_switch") {
-        if (!stopped.compareAndSet(false, true)) return
-        ws?.let { socket ->
-            val payload = JSONObject().put("reason", reason).toString().toByteArray(Charsets.UTF_8)
-            sendFrame(socket, RelayProtocol.FRAME_REVOKE, 0, payload)
-            socket.close(1000, reason)
+        val firstStop = stopped.compareAndSet(false, true)
+        if (firstStop) {
+            ws?.let { socket ->
+                val payload = JSONObject().put("reason", reason).toString().toByteArray(Charsets.UTF_8)
+                sendFrame(socket, RelayProtocol.FRAME_REVOKE, 0, payload)
+                socket.close(1000, reason)
+            }
+            ws = null
+            closeAllStreams()
         }
-        ws = null
-        closeAllStreams()
-        runCatching { scheduler.shutdownNow() }
-        runCatching { ioPool.shutdownNow() }
-        client.dispatcher.executorService.shutdown()
-        client.connectionPool.evictAll()
-        onStatus("Disconnected ($reason)")
+        shutdownExecutors()
+        if (firstStop) {
+            onStatus("Disconnected ($reason)")
+        }
     }
 
     private fun openLocalAdbStream(webSocket: WebSocket, streamId: Int) {
-        ioPool.execute {
-            val port = adbdPortProvider()
-            if (port !in 1024..65535) {
-                sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, "adbd_port_unavailable".toByteArray())
-                return@execute
-            }
-            try {
-                val sock = Socket()
-                sock.tcpNoDelay = true
-                sock.connect(InetSocketAddress("127.0.0.1", port), 4000)
-                val session = StreamSession(sock)
-                streams[streamId] = session
-                sendFrame(webSocket, RelayProtocol.FRAME_OPEN_OK, streamId)
-                // Dedicated FIFO writer preserves exact TCP byte ordering for ADB TLS/CNXN packets.
-                ioPool.execute { pumpWsToSocket(webSocket, streamId, session) }
-                pumpSocketToWs(webSocket, streamId, sock.getInputStream())
-            } catch (e: Exception) {
-                sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, (e.message ?: "connect_failed").toByteArray())
+        if (stopped.get()) return
+        if (streams.containsKey(streamId)) {
+            sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, "duplicate_stream_id".toByteArray())
+            return
+        }
+        if (streams.size >= MAX_RELAY_STREAMS) {
+            sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, "max_streams_reached".toByteArray())
+            return
+        }
+        runCatching {
+            ioPool.execute {
+                val port = adbdPortProvider()
+                if (stopped.get() || port !in 1024..65535) {
+                    sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, "adbd_port_unavailable".toByteArray())
+                    return@execute
+                }
+                var sock: Socket? = null
+                var openOkSent = false
+                try {
+                    val connected = Socket()
+                    sock = connected
+                    connected.tcpNoDelay = true
+                    connected.connect(InetSocketAddress("127.0.0.1", port), 4000)
+                    if (stopped.get()) {
+                        runCatching { connected.close() }
+                        return@execute
+                    }
+                    val session = StreamSession(connected)
+                    if (streams.putIfAbsent(streamId, session) != null) {
+                        runCatching { connected.close() }
+                        sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, "duplicate_stream_id".toByteArray())
+                        return@execute
+                    }
+                    sendFrame(webSocket, RelayProtocol.FRAME_OPEN_OK, streamId)
+                    openOkSent = true
+                    // Dedicated FIFO writer preserves exact TCP byte ordering for ADB TLS/CNXN packets.
+                    ioPool.execute { pumpWsToSocket(webSocket, streamId, session) }
+                    pumpSocketToWs(webSocket, streamId, connected.getInputStream())
+                } catch (e: Exception) {
+                    streams.remove(streamId)?.let { s ->
+                        if (s.closed.compareAndSet(false, true)) {
+                            s.writeQueue.offer(ByteArray(0))
+                        }
+                    }
+                    runCatching { sock?.close() }
+                    if (openOkSent) {
+                        sendFrame(webSocket, RelayProtocol.FRAME_CLOSE, streamId)
+                    } else {
+                        sendFrame(webSocket, RelayProtocol.FRAME_OPEN_ERR, streamId, (e.message ?: "connect_failed").toByteArray())
+                    }
+                }
             }
         }
     }

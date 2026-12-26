@@ -416,7 +416,7 @@ class AutomationAlertsMixin:
             # still say which one is positive and which negative.
             kind = "positive" if name == "alert.accept" else "negative"
             chosen = next((b for b in buttons if b.get("kind") == kind and b["enabled"]), None)
-        elif name == "alert.dismiss":
+        elif name == "alert.dismiss" and chosen is None and not explicit:
             for cand in ("Cancel", "Close", "Dismiss", "Done", "Dismiss popup"):
                 chosen = next((b for b in buttons if b["label"].lower() == cand.lower() and b["enabled"]), None)
                 if chosen:
@@ -437,26 +437,42 @@ class AutomationAlertsMixin:
                     }
                 return out
 
-        if chosen and chosen.get("bounds"):
+        if chosen and isinstance(chosen.get("bounds"), dict):
             b = chosen["bounds"]
-            click_params = {"x": b["x"] + b["width"] // 2, "y": b["y"] + b["height"] // 2}
-            if getattr(self.driver, "supports_semantic_click_target", False):
-                click_params["_target"] = {
-                    "role": "button",
-                    "label": chosen["label"],
-                    "identifier": "",
-                    "owner_app": info.get("owner_app") or "",
-                    "bounds": dict(b),
-                    "in_modal": True,
-                }
-            click_res = self.dispatch("pointer.click", click_params)
-            auto.time.sleep(0.25)
-            after = self._inspect_alert()
-            out = {"handled": True, "dismissed": not after["present"], "button": chosen["label"]}
-            if isinstance(click_res, dict):
-                for k in ("injected_touch_sequences", "dispatch_method"):
-                    if k in click_res:
-                        out[k] = click_res[k]
-            return out
+            bw, bh = int(b.get("width") or 0), int(b.get("height") or 0)
+            if bw > 0 and bh > 0:
+                x1, y1 = int(b.get("x") or 0), int(b.get("y") or 0)
+                x2, y2 = x1 + bw, y1 + bh
+                vw, vh = getattr(self.session, "size", (0, 0)) or (0, 0)
+                if vw > 0 and vh > 0:
+                    cx1, cy1 = max(0, x1), max(0, y1)
+                    cx2, cy2 = min(vw, x2), min(vh, y2)
+                    if cx2 <= cx1 or cy2 <= cy1:
+                        raise CommandError(
+                            "element_not_actionable",
+                            f"The matching alert button {chosen['label']!r} lies outside the viewport.",
+                            422,
+                            details={"label": chosen["label"], "reason": "offscreen"},
+                        )
+                    x1, y1, x2, y2 = cx1, cy1, cx2, cy2
+                click_params = {"x": (x1 + x2) // 2, "y": (y1 + y2) // 2}
+                if getattr(self.driver, "supports_semantic_click_target", False):
+                    click_params["_target"] = {
+                        "role": "button",
+                        "label": chosen["label"],
+                        "identifier": "",
+                        "owner_app": info.get("owner_app") or "",
+                        "bounds": dict(b),
+                        "in_modal": True,
+                    }
+                click_res = self.dispatch("pointer.click", click_params)
+                auto.time.sleep(0.25)
+                after = self._inspect_alert()
+                out = {"handled": True, "dismissed": not after["present"], "button": chosen["label"]}
+                if isinstance(click_res, dict):
+                    for k in ("injected_touch_sequences", "dispatch_method"):
+                        if k in click_res:
+                            out[k] = click_res[k]
+                return out
         raise CommandError("element_not_found", "Could not find a matching actionable alert button.", 404,
                            details={"buttons": [b["label"] for b in buttons], "has_cancel": info["has_cancel"]})

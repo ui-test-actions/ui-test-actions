@@ -241,7 +241,7 @@ def settle_ui(
             else:
                 by_id, children_by_id = None, None
             matches = [n for n in nodes if match_node(n, target_selector, by_id, children_by_id)]
-            actionable = [n for n in matches if not viewport or is_actionable(n, viewport)]
+            actionable = [n for n in matches if is_actionable(n, viewport)]
             if not actionable:
                 target_prev_bounds = None
                 target_stable_hits = 0

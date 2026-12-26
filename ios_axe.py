@@ -472,18 +472,30 @@ class AxeSimulator:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
-            ready = self._readline_bounded(proc.stdout, timeout, self._serve_buf)
-            if ready and '"ready"' in ready:
-                self._serve_proc = proc
-                return
+            ready = ""
+            try:
+                ready = self._readline_bounded(proc.stdout, timeout, self._serve_buf)
+                if ready and '"ready"' in ready:
+                    self._serve_proc = proc
+                    return
+            except (OSError, subprocess.SubprocessError):
+                ready = ""
             try:
                 proc.terminate()
                 proc.wait(timeout=0.4)
             except (OSError, subprocess.SubprocessError):
                 try:
                     proc.kill()
-                except OSError:
+                    proc.wait(timeout=0.5)
+                except (OSError, subprocess.SubprocessError):
                     pass
+            finally:
+                for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except (OSError, ValueError):
+                            pass
             self._serve_failed = True
         except (OSError, subprocess.SubprocessError):
             self._serve_failed = True
@@ -1247,8 +1259,8 @@ class AxeSimulator:
         return out
 
     @staticmethod
-    def _is_keyboard_dismiss_candidate(node, kb_bounds, target_label_lower):
-        """Return True iff *node* is a keyboard key or keyboard-accessory dismiss button (#158)."""
+    def _is_keyboard_dismiss_candidate(node, kb_bounds, target_label_lower, *, keyboard_ids=None):
+        """Return True iff *node* is a keyboard key or keyboard-accessory dismiss button (#158, #183)."""
         if not node.get("visible") or node.get("enabled") is False:
             return False
         b = node.get("bounds")
@@ -1262,44 +1274,95 @@ class AxeSimulator:
             return False
         owner = str(node.get("owner_app") or "").lower()
         native_role = str(node.get("native_role") or "").lower()
-        if role == "key" or owner == "com.apple.inputui" or "keyboard" in native_role:
+        in_kb_subtree = bool(keyboard_ids and node.get("id") in keyboard_ids)
+        if role == "key" or owner == "com.apple.inputui" or "keyboard" in native_role or in_kb_subtree:
             return True
         if kb_bounds:
             fy1, fh = b["y"], b["height"]
             fy2 = fy1 + fh
             ky1 = kb_bounds["y"]
-            # Inside the bottom software keyboard band (note _detect_keyboard computes kb_bounds
-            # from QWERTY/prediction keys when no explicit keyboard container node is exposed,
-            # so bottom-right keys like "return"/"done"/"go" sit below ky1 and across full width).
-            if fy1 >= ky1 - 8:
-                return True
             # Explicit keyboard input-accessory toolbar directly atop the keyboard
             # (never bare "dismiss" or "search" from app sheets or top bars).
             if target_label_lower in ("done", "hide keyboard", "dismiss keyboard"):
                 if fh <= 64 and (ky1 - 68) <= fy1 and fy2 <= (ky1 + 8):
                     return True
+            # AXe `describe-ui` reports iOS 26 software keyboard keys (such as lowercase "return")
+            # as unowned AXButton elements without a keyboard container; allow them strictly when
+            # NOT owned by a non-InputUI app so app buttons hidden behind the keyboard are skipped.
+            if not owner and fh <= 64 and fy1 >= ky1 - 8:
+                if target_label_lower in ("return", "go", "search", "done", "hide keyboard", "dismiss keyboard"):
+                    return True
         return False
+
+    @staticmethod
+    def _keyboard_subtree_ids(nodes):
+        """Return node IDs belonging to explicit keyboard containers in *nodes*."""
+        kb_roots = set()
+        for n in nodes:
+            role = str(n.get("role") or "").lower()
+            native_role = str(n.get("native_role") or "").lower()
+            owner = str(n.get("owner_app") or "").lower()
+            if role == "keyboard" or "keyboard" in native_role or owner == "com.apple.inputui":
+                nid = n.get("id")
+                if nid is not None:
+                    kb_roots.add(nid)
+        if not kb_roots:
+            return set()
+        by_parent = {}
+        for n in nodes:
+            pid = n.get("parent_id")
+            nid = n.get("id")
+            if pid is not None and nid is not None:
+                by_parent.setdefault(pid, []).append(nid)
+        seen = set(kb_roots)
+        stack = list(kb_roots)
+        while stack:
+            cur = stack.pop()
+            for child_id in by_parent.get(cur, ()):
+                if child_id not in seen:
+                    seen.add(child_id)
+                    stack.append(child_id)
+        return seen
 
     def dismiss_keyboard(self):
         tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
         kb = self._detect_keyboard(tree, self.viewport)
+        initial_was_visible = kb["visible"]
         if not kb["visible"] and not kb["docked_offscreen"]:
             return {"dismissed": True, "was_visible": False}
-        # First try tapping a keyboard key or keyboard-accessory dismiss button (#158).
+        # First try tapping a keyboard key or keyboard-accessory dismiss button (#158, #183).
         if kb["visible"]:
             kb_bounds = kb.get("bounds")
+            kb_ids = self._keyboard_subtree_ids(tree["nodes"])
             for label in ("Done", "Hide keyboard", "Dismiss keyboard", "Dismiss", "Return", "Go", "Search"):
+                if not kb["visible"]:
+                    break
                 label_lower = label.lower()
-                for node in tree["nodes"]:
-                    if self._is_keyboard_dismiss_candidate(node, kb_bounds, label_lower):
-                        b = node["bounds"]
-                        self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
-                        time.sleep(0.25)
-                        after = self._detect_keyboard(
-                            source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
-                        )
-                        if not after["visible"] and not after["docked_offscreen"]:
-                            return {"dismissed": True, "was_visible": True, "method": f"key:{label}"}
+                # Prefer explicit keyboard keys/inputui nodes first, then later tree order (topmost layer).
+                matched = [
+                    (idx, node) for idx, node in enumerate(tree["nodes"])
+                    if self._is_keyboard_dismiss_candidate(node, kb_bounds, label_lower, keyboard_ids=kb_ids)
+                ]
+                matched.sort(
+                    key=lambda pair: (
+                        0 if (
+                            str(pair[1].get("role") or "").lower() == "key"
+                            or str(pair[1].get("owner_app") or "").lower() == "com.apple.inputui"
+                            or pair[1].get("id") in kb_ids
+                        ) else 1,
+                        -pair[0],
+                    )
+                )
+                if matched:
+                    b = matched[0][1]["bounds"]
+                    self.axe("tap", "-x", str(b["x"] + b["width"] // 2), "-y", str(b["y"] + b["height"] // 2))
+                    time.sleep(0.25)
+                    tree = source_tree(self.observe(), self.viewport, pid_map=self._pid_map())
+                    kb = self._detect_keyboard(tree, self.viewport)
+                    if not kb["visible"] and not kb["docked_offscreen"]:
+                        return {"dismissed": True, "was_visible": initial_was_visible, "method": f"key:{label}"}
+                    kb_bounds = kb.get("bounds")
+                    kb_ids = self._keyboard_subtree_ids(tree["nodes"])
         last_after = kb
         for key_name in ("return", "escape"):
             try:
@@ -1311,8 +1374,8 @@ class AxeSimulator:
                 source_tree(self.observe(), self.viewport, pid_map=self._pid_map()), self.viewport
             )
             if not last_after["visible"] and not last_after["docked_offscreen"]:
-                return {"dismissed": True, "was_visible": kb["visible"], "method": key_name}
-        return {"dismissed": not last_after["visible"], "was_visible": kb["visible"], "method": "escape"}
+                return {"dismissed": True, "was_visible": initial_was_visible, "method": key_name}
+        return {"dismissed": not last_after["visible"], "was_visible": initial_was_visible, "method": "escape"}
 
     def adjust_slider(self, node, percent):
         """Try AXe native slider command when uniquely named/ID'd, else fall back to multi-step drag."""
@@ -1502,21 +1565,29 @@ class AxeSimulator:
                 second = self._axe_serve(*tap_cmd)
                 if second is _SENT_NO_REPLY:
                     raise subprocess.TimeoutExpired([self.binary, *tap_cmd], 6.0)
-                if second is not None:
-                    self._last_engine = "axe_serve"
-                    attempts.append({"backend": "axe_serve", "accepted": True})
-                    res = {
-                        "taps": 2,
-                        "x": int(x),
-                        "y": int(y),
-                        "method": "axe_serve_double_tap",
-                        "interval_ms": gap_ms,
-                        "interval_applied": True,
-                        "attempts": attempts,
-                    }
-                    if fallback_reason:
-                        res["fallback_reason"] = fallback_reason
-                    return res
+                if second is None:
+                    # Tap #1 already landed on the simulator: NEVER replay 2 more taps via axe batch (#183).
+                    raise CommandError(
+                        "action_outcome_unknown",
+                        "AXe serve failed on the second tap after tap 1 already landed.",
+                        503,
+                        details={"operation": "pointer.double_tap", "taps_sent": 1},
+                        retryable=False,
+                    )
+                self._last_engine = "axe_serve"
+                attempts.append({"backend": "axe_serve", "accepted": True})
+                res = {
+                    "taps": 2,
+                    "x": int(x),
+                    "y": int(y),
+                    "method": "axe_serve_double_tap",
+                    "interval_ms": gap_ms,
+                    "interval_applied": True,
+                    "attempts": attempts,
+                }
+                if fallback_reason:
+                    res["fallback_reason"] = fallback_reason
+                return res
             attempts.append({"backend": "axe_serve", "accepted": False, "reason": "axe_serve_unavailable"})
             if not fallback_reason:
                 fallback_reason = "axe_serve_unavailable"
@@ -1905,8 +1976,11 @@ class AxeSimulator:
                     before = self._editable_values(fresh=True)
                 try:
                     self.axe("type", "--stdin", stdin=text.encode("utf-8"))
+                except subprocess.TimeoutExpired:
+                    # Outcome of timed-out native typing is unknown; never double-type or copy secrets to clipboard (#183).
+                    raise
                 except (RuntimeError, subprocess.SubprocessError):
-                    if method == "native":
+                    if method == "native" or params.get("_sensitive"):
                         raise
                 else:
                     result = {"method": "native"}
@@ -1990,6 +2064,10 @@ class AxeSimulator:
             if params.get("button", "left") != "left":
                 raise CommandError("invalid_arguments", "The AXe simulator uses touch input.")
             x, y = params["x"], params["y"]
+            if self.viewport is None:
+                self._refresh_viewport()
+            if self.viewport is None:
+                raise CommandError("driver_not_ready", "AXe simulator display viewport is unavailable.", 503, retryable=True)
             width, height = self.viewport
             end_x = min(width - 1, max(0, x - params.get("dx", 0) * 64))
             end_y = min(height - 1, max(0, y - params.get("dy", 0) * 64))

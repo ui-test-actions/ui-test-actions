@@ -190,6 +190,7 @@ class AndroidAccessibilityDaemon:
         self._wfile = None
         self._io_lock = threading.Lock()
         self._restarting = False
+        self._closed = False
         self._last_ok_at = None
 
     def _get_io_lock(self):
@@ -382,37 +383,48 @@ class AndroidAccessibilityDaemon:
             if not self._restart_dead_daemon_locked():
                 raise RuntimeError(f"Accessibility daemon exited before input dispatch (rc={rc})")
 
-        if self._is_socket_stale():
+        was_stale = self._is_socket_stale()
+        if was_stale:
             self._disconnect()
 
         # On a real TCP socket that has been idle beyond IDLE_PING_S, send a sub-millisecond
         # `ping` probe first to catch silent `adb forward` / peer drops before sending input.
+        # If the socket was stale or disconnected while a local_port exists (#184/#161), jump
+        # directly to tunnel/socket recovery + pre-flight ping instead of skipping it.
         sock = self._sock
         last_ok = self.__dict__.get("_last_ok_at")
-        need_ping = (
-            isinstance(sock, socket.socket)
-            and last_ok is not None
-            and (md.time.monotonic() - last_ok) >= self.IDLE_PING_S
-        )
-        if not need_ping:
-            return
+        if sock is None:
+            if not was_stale and self.local_port is None:
+                return
+            if not was_stale and last_ok is None:
+                return
+            need_live_ping = False
+        else:
+            need_live_ping = (
+                isinstance(sock, socket.socket)
+                and last_ok is not None
+                and (md.time.monotonic() - last_ok) >= self.IDLE_PING_S
+            )
+            if not need_live_ping:
+                return
 
-        try:
-            sock.settimeout(2.0)
-            self._wfile.write(f"{self.token} ping\n".encode("utf-8"))
-            self._wfile.flush()
-            raw = self._rfile.readline(65536)
-            if not raw:
-                raise ConnectionResetError("Accessibility daemon closed idle connection")
-            pong = json.loads(raw.decode("utf-8"))
-            if not isinstance(pong, dict) or not pong.get("ok"):
-                raise RuntimeError("Accessibility daemon pre-flight ping rejected")
-            self._last_ok_at = md.time.monotonic()
-            return
-        except (OSError, ValueError, RuntimeError):
-            self._disconnect()
+        if need_live_ping:
+            try:
+                sock.settimeout(2.0)
+                self._wfile.write(f"{self.token} ping\n".encode("utf-8"))
+                self._wfile.flush()
+                raw = self._rfile.readline(65536)
+                if not raw:
+                    raise ConnectionResetError("Accessibility daemon closed idle connection")
+                pong = json.loads(raw.decode("utf-8"))
+                if not isinstance(pong, dict) or not pong.get("ok"):
+                    raise RuntimeError("Accessibility daemon pre-flight ping rejected")
+                self._last_ok_at = md.time.monotonic()
+                return
+            except (OSError, ValueError, RuntimeError):
+                self._disconnect()
 
-        # Recover idle forward/socket before dispatching input.
+        # Recover stale/idle forward/socket before dispatching input.
         proc = self.__dict__.get("proc")
         rc = proc.poll() if proc is not None else None
         if isinstance(rc, int):
@@ -452,7 +464,12 @@ class AndroidAccessibilityDaemon:
 
     def _restart_dead_daemon_locked(self) -> bool:
         """Attempt one bounded restart when the instrumentation process died mid-session."""
-        if self.__dict__.get("_restarting") or self.driver is None or getattr(self.driver, "legacy", None) is None:
+        if (
+            self.__dict__.get("_closed")
+            or self.__dict__.get("_restarting")
+            or self.driver is None
+            or getattr(self.driver, "legacy", None) is None
+        ):
             return False
         md = _md()
         self._restarting = True
@@ -538,10 +555,14 @@ class AndroidAccessibilityDaemon:
         md = _md()
         op = command_line.partition(" ")[0]
         mutates_input = op in ("tap", "swipe", "path", "multi", "key")
+        is_append_set_text = op == "set_text" and " replace=0" in f" {command_line}"
         non_idempotent = mutates_input or op == "set_text"
+        outcome_uncertain_on_send = mutates_input or is_append_set_text
         last_err = None
         with self._get_io_lock():
-            if mutates_input:
+            if self.__dict__.get("_closed"):
+                raise RuntimeError("Accessibility daemon is closed")
+            if non_idempotent:
                 self._preflight_mutating_socket_locked()
             restarted = False
             for attempt in range(2):
@@ -567,7 +588,7 @@ class AndroidAccessibilityDaemon:
                 except (OSError, ValueError, RuntimeError) as exc:
                     last_err = exc
                     self._disconnect()
-                    if mutates_input and sent:
+                    if outcome_uncertain_on_send and sent:
                         reason = self._classify_transport_error(exc)
                         elapsed_ms = round((md.time.monotonic() - t_send) * 1000.0, 1)
                         proc = self.__dict__.get("proc")
@@ -783,34 +804,47 @@ class AndroidAccessibilityDaemon:
             return None
 
     def close(self):
-        try:
-            if self._sock is not None:
-                self._send("quit", timeout=1.5)
-        except (OSError, RuntimeError, ValueError):
-            pass
-        self._disconnect()
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=3)
-            except (OSError, subprocess.SubprocessError):
+        # Serialize teardown under _io_lock with _closed=True so concurrent live_capture threads
+        # cannot restart a dead daemon after close() (#184).
+        with self._get_io_lock():
+            self._closed = True
+            if self._sock is not None and self._wfile is not None:
                 try:
-                    self.proc.kill()
-                    self.proc.wait(timeout=1)
-                except (OSError, subprocess.SubprocessError):
+                    self._sock.settimeout(1.5)
+                    self._wfile.write(f"{self.token} quit\n".encode("utf-8"))
+                    self._wfile.flush()
+                    if self._rfile is not None:
+                        self._rfile.readline(4096)
+                except (OSError, ValueError):
                     pass
-        if self.local_port is not None:
-            try:
-                self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
-            self.local_port = None
-        if self.installed:
-            try:
-                self.driver.adb("uninstall", _md()._A11Y_DAEMON_PACKAGE, timeout=10)
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                pass
-            self.installed = False
+            self._disconnect()
+            proc = self.__dict__.get("proc")
+            self.proc = None
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                    else:
+                        proc.wait(timeout=0.5)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            if self.local_port is not None:
+                try:
+                    self.driver.adb("forward", "--remove", f"tcp:{self.local_port}", timeout=5)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+                self.local_port = None
+            if self.installed:
+                try:
+                    self.driver.adb("uninstall", _md()._A11Y_DAEMON_PACKAGE, timeout=10)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    pass
+                self.installed = False
 
 
 class AndroidTouch:

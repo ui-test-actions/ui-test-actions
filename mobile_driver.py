@@ -364,8 +364,9 @@ class MobileDriver:
 
     def invalidate_a11y_cache(self):
         self._windows_cache = (0.0, None)
-        if self.a11y_daemon is not None:
-            self.a11y_daemon.invalidate()
+        daemon = getattr(self, "a11y_daemon", None)
+        if daemon is not None:
+            daemon.invalidate()
 
     def adb(self, *args, timeout=20):
         return _run(*self.legacy.adb, *args, timeout=timeout)
@@ -387,6 +388,15 @@ class MobileDriver:
                 rc, stdout, _ = adb_wire.shell_v2(self.legacy.adb[-1], cmd, timeout=timeout)
             except TimeoutError:
                 raise subprocess.TimeoutExpired("adb", timeout) from None
+            except adb_wire.AdbWireInterrupted:
+                # shell_v2 already received OKAY; only read-only diagnostic commands may safely fall back to CLI (#184).
+                ro_cmd = bool(args) and (
+                    args[0] in ("dumpsys", "getprop", "pidof", "ps", "ls", "cat", "stat", "id", "uname", "wm")
+                    or (args[0] == "pm" and len(args) > 1 and args[1] in ("list", "path"))
+                    or (args[0] == "settings" and len(args) > 1 and args[1] == "get")
+                )
+                if not ro_cmd:
+                    raise RuntimeError("adb shell command interrupted after dispatch; outcome unknown") from None
             except Exception:
                 pass
             else:
@@ -691,6 +701,8 @@ class MobileDriver:
             if isinstance(res, dict) and res.get("ok") and res.get("applied"):
                 return True, bool(res.get("verified")), bool(res.get("masked"))
             return False, False, False
+        except CommandError:
+            raise
         except (OSError, RuntimeError, ValueError):
             return False, False, False
 
@@ -769,6 +781,8 @@ class MobileDriver:
                 self.ime.execute("text.replace" if replace else "text.insert", entry)
                 method = "ime"
             if not verify:
+                if method == "ime":
+                    self.invalidate_a11y_cache()
                 return {}
             try:
                 if target_rid:
@@ -1016,6 +1030,7 @@ class MobileDriver:
                 resp = self.a11y_daemon.windows()
                 wins = resp.get("windows") if isinstance(resp, dict) else None
                 if isinstance(wins, list) and wins:
+                    wins = sorted(wins, key=lambda w: int(w.get("z_order") or 0))
                     self._windows_cache = (now, wins)
                     return wins
             except (OSError, RuntimeError, ValueError):

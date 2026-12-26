@@ -504,7 +504,7 @@ class NativeIos27Session:
                     max_nodes=max_nodes,
                     timeout_s=timeout_s,
                 )
-            except Exception:
+            except BaseException:
                 await self._close_remote_ax()
                 raise
         async with RemoteAXServiceClient(self.rsd, connect_timeout_s=timeout_s, rpc_timeout_s=timeout_s) as client:
@@ -619,9 +619,9 @@ class NativeIos27Session:
                         self._screen_capture.capture_screenshot(requested_format=requested_format),
                         timeout=timeout_s,
                     )
-                except Exception:
+                except BaseException as exc:
                     await self._close_screen_capture()
-                    if not was_warm or attempt == 1:
+                    if not isinstance(exc, Exception) or not was_warm or attempt == 1:
                         raise
 
     async def screenshot(

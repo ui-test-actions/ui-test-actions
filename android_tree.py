@@ -309,6 +309,8 @@ def parse_daemon_tree(payload, *, window_filter=None, include_hidden=True):
                 "class": class_name,
                 "package": pkg,
                 "resource-id": str(item.get("resource_id") or ""),
+                "text": "" if secret else str(item.get("text") or ""),
+                "content-desc": "" if secret else str(item.get("content_desc") or ""),
                 "checkable": "true" if item.get("checkable") else "false",
                 "clickable": "true" if item.get("clickable") else "false",
                 "scrollable": "true" if item.get("scrollable") else "false",

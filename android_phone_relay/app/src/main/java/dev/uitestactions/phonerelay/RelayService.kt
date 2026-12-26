@@ -34,8 +34,8 @@ class RelayService : Service() {
     }
 
     private val discoveredPort = AtomicInteger(0)
-    private var mdns: MdnsPortDiscovery? = null
-    private var bridge: WebSocketAdbBridge? = null
+    @Volatile private var mdns: MdnsPortDiscovery? = null
+    @Volatile private var bridge: WebSocketAdbBridge? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -65,7 +65,8 @@ class RelayService : Service() {
             }
         }
         bridge?.revokeAndDisconnect("replaced")
-        bridge = WebSocketAdbBridge(
+        lateinit var createdBridge: WebSocketAdbBridge
+        createdBridge = WebSocketAdbBridge(
             wssUrl = wssUrl,
             token = token,
             approvalCode = code,
@@ -74,7 +75,15 @@ class RelayService : Service() {
                 publishStatus(msg, discoveredPort.get())
                 updateNotification(msg)
             },
-        ).also { it.connect() }
+            onTerminated = {
+                if (bridge === createdBridge) {
+                    mdns?.stop()
+                    stopSelf()
+                }
+            },
+        )
+        bridge = createdBridge
+        createdBridge.connect()
 
         return START_NOT_STICKY
     }

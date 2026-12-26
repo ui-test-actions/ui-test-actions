@@ -646,7 +646,7 @@ public final class DaemonInstrumentation extends Instrumentation {
             String beforeText = (!isPassword && (!replace || verify)) ? readEditableText(focused) : "";
             String desired = text;
             if (!replace) {
-                if (isPassword) {
+                if (isPassword || isMaskedBullets(beforeText)) {
                     return "{\"ok\":false,\"error\":\"append_password_unsupported\"}";
                 }
                 desired = beforeText + text;
@@ -823,6 +823,12 @@ public final class DaemonInstrumentation extends Instrumentation {
                 boolean okUp = automation.injectInputEvent(up, true);
                 up.recycle();
                 if (!okUp) {
+                    MotionEvent cancel = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x, y);
+                    try {
+                        automation.injectInputEvent(cancel, true);
+                    } finally {
+                        cancel.recycle();
+                    }
                     return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
                 }
                 if (c + 1 < count) {
@@ -900,6 +906,12 @@ public final class DaemonInstrumentation extends Instrumentation {
             boolean upOk = automation.injectInputEvent(up, true);
             up.recycle();
             if (!upOk) {
+                MotionEvent cancel = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x2, y2);
+                try {
+                    automation.injectInputEvent(cancel, true);
+                } finally {
+                    cancel.recycle();
+                }
                 return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
             }
             markMutated();

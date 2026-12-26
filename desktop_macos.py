@@ -302,7 +302,7 @@ class MacAccessibility:
             if root is None:
                 app_wins = self.value(app, "AXWindows") or ()
                 root = app_wins[0] if len(app_wins) > 0 else app
-            root_window_id = f"mac:{pid}:0"
+            root_window_id = str(window_id) if requested_window is not None else f"mac:{pid}:0"
             deadline = time_mod.monotonic() + 8
             seen = {}
             self._element_seen(root, seen)
