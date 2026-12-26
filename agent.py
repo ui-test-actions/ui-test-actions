@@ -6,6 +6,7 @@ from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnec
 import io
 from ipaddress import IPv4Address
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -236,16 +237,20 @@ class _DirectOpener:
                     conn.request(method, path, body=body, headers=req_headers)
                     sent_body = True
                     resp = conn.getresponse()
+                except TimeoutError:
+                    raise
                 except (BrokenPipeError, ConnectionResetError, RemoteDisconnected, OSError):
-                    self._pool._close_quietly(conn)
                     if reused and (body is None or not sent_body):
+                        self._pool._close_quietly(conn)
+                        conn = None
                         conn = self._pool._new_connection(timeout)
                         conn.request(method, path, body=body, headers=req_headers)
                         resp = conn.getresponse()
                     else:
                         raise
             except Exception:
-                self._pool._close_quietly(conn)
+                if conn is not None:
+                    self._pool._close_quietly(conn)
                 raise
         except (TimeoutError, HTTPException, ConnectionError):
             raise
@@ -541,9 +546,14 @@ class Client:
         return json.loads(self.fetch("/v1/session/close", {}))
 
     def takeover_start(self, reason="Human operator takeover", ttl_ms=60000, drain_timeout_ms=5000):
+        if isinstance(ttl_ms, bool) or isinstance(drain_timeout_ms, bool):
+            raise TypeError("ttl_ms and drain_timeout_ms must be integers.")
+        ttl = int(ttl_ms)
+        drain_ms = int(drain_timeout_ms)
+        timeout = max(self.timeout, max(0, drain_ms) / 1000.0 + DECLARED_WAIT_MARGIN_S)
         return json.loads(self.fetch("/v1/takeover/start", {
-            "reason": reason, "ttl_ms": int(ttl_ms), "drain_timeout_ms": int(drain_timeout_ms),
-        }))
+            "reason": reason, "ttl_ms": ttl, "drain_timeout_ms": drain_ms,
+        }, timeout=timeout))
 
     def takeover_release(self, hold_id=None):
         body = {"hold_id": hold_id} if hold_id else {}
@@ -598,12 +608,14 @@ class Client:
         """Seconds to wait for a command's response (#54).
 
         At least the client default, and long enough to cover the wait the command itself declares in timeout_ms
-        (plus settle_timeout_ms / wait_settled_ms / wait_stable_ms), plus launch work around app lifecycle commands.
+        (plus settle_timeout_ms / wait_settled_ms / wait_stable_ms / wait_ms / wait_idle_ms / drain_timeout_ms),
+        plus launch work around app lifecycle commands.
         """
         wait_s = 0.0
         extra_s = 0.0
         if isinstance(params, dict):
-            for key in ("timeout_ms", "wait_settled_ms", "wait_stable_ms"):
+            for key in ("timeout_ms", "wait_settled_ms", "wait_stable_ms",
+                        "wait_ms", "wait_idle_ms", "drain_timeout_ms"):
                 val = params.get(key)
                 if type(val) is int and val > 0:
                     wait_s = max(wait_s, val / 1000.0)
@@ -611,7 +623,7 @@ class Client:
             if type(settle_ms) is int and settle_ms > 0:
                 extra_s += settle_ms / 1000.0
             declared_s = params.get("timeout_s")
-            if type(declared_s) in (int, float) and declared_s > 0:
+            if type(declared_s) in (int, float) and math.isfinite(declared_s) and declared_s > 0:
                 wait_s = max(wait_s, float(declared_s))
         total_wait = wait_s + extra_s
         if name in LIFECYCLE_COMMANDS:

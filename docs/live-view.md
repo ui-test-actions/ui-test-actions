@@ -1,6 +1,6 @@
 # Watch a session live
 
-Every session can show its screen live in a browser while it runs. This works for desktop runners (Linux, Windows, macOS), Android emulators and devices, iOS Simulators (CoreSimulator on macOS and `x86Sim` on Linux), and Appium/WebDriver sessions. Remote physical iOS sessions do not offer live view: every live request there returns `422 unsupported_command` and starts no capture. The session page, the local dashboard, the Python SDK and the HTTP API all use the same stream. Capture runs only while someone watches.
+Every session can show its screen live in a browser while it runs. This works for desktop runners (Linux, Windows, macOS), Android emulators and devices, iOS Simulators (CoreSimulator on macOS and `x86Sim` on Linux), remote physical iOS sessions (serialized with automation commands), and Appium/WebDriver sessions. The session page, the local dashboard, the Python SDK and the HTTP/WebSocket API all use the same stream. Capture runs only while someone watches.
 
 ## Open a live view
 
@@ -46,16 +46,17 @@ Session groups accept the same settings per seat as `live_view`, `live_max_viewe
 
 | Backend | Live capture | Shares the command lock |
 | --- | --- | --- |
-| Linux, Windows desktop | Pillow `ImageGrab` (XCB, GDI), no PNG encoding | No |
-| macOS desktop | Quartz `CGDisplayCreateImage` when screen recording is allowed, otherwise `screencapture` | No |
-| Android emulator | Raw `screencap` framebuffer (no PNG in the guest); `screencap -p` on devices | No |
-| iOS Simulator (AXe) | `simctl io screenshot --type=jpeg` | No |
+| Linux desktop | Native X11 (`x11_native`, `XGetImage`/`XShm`) with Pillow `ImageGrab` fallback, no PNG encoding | No |
+| Windows desktop | Native Win32 GDI (`win32_capture`) with Pillow `ImageGrab` fallback, no PNG encoding | No |
+| macOS desktop | Quartz `CGDisplayCreateImage` with CoreGraphics downscale (fallback `screencapture`) | No |
+| Android emulator / device | Hardware daemon JPEG (`DaemonInstrumentation`) when attached; otherwise raw `screencap` framebuffer on emulators or `screencap -p` | No |
+| iOS Simulator (AXe) | `simctl io screenshot --type=jpeg -` streamed from stdout (temp-file fallback) | No |
 | iOS Simulator (XCTest runner) | Runner JPEG at the viewer's scale | Yes |
 | Linux `x86Sim` | `x86sim screenshot` without the accessibility pass | Yes |
+| Remote physical iOS | `ScreenCaptureService` / hybrid runner JPEG (`min_interval: 0.5 s`, `duty: 0.25`) | Yes |
 | Appium / WebDriver | WebDriver screenshot | Yes |
-| Remote physical iOS | Not offered (`422 unsupported_command`) | – |
 
-Remote physical iOS is excluded on purpose. Its frames would cross the same RSD tunnel as automation, so a frame could delay a command by seconds. Use `screenshot.capture` there, and Human Takeover with screenshots when a person needs to look.
+Remote physical iOS serializes each live capture behind the session's command lock (`exclusive: true`, `min_interval: 0.5 s`, `duty: 0.25`) so live frames never contend with automation over `UserspaceRsdTunnel`. Any backend that opts out (`live_unsupported`) returns `422 unsupported_command` and starts no capture.
 
 ## Element bounds
 
@@ -73,7 +74,9 @@ All live endpoints require the session's bearer token in the `Authorization` hea
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v2/live/frame?viewer=&after=&edge=&fps=&wait=&delta=` | Wait up to `wait` ms (0–10000) for a frame newer than `after`. `viewer` is 8–64 characters from `[A-Za-z0-9_-]`, `fps` 1–15, `delta=0` asks for full frames only. Returns `application/vnd.uita.live-frame`. |
+| `GET /v2/live/frame?viewer=&after=&edge=&fps=&wait=&delta=&tiles=&codec=` | Wait up to `wait` ms (0–10000) for a frame newer than `after`. `viewer` is 8–64 characters from `[A-Za-z0-9_-]`, `fps` 1–15, `delta=0` asks for full frames only, `tiles=1` enables dirty-tile encoding, and `codec=webp` requests WebP when supported (`GET /v2/capabilities` advertises `live.codecs`). Returns `application/vnd.uita.live-frame`. |
+| `POST /v2/live/ws-ticket` `{}` | Mint a short-lived, single-use WebSocket upgrade ticket for browsers that cannot send `Authorization` on WebSocket handshakes (optional JSON body up to 4,096 bytes). |
+| `GET /v2/live/ws?viewer=&ticket=&edge=&fps=&delta=&tiles=&codec=` | Upgrade an authenticated viewer (Bearer header or single-use `ticket`) to an ACK-windowed RFC 6455 binary live stream delivering `ULF1` frame containers. Viewers send JSON `{"ack", "edge", "fps"}` control frames. |
 | `POST /v2/live/leave` `{"viewer": "..."}` | Stop counting a viewer. Its waiting request returns at once. |
 | `GET /v2/live/status` | Viewers, capture state, frame rate, and counters (captures, unchanged, frames, deltas, errors, bytes sent, capture CPU). |
 | `GET /v2/live/overlay` | Element bounds from the cached snapshot. `404 overlay_missing` before the first snapshot. |
@@ -228,7 +231,7 @@ The hosted logs contained no raw session token.
 
 ## Limits
 
-- Live frames are JPEG (or the backend's PNG when Pillow is not installed on the runner). They are for watching, not pixel assertions. Use `screenshot.capture` and `visual.*` for evidence.
-- Remote physical iOS sessions have no live view (`422 unsupported_command`).
-- Android devices other than emulators send PNG from `screencap -p`, which costs more on the device than the emulator's raw framebuffer.
+- Live frames are JPEG or WebP (or the backend's PNG when Pillow is not installed on the runner). They are for watching, not pixel assertions. Use `screenshot.capture` and `visual.*` for evidence.
+- Remote physical iOS live view is strictly serialized with automation (`min_interval: 0.5 s`, `duty: 0.25`) to avoid saturating the RSD tunnel.
+- Android devices without the hardware accessibility daemon fall back to `screencap -p` PNG, which costs more on the device than daemon JPEG or the emulator's raw framebuffer.
 - Viewers that close without leaving count toward `live-max-viewers` for up to 6 s.

@@ -2,6 +2,7 @@ name: Live view torture and token scan
 
 on:
   push:
+    branches: [main]
     paths:
       - 'tests/test_live_view_torture.py'
       - 'verification/live_view_torture.py'

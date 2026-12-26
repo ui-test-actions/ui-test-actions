@@ -2,6 +2,41 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.9.1] - 2026-12-26
+
+Post-closure deep-audit hardening release resolving 5 cross-platform issues across iOS, Android, Desktop/Core, HTTP control plane, SDKs, CI security, and documentation (`#183`–`#187`).
+
+### iOS (`ios_x86sim.py`, `ios_axe.py`, `ios_physical_driver.py`, `ios_xctest.py`, `ios_sim_bridge.py`, `ios_native_ax.py`, `ios_native_driver.py`)
+- **Pre-delivery retry, keyboard dismissal, & physical iOS lifecycle hardening (`#183`):**
+  - Tightened `ios_x86sim.py` `_classify_tap_error()` (anchored quoted-label stripping & `--after none` guard) and moved `_native_secure_field` inside the retry `try` block in `_no_read_retry()`.
+  - Hardened `ios_axe.py` `dismiss_keyboard()` to prefer explicit keyboard/key nodes inside the keyboard frame and never tap app-owned sheet/action buttons behind the keyboard.
+  - Fixed `ios_physical_driver.py` `CancelledError` cleanup in `aopen()`, serialized `recover()`/`close()`, and closed leaks in `ios_xctest.py`, `ios_sim_bridge.py`, `ios_native_ax.py`, and `ios_native_driver.py`.
+
+### Android & Remote ADB Relay (`mobile_driver.py`, `android_daemon.py`, `adb_wire.py`, `remote_device.py`, `android_phone_relay/`)
+- **Daemon & relay reliability, non-replaying mutations & Kotlin cleanup (`#184`):**
+  - Prevented `MobileDriver.shell()` from replaying mutating `am broadcast` / `TouchInjector` commands on `AdbWireInterrupted`, guarded `invalidate_a11y_cache()` on mock/partial drivers, and hardened `adb_wire.py` / `android_daemon.py` lifecycle teardown.
+  - Fixed `RemoteAdbRelayClient` / `RemoteAdbRelayBroker` frame ordering (`FRAME_DATA` before `FRAME_CLOSE`), `t_writer` cleanup on `FRAME_OPEN_OK` errors, stale `_peer_connected_evt`, and `stop()` locking.
+  - Fixed Kotlin `WebSocketAdbBridge.kt`, `RelayService.kt`, and `MdnsPortDiscovery.kt` coroutine/socket cleanup races.
+
+### Desktop & Core Engine (`automation.py`, `automation_targeting.py`, `automation_alerts.py`, `desktop_driver.py`, `desktop_windows.py`, `desktop_macos.py`, `windows_jab.py`)
+- **Targeting, CRLF normalization, JAB hints & desktop worker cleanup (`#185`):**
+  - Preserved `label`, `accessibility_id`, and `owner_app` in `automation_targeting.py` fast-path matching, normalized CRLF on `norm_value` in `automation.py`, and forwarded `jab_hint` in `_format_snapshot_output`.
+  - Hardened Windows JAB / UIA, macOS AX, and Linux desktop worker cleanup and alert handling.
+
+### Control Plane, SDKs, CLI & Live View (`session_http.py`, `dashboard.py`, `agent.py`, `session.py`, `session_group.py`, `transports.py`, `ui_sdk.py`, `mcp_server.py`, `ui.py`, `live.py`)
+- **HTTP framing, non-replaying timeouts & resource hygiene (`#186`):**
+  - Enforced a 4,096-byte `Content-Length` cap (`413 request_too_large`) on `POST /v1/takeover/start` and `POST /v1/takeover/release`, and added graceful `SHUT_WR` + bounded unread-body drain on closed POST replies to prevent Windows Winsock `WinError 10053` TCP resets.
+  - Fixed HTTP/1.1 keep-alive stream desync in `dashboard.py` by closing connections on pre-body rejections and unread-body POST errors.
+  - Prevented `_DirectOpener.request_direct()` in `agent.py` from catching `TimeoutError` via `OSError` and silently replaying timed-out requests; added `wait_ms`, `wait_idle_ms`, and `drain_timeout_ms` scaling to `Client.command_timeout()` and `Client.takeover_start()`.
+  - Guarded `GITHUB_STEP_SUMMARY` in `session.py`, isolated per-seat `GITHUB_STEP_SUMMARY` and forced ephemeral `UI_TEST_ORIGIN_PORT` in `session_group.py`, and used `or` fallbacks for empty numeric env vars in `session.py` / `transports.py`.
+  - Added `SessionGroup.close()` / context manager (wired into `MCP.close()`, `ui.py`, and `dashboard.py`), added `timeout_ms` to `LiveUI.alert_accept` / `alert_deny` / `alert_dismiss`, and rejected JSON booleans in `live.py` WebSocket `ack` / `edge` / `fps` control frames.
+
+### CI Security, DarwinKit `v1.2.5` Pin & Documentation Parity (`#187`)
+- Enabled automated post-merge `main` 4-job Linux + Windows regression CI in `.github/workflows/linux-android-regressions.yml`.
+- Pinned `actions/setup-java`, `gradle/actions/setup-gradle`, and `actions/download-artifact` to full commit SHAs in `.github/workflows/build-phone-relay-apk.yml`, scoped `contents: write` strictly to the `publish-release` job, added `remote_device.py` to PR path triggers, and derived the release APK filename from `publish_release_tag`.
+- Synced `#173` module and asset path filters across `tests.yml` and `live-view*.yml`, scoped `push:` triggers to `branches: [main]`, and bumped `pymobiledevice3==11.69.1` in `qualify-ios-connectivity.yml`.
+- Updated `skills/ui-test-actions-ci-sessions/` from renamed `ios-linux/ios-on-linux` to **`ios-linux/darwinkit`** pinned at **`v1.2.5`** (`d2a54a0b2b9c3f6f09b22bc6617dc8d45e6e9a79`), fixed the invalid selector JSON example in `docs/automation.md`, refreshed `docs/architecture.md` and `docs/live-view.md` (including serialized remote physical iOS live view, WebSocket `/v2/live/ws`, `tiles=1`, and `codec=webp`), and updated stale pins across `examples/`, `SECURITY.md`, and docs.
+
 ## [v5.9.0] - 2026-12-25
 
 Major reliability, performance, and architecture release resolving 13 issues across Android, iOS `x86Sim`, Linux/Windows/macOS desktop, Remote ADB Relay, TypeScript SDK, HTTP control plane, and core modularization (`#167`–`#174`, `#176`–`#180`).

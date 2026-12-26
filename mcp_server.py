@@ -152,10 +152,19 @@ class MCP:
     def close(self):
         with self.dashboard_lock:
             server, self.dashboard = self.dashboard, None
-        if server is not None:
-            server.shutdown()
-            server.server_close()
-            server.dashboard.executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            if server is not None:
+                try:
+                    server.shutdown()
+                finally:
+                    try:
+                        server.server_close()
+                    finally:
+                        server.dashboard.executor.shutdown(wait=False, cancel_futures=True)
+        finally:
+            close_sessions = getattr(self.sessions, "close", None)
+            if callable(close_sessions):
+                close_sessions()
 
     def output(self):
         if self.output_root is not None:
@@ -390,7 +399,10 @@ def main():
         return 1
     finally:
         if server is not None:
-            server.close()
+            try:
+                server.close()
+            except Exception:
+                pass
     return 0
 
 

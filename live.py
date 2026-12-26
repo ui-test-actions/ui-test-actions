@@ -627,16 +627,16 @@ class LiveStream:
                         except (ValueError, UnicodeDecodeError):
                             continue
                         if isinstance(msg, dict):
-                            if isinstance(msg.get("ack"), int) and msg["ack"] >= acked_seq:
+                            if type(msg.get("ack")) is int and msg["ack"] >= acked_seq:
                                 acked_seq = msg["ack"]
                                 while unacked_seqs and unacked_seqs[0] <= acked_seq:
                                     unacked_seqs.popleft()
-                            if isinstance(msg.get("edge"), int) and EDGE_LIMITS[0] <= msg["edge"] <= EDGE_LIMITS[1]:
+                            if type(msg.get("edge")) is int and EDGE_LIMITS[0] <= msg["edge"] <= EDGE_LIMITS[1]:
                                 if msg["edge"] != cur_edge:
                                     cur_edge = msg["edge"]
                                     last_sent_seq = 0
                                     unacked_seqs.clear()
-                            if isinstance(msg.get("fps"), int) and FPS_LIMITS[0] <= msg["fps"] <= FPS_LIMITS[1]:
+                            if type(msg.get("fps")) is int and FPS_LIMITS[0] <= msg["fps"] <= FPS_LIMITS[1]:
                                 cur_fps = msg["fps"]
                 if len(unacked_seqs) >= WS_MAX_IN_FLIGHT:
                     if not _has_buffered_tls():

@@ -429,12 +429,14 @@ def main(control):
                             pass
                     session.control_dir = control
                     session.deadline = time.monotonic() + duration * 60
-                    max_dur = min(180, max(duration, int(os.environ.get("UI_TEST_MAX_DURATION", str(min(180, duration + 60))))))
+                    raw_max_dur = os.environ.get("UI_TEST_MAX_DURATION") or str(min(180, duration + 60))
+                    max_dur = min(180, max(duration, int(raw_max_dur)))
                     session.max_deadline = time.monotonic() + max_dur * 60
                     print(f"UI_SESSION_URL={address}")
                     print(f"{target} session ready for {duration} minute(s) via {transport.kind}")
-                    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                        summary.write(f"### Live UI session\n\n[{target}]({address}) · {transport.kind} · {duration} minute(s)\n")
+                    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+                        with open(summary_path, "a", encoding="utf-8") as summary:
+                            summary.write(f"### Live UI session\n\n[{target}]({address}) · {transport.kind} · {duration} minute(s)\n")
                     data = {
                         "url": address,
                         "target": target,

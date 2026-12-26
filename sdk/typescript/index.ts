@@ -330,7 +330,7 @@ export class UiTestClient {
   /**
    * Start the local dashboard (127.0.0.1, session tokens stay in the server process) and return a private link that
    * opens this device's live screen, for example to hand over during Human Takeover. Throws `UiError` with code
-   * `live_unavailable` on devices without live view (remote physical iOS) or when `live-view` is off.
+   * `live_unavailable` when `live-view` is off or on backends that do not support live capture.
    */
   async liveWatch(device: string, options: { openBrowser?: boolean } = {}): Promise<LiveWatch> {
     const args = { device, action: "watch", open_browser: options.openBrowser ?? false }

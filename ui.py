@@ -54,6 +54,7 @@ def main():
     client_error = globals().get("ClientError") or __getattr__("ClientError")
     session_group_cls = globals().get("SessionGroup") or __getattr__("SessionGroup")
     read_mapping_fn = globals().get("read_mapping") or __getattr__("read_mapping")
+    group = None
     try:
         group = session_group_cls.open(args.sessions)
         outcome = "passed"
@@ -102,6 +103,13 @@ def main():
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
         print(json.dumps({"ok": False, "error": {"message": str(error)}}, ensure_ascii=False), file=sys.stderr)
         return 2
+    finally:
+        close_fn = getattr(group, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

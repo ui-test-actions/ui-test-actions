@@ -65,7 +65,7 @@ Start with `ui_sessions` and `ui_capabilities`. Use `ui_inspect` (with `format: 
 - `{"action": "status"}` returns whether the device supports live view, whether it is enabled, the viewer count and limit, whether it is capturing, and the frame rate.
 - `{"action": "watch", "open_browser": false}` starts the [dashboard](dashboard.md) on `127.0.0.1` inside the MCP process, once per process. It returns a link that opens that device's live screen, for example while the agent holds Human Takeover for a person.
   - The link carries the dashboard's own access key in its `#fragment`, never a session token. It works only on that machine while the MCP process runs, so show it only to the person there.
-  - Devices without live view (remote physical iOS, or `live-view: false`) return the tool error `live_unavailable`.
+  - Devices without live view (for example `live-view: false`, or a backend that sets `live_unsupported`) return the tool error `live_unavailable`.
 
 Use `ui_screenshot` when the model itself needs to see the screen.
 

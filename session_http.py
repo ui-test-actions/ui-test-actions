@@ -248,6 +248,35 @@ class Handler(BaseHTTPRequestHandler):
                          "connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(payload)
+        if (close or self.close_connection) and getattr(self, "command", None) == "POST":
+            self.wfile.flush()
+            conn = getattr(self, "connection", None)
+            sess = _sess()
+            if conn is not None and not isinstance(conn, sess.ssl.SSLSocket):
+                try:
+                    conn.shutdown(sess.socket.SHUT_WR)
+                except (OSError, AttributeError):
+                    pass
+                try:
+                    prev_timeout = conn.gettimeout()
+                    drained = 0
+                    end = sess.time.monotonic() + 0.02
+                    try:
+                        conn.settimeout(0.02)
+                        while drained < 4096:
+                            rem = end - sess.time.monotonic()
+                            if rem <= 0:
+                                break
+                            if not sess.select.select([conn], [], [], rem)[0]:
+                                break
+                            chunk = conn.recv(min(1024, 4096 - drained))
+                            if not chunk:
+                                break
+                            drained += len(chunk)
+                    finally:
+                        conn.settimeout(prev_timeout)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
 
     def origin_allowed(self):
         expected = self.server.expected_host
@@ -301,6 +330,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         sess = _sess()
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get_all("Transfer-Encoding") or (lengths and lengths != ["0"]):
+            self.close_connection = True
         if not self.origin_allowed():
             return
         if self.path == self.server.probe_path:
@@ -464,6 +496,8 @@ class Handler(BaseHTTPRequestHandler):
             body_read = False
             try:
                 size = self.body_size()
+                if size > 4096:
+                    raise CommandError("request_too_large", "Takeover request body exceeds 4096 bytes.", 413)
                 body = self.read_json(size) if size else {}
                 body_read = True
                 if not isinstance(body, dict):
@@ -479,6 +513,8 @@ class Handler(BaseHTTPRequestHandler):
             body_read = False
             try:
                 size = self.body_size()
+                if size > 4096:
+                    raise CommandError("request_too_large", "Takeover request body exceeds 4096 bytes.", 413)
                 body = self.read_json(size) if size else {}
                 body_read = True
                 if not isinstance(body, dict):
