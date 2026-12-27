@@ -111,6 +111,7 @@ public final class TouchInjector {
         }
         if (endHoldMs > 0) {
             sleepMs(endHoldMs);
+            inject(singleEvent(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, xs[nPts - 1], ys[nPts - 1]));
         }
         inject(singleEvent(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, xs[nPts - 1], ys[nPts - 1]));
     }

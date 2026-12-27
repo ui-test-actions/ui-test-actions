@@ -704,7 +704,7 @@ class TestIssue187WorkflowPinsAndDocsTruth(unittest.TestCase):
 
     def test_all_github_yaml_files_parse_cleanly(self):
         bug_tpl = (ROOT / ".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
-        self.assertIn('description: "Example: v5.9.1, v5, or exact commit SHA"', bug_tpl)
+        self.assertIn('description: "Example: v5.9.2, v5, or exact commit SHA"', bug_tpl)
         try:
             import yaml
         except ImportError:

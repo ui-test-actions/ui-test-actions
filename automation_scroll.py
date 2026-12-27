@@ -115,10 +115,15 @@ class AutomationScrollMixin:
                 "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y, "duration_ms": duration_ms,
             })
             return {"method": "swipe", "start": [start_x, start_y], "end": [end_x, end_y]}
-        self.dispatch("pointer.drag", {
+        drag_params = {
             "x": start_x, "y": start_y, "end_x": end_x, "end_y": end_y,
             "duration_ms": duration_ms, "steps": 30,
-        })
+        }
+        if getattr(self.session, "target", None) == "android":
+            # Hold briefly at the end point so Android/Compose VelocityTracker zeroes fling
+            # momentum and avoids launching stretch overscroll spring animations (#190).
+            drag_params["end_hold_ms"] = 80
+        self.dispatch("pointer.drag", drag_params)
         return {"method": "drag", "start": [start_x, start_y], "end": [end_x, end_y]}
 
     def scroll_element(self, params):
@@ -229,6 +234,8 @@ class AutomationScrollMixin:
         width, height = self.session.size
         scrolls = 0
         reversed_once = False
+        moved_since_reverse = False
+        reversed_retry_used = False
         cur_dir = "down" if direction == "auto" else direction
         snapshot = None
 
@@ -291,16 +298,17 @@ class AutomationScrollMixin:
             )
             scrolls += 1
             auto.time.sleep(0.18 if self._uses_wheel_scroll() else 0.15)
-            after_snap = self.observe_live_tree(include_hidden=True)
+            after_snap = self.observe_live_tree(include_hidden=True, force_refresh=True)
             matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
             actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
             if actionable_after:
                 return {"found": True, "scrolls": scrolls, "node": actionable_after[0],
                         "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
             sig_after = self._tree_signature(after_snap)
-            if sig_after == sig_before and self._uses_wheel_scroll():
-                auto.time.sleep(0.15)
-                after_snap = self.observe_live_tree(include_hidden=True)
+            if sig_after == sig_before:
+                auto.time.sleep(0.15 if self._uses_wheel_scroll() else 0.20)
+                self.check_live()
+                after_snap = self.observe_live_tree(include_hidden=True, force_refresh=True)
                 matched_after, by_id_after, _ = self._select_matches(after_snap, selector)
                 actionable_after = [n for n in matched_after if self._is_comfortably_in_view(n, by_id_after)]
                 if actionable_after:
@@ -308,22 +316,43 @@ class AutomationScrollMixin:
                             "nodes": actionable_after, "snapshot_id": after_snap["snapshot_id"]}
                 sig_after = self._tree_signature(after_snap)
             snapshot = after_snap
-            if sig_after == sig_before:
-                fallback = [n for n in matched_after if self._is_node_actionable_in_tree(n, by_id_after)]
-                if fallback:
-                    return {"found": True, "scrolls": scrolls, "node": fallback[0],
-                            "nodes": fallback, "snapshot_id": after_snap["snapshot_id"]}
-                if direction == "auto" and not reversed_once:
-                    cur_dir = {"down": "up", "up": "down", "right": "left", "left": "right"}[cur_dir]
-                    reversed_once = True
-                else:
-                    raise CommandError(
-                        "element_not_found",
-                        "Reached scroll boundary without locating target element.",
-                        404,
-                        details={"selector": selector, "scrolls": scrolls, "reached_boundary": True,
-                                 "snapshot_id": after_snap["snapshot_id"]},
-                    )
+            if sig_after != sig_before:
+                if reversed_once:
+                    moved_since_reverse = True
+                continue
+            fallback = [n for n in matched_after if self._is_node_actionable_in_tree(n, by_id_after)]
+            if fallback:
+                return {"found": True, "scrolls": scrolls, "node": fallback[0],
+                        "nodes": fallback, "snapshot_id": after_snap["snapshot_id"]}
+            if direction == "auto" and not reversed_once:
+                cur_dir = {"down": "up", "up": "down", "right": "left", "left": "right"}[cur_dir]
+                reversed_once = True
+                if not self._uses_wheel_scroll() and scrolls < max_scrolls:
+                    # Allow Android 12+ Compose stretch overscroll / iOS bounce animation to
+                    # settle before injecting the opposite-direction drag (#190).
+                    auto.time.sleep(0.35)
+            elif (
+                direction == "auto"
+                and reversed_once
+                and not moved_since_reverse
+                and not reversed_retry_used
+                and scrolls < max_scrolls
+                and not self._uses_wheel_scroll()
+            ):
+                # If the very first reversed drag was absorbed by lingering overscroll/spring
+                # momentum or a slow software-rendered frame, settle once and retry (#190).
+                reversed_retry_used = True
+                auto.time.sleep(0.35)
+                self.check_live()
+                snapshot = self.observe_live_tree(include_hidden=True, force_refresh=True)
+            else:
+                raise CommandError(
+                    "element_not_found",
+                    "Reached scroll boundary without locating target element.",
+                    404,
+                    details={"selector": selector, "scrolls": scrolls, "reached_boundary": True,
+                             "snapshot_id": after_snap["snapshot_id"]},
+                )
 
     def scroll_to_boundary(self, name, params):
         auto = _auto()
@@ -348,7 +377,11 @@ class AutomationScrollMixin:
             self._scroll_inside_bounds(bounds, scroll_dir, distance=0.75, duration_ms=300)
             scrolls += 1
             auto.time.sleep(0.15 if self._uses_wheel_scroll() else 0.12)
-            after_sig = self._tree_signature(self.observe_live_tree())
+            after_sig = self._tree_signature(self.observe_live_tree(force_refresh=True))
+            if after_sig == before_sig and not self._uses_wheel_scroll():
+                auto.time.sleep(0.18)
+                self.check_live()
+                after_sig = self._tree_signature(self.observe_live_tree(force_refresh=True))
             if after_sig == before_sig:
                 reached = True
                 break

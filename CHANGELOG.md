@@ -2,6 +2,20 @@
 
 All notable changes to `ui-test-actions` are documented in this file.
 
+## [v5.9.2] - 2026-12-27
+
+Android scroll reliability fix for `element.scroll_into_view(direction="auto")` reversing upward from bottom overscroll boundaries on Compose `LazyColumn` and Android 12+ stretch-overscroll containers (`#190`).
+
+### Fixed
+- **Android daemon swipe checkpoints & velocity zeroing (`mobile_a11y/DaemonInstrumentation.java`, `#190`):**
+  - Synchronized the first `ACTION_MOVE`, periodic checkpoint moves (`syncStride = max(2, steps / 4)`), and the final `ACTION_MOVE` in `handleSwipe()`, `handlePath()`, and `handleMulti()` (with synchronous retry if an async intermediate move is rejected), eliminating dropped/coalesced moves under SwiftShader emulator load without reintroducing full-sync latency stalls.
+  - Emitted a stationary synchronous `ACTION_MOVE` at `(x2, y2)` after `endHoldMs` before `ACTION_UP` in `DaemonInstrumentation.java` (`handleSwipe`, `handlePath`) and fallback `TouchInjector.java` (`runPath`) so Android `View.VelocityTracker` and Jetpack Compose `VelocityTracker1D` reset fling velocity to `0 px/s` on controlled drags.
+- **Controlled Android scroll drags, cache-fresh re-observation & overscroll reversal recovery (`automation_scroll.py`, `#190`):**
+  - Passed `end_hold_ms: 80` on Android `_scroll_inside_bounds()` `pointer.drag` dispatches so controlled `element.scroll*` gestures never fling violently into bottom overscroll stretch animations.
+  - Enforced `force_refresh=True` on all post-scroll `observe_live_tree()` calls in `scroll_into_view()` and `scroll_to_boundary()`, extended the unchanged-tree settle recheck to mobile touch scrolls, added a `350 ms` overscroll spring-settle pause when `direction="auto"` reverses direction at a boundary, and added one bounded recovery retry if the very first reversed drag is absorbed by lingering overscroll momentum.
+- **Live Android API 35 emulator verification (`verification/verify_android_daemon_text_153.py`):**
+  - Added an end-to-end live Android API 35 test reproducing unmounted off-screen targets above the viewport (`View.INVISIBLE` when scrolled down, asserted absent from accessibility tree at the bottom) and verifying `element.scroll_into_view(direction="auto")` reverses upward from the bottom overscroll boundary.
+
 ## [v5.9.1] - 2026-12-26
 
 Post-closure deep-audit hardening release resolving 5 cross-platform issues across iOS, Android, Desktop/Core, HTTP control plane, SDKs, CI security, and documentation (`#183`–`#187`).
