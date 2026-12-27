@@ -135,9 +135,11 @@ public class MultiFieldActivity extends Activity {
         form.addView(save, new LinearLayout.LayoutParams(-1, -2));
 
         save.setOnClickListener(v -> {
+            ScrollView detailScroll = new ScrollView(this);
+            detailScroll.setBackgroundColor(Color.WHITE);
             LinearLayout detail = new LinearLayout(this);
             detail.setOrientation(LinearLayout.VERTICAL);
-            detail.setPadding(24, 60, 24, 24);
+            detail.setPadding(24, 96, 24, 96);
             detail.setBackgroundColor(Color.WHITE);
 
             TextView summary = new TextView(this);
@@ -150,7 +152,36 @@ public class MultiFieldActivity extends Activity {
             summary.setContentDescription("saved_summary");
             summary.setTextColor(Color.BLACK);
             detail.addView(summary);
-            setContentView(detail);
+
+            Button topTarget = new Button(this);
+            topTarget.setText("top_scroll_target");
+            topTarget.setContentDescription("top_scroll_target");
+            detail.addView(topTarget, new LinearLayout.LayoutParams(-1, -2));
+
+            for (int i = 1; i <= 24; i++) {
+                TextView row = new TextView(this);
+                row.setText("Scroll spacer row " + i);
+                row.setTextColor(Color.DKGRAY);
+                row.setPadding(8, 28, 8, 28);
+                detail.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            }
+
+            Button bottomTarget = new Button(this);
+            bottomTarget.setText("bottom_scroll_target");
+            bottomTarget.setContentDescription("bottom_scroll_target");
+            detail.addView(bottomTarget, new LinearLayout.LayoutParams(-1, -2));
+
+            detailScroll.addView(detail, new LinearLayout.LayoutParams(-1, -2));
+            // Hide top_scroll_target with View.INVISIBLE whenever scrolled past 350px so layout
+            // height stays constant while ViewGroup.addChildrenForAccessibility() omits it even
+            // under FLAG_INCLUDE_NOT_IMPORTANT_VIEWS, matching Compose LazyColumn unmounting (#190).
+            detailScroll.setOnScrollChangeListener((sv, sx, sy, oldX, oldY) -> {
+                int vis = sy > 350 ? View.INVISIBLE : View.VISIBLE;
+                if (topTarget.getVisibility() != vis) {
+                    topTarget.setVisibility(vis);
+                }
+            });
+            setContentView(detailScroll);
         });
 
         scroll.addView(form, new LinearLayout.LayoutParams(-1, -2));
@@ -348,6 +379,42 @@ def main():
             time.sleep(0.25)
         assert seen == expected, f"Expected {expected!r}, got {seen!r}"
         print(f"LIVE_ANDROID_MULTIFIELD_153_PASSED: {seen}", flush=True)
+
+        # Issue #190 live Android API 35 regression test:
+        # Scroll to the bottom overscroll boundary of the tall ScrollView, then call
+        # element.scroll_into_view with default direction="auto" to locate top_scroll_target
+        # scrolled far above the viewport.
+        r_down = auto.execute(
+            {
+                "request_id": "scroll-190-down",
+                "command": "element.scroll_into_view",
+                "params": {"selector": {"label": "bottom_scroll_target", "role": "button"}, "max_scrolls": 12},
+            }
+        )
+        assert r_down[0] == 200 and r_down[1]["ok"] and r_down[1]["result"]["found"], r_down
+        r_end = auto.execute(
+            {
+                "request_id": "scroll-190-end",
+                "command": "element.scroll_to_end",
+                "params": {"direction": "vertical", "max_scrolls": 5},
+            }
+        )
+        assert r_end[0] == 200 and r_end[1]["ok"], r_end
+        bottom_snap = driver._snapshot({"force_refresh": True})
+        assert not any(
+            (n.get("label") or n.get("text") or n.get("name") or "") == "top_scroll_target"
+            for n in bottom_snap.get("nodes") or ()
+        ), "top_scroll_target must be absent from a11y tree at bottom to exercise #190 reversal"
+        r_auto_up = auto.execute(
+            {
+                "request_id": "scroll-190-auto-up",
+                "command": "element.scroll_into_view",
+                "params": {"selector": {"label": "top_scroll_target", "role": "button"}, "max_scrolls": 12},
+            }
+        )
+        assert r_auto_up[0] == 200 and r_auto_up[1]["ok"] and r_auto_up[1]["result"]["found"], r_auto_up
+        assert r_auto_up[1]["result"]["scrolls"] >= 2, r_auto_up
+        print(f"LIVE_ANDROID_SCROLL_190_PASSED: scrolls={r_auto_up[1]['result']['scrolls']}", flush=True)
 
         # v5.8 live Android daemon verification:
         # 1. Fast a11y_daemon.windows() RPC

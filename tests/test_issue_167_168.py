@@ -106,7 +106,7 @@ class Issue167DaemonJavaSourceTests(unittest.TestCase):
         self.assertIn("invalid_points", src)
         self.assertIn("event.recycle()", src)
 
-        # Verify sync=true on DOWN/UP/POINTER_DOWN/POINTER_UP and sync=false on MOVE
+        # Verify sync=true on DOWN/UP/POINTER_DOWN/POINTER_UP and checkpointed async MOVE (#190)
         path_idx = src.index("private String handlePath(")
         multi_idx = src.index("private String handleMulti(")
         multi_end = src.index("static MotionEvent multiFingerEvent(")
@@ -116,7 +116,8 @@ class Issue167DaemonJavaSourceTests(unittest.TestCase):
         self.assertIn("MotionEvent.ACTION_DOWN", path_body)
         self.assertIn("MotionEvent.ACTION_MOVE", path_body)
         self.assertIn("MotionEvent.ACTION_UP", path_body)
-        self.assertIn(", false)", path_body)
+        self.assertIn("syncStride", path_body)
+        self.assertIn(", syncMove)", path_body)
         self.assertIn(", true)", path_body)
         self.assertIn("markMutated();", path_body)
 
@@ -126,7 +127,8 @@ class Issue167DaemonJavaSourceTests(unittest.TestCase):
         self.assertIn("MotionEvent.ACTION_POINTER_UP", multi_body)
         self.assertIn("MotionEvent.ACTION_UP", multi_body)
         self.assertIn("MotionEvent.TOOL_TYPE_FINGER", multi_body)
-        self.assertIn(", false)", multi_body)
+        self.assertIn("syncStride", multi_body)
+        self.assertIn(", syncMove)", multi_body)
         self.assertIn(", true)", multi_body)
         self.assertIn("markMutated();", multi_body)
 

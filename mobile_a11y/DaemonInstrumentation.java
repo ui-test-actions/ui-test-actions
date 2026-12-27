@@ -871,19 +871,21 @@ public final class DaemonInstrumentation extends Instrumentation {
         if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
             return "{\"ok\":false,\"error\":\"invalid_coordinates\"}";
         }
+        UiAutomation ua = this.automation;
+        if (ua == null) {
+            return "{\"ok\":false,\"error\":\"no_automation\"}";
+        }
         long t0 = SystemClock.uptimeMillis();
         try {
             long downTime = SystemClock.uptimeMillis();
-            MotionEvent down = fingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1);
-            if (!automation.injectInputEvent(down, true)) {
-                down.recycle();
+            if (!injectMotion(ua, fingerEvent(downTime, downTime, MotionEvent.ACTION_DOWN, x1, y1), true)) {
                 return "{\"ok\":false,\"error\":\"inject_down_failed\"}";
             }
-            down.recycle();
             if (holdMs > 0) {
                 SystemClock.sleep(holdMs);
             }
             long moveStart = SystemClock.uptimeMillis();
+            int syncStride = Math.max(2, steps / 4);
             for (int step = 1; step <= steps; step++) {
                 float frac = (float) step / (float) steps;
                 float cx = x1 + (x2 - x1) * frac;
@@ -893,25 +895,36 @@ public final class DaemonInstrumentation extends Instrumentation {
                 if (target > now) {
                     SystemClock.sleep(target - now);
                 }
-                MotionEvent move = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy);
-                // Async intermediate ACTION_MOVE avoids VSync/InputDispatcher stalls (~35-45ms/step),
-                // while ACTION_DOWN and ACTION_UP remain synchronous to preserve ordering and fling velocity.
-                automation.injectInputEvent(move, false);
-                move.recycle();
+                // Sync first move, periodic checkpoints, and final move so InputDispatcher/Compose
+                // never drops moves under SwiftShader load while keeping total duration bounded (#190).
+                boolean syncMove = (step == 1 || step == steps || (step % syncStride) == 0);
+                boolean moveOk = injectMotion(
+                        ua,
+                        fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy),
+                        syncMove);
+                if (!moveOk && !syncMove) {
+                    moveOk = injectMotion(
+                            ua,
+                            fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy),
+                            true);
+                }
+                if (!moveOk) {
+                    injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cx, cy), true);
+                    return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
+                }
             }
             if (endHoldMs > 0) {
                 SystemClock.sleep(endHoldMs);
-            }
-            MotionEvent up = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2);
-            boolean upOk = automation.injectInputEvent(up, true);
-            up.recycle();
-            if (!upOk) {
-                MotionEvent cancel = fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x2, y2);
-                try {
-                    automation.injectInputEvent(cancel, true);
-                } finally {
-                    cancel.recycle();
+                // Stationary synchronous ACTION_MOVE after endHoldMs zeroes Android/Compose
+                // VelocityTracker so controlled scroll drags do not fling into overscroll (#190).
+                if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, x2, y2), true)) {
+                    injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x2, y2), true);
+                    return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
                 }
+            }
+            boolean upOk = injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2), true);
+            if (!upOk) {
+                injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x2, y2), true);
                 return "{\"ok\":false,\"error\":\"inject_up_failed\"}";
             }
             markMutated();
@@ -1003,6 +1016,7 @@ public final class DaemonInstrumentation extends Instrumentation {
             }
             int segments = nPts - 1;
             int totalSteps = Math.max(segments, steps);
+            int syncStride = Math.max(2, totalSteps / 4);
             long moveStart = SystemClock.uptimeMillis();
             for (int step = 1; step <= totalSteps; step++) {
                 double progress = (double) step / (double) totalSteps;
@@ -1016,13 +1030,22 @@ public final class DaemonInstrumentation extends Instrumentation {
                 if (target > now) {
                     SystemClock.sleep(target - now);
                 }
-                if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy), false)) {
+                boolean syncMove = (step == 1 || step == totalSteps || (step % syncStride) == 0);
+                boolean moveOk = injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy), syncMove);
+                if (!moveOk && !syncMove) {
+                    moveOk = injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, cx, cy), true);
+                }
+                if (!moveOk) {
                     injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cx, cy), true);
                     return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
                 }
             }
             if (endHoldMs > 0) {
                 SystemClock.sleep(endHoldMs);
+                if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, xs[nPts - 1], ys[nPts - 1]), true)) {
+                    injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xs[nPts - 1], ys[nPts - 1]), true);
+                    return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
+                }
             }
             if (!injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, xs[nPts - 1], ys[nPts - 1]), true)) {
                 injectMotion(ua, fingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, xs[nPts - 1], ys[nPts - 1]), true);
@@ -1125,6 +1148,7 @@ public final class DaemonInstrumentation extends Instrumentation {
                 activePointers = f + 1;
             }
             int totalSteps = Math.max(maxSegments, steps);
+            int syncStride = Math.max(2, totalSteps / 4);
             long moveStart = SystemClock.uptimeMillis();
             for (int step = 1; step <= totalSteps; step++) {
                 double progress = (double) step / (double) totalSteps;
@@ -1141,7 +1165,12 @@ public final class DaemonInstrumentation extends Instrumentation {
                 if (target > now) {
                     SystemClock.sleep(target - now);
                 }
-                if (!injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, props, coords, fingers), false)) {
+                boolean syncMove = (step == 1 || step == totalSteps || (step % syncStride) == 0);
+                boolean moveOk = injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, props, coords, fingers), syncMove);
+                if (!moveOk && !syncMove) {
+                    moveOk = injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, props, coords, fingers), true);
+                }
+                if (!moveOk) {
                     injectMotion(ua, multiFingerEvent(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, props, coords, fingers), true);
                     return "{\"ok\":false,\"error\":\"inject_move_failed\"}";
                 }

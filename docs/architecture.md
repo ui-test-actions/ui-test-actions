@@ -94,7 +94,7 @@ Key lifecycle invariants:
 
 Earlier HTTP profiling (`benchmarks/results/v4.1.1-baseline/`) showed that per-request `urllib` connections spent **~390 ms (65% of total E2E latency)** performing a fresh TLS handshake through Cloudflare Quick Tunnel on every request.
 
-In `v5.x` (`v5.9.1`):
+In `v5.x` (`v5.9.2`):
 - **Client side ([`agent.py`](../agent.py)):** Thread-safe `_KeepAlivePool` + `_DirectOpener` inside `open_origin()` bypasses `urllib` handler overhead, reuses TLS sockets with `TCP_NODELAY`, safely reconnects stale keep-alive sockets only before request bytes are sent (never replaying `TimeoutError` or mid-write mutations), and enforces `MAX_DOWNLOAD` when decompressing `gzip` responses.
 - **Server side ([`session.py`](../session.py), [`session_http.py`](../session_http.py), [`live.py`](../live.py)):** `HTTP/1.1` persistent connections plus RFC 6455 WebSocket live streaming (`/v2/live/ws`, single-use `/v2/live/ws-ticket`, dirty-tile & WebP encoding), `TCP_NODELAY`, `SO_KEEPALIVE`, `BoundedSemaphore(48)` concurrency bound, strict `Content-Length` caps and connection-close framing on unread POST errors, and `gzip` compression for `200 <= status < 300` JSON/text responses `>= 512 B` (never compressing `4xx/5xx` error payloads).
 - **Modularized core (`#173`):** Public entrypoints (`mobile_driver.py`, `desktop_driver.py`, `automation.py`, `session.py`) act as thin backwards-compatible facades delegating to focused implementation modules (`android_tree.py`, `android_daemon.py`, `desktop_windows.py`, `desktop_macos.py`, `automation_targeting.py`, `automation_scroll.py`, `automation_alerts.py`, `automation_visual.py`, `session_desktop.py`, `session_http.py`).
